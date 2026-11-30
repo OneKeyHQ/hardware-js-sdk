@@ -343,6 +343,49 @@ describe('ElectronBleTransport protocol detection', () => {
     }
   );
 
+  test.each(['Pro 2', 'Neo'])(
+    'retains %s V2 subscription while forwarding keepSession=false for idle disconnect',
+    async name => {
+      const device = { id: 'retained-idle-v2-id', name };
+      const release = jest.fn().mockResolvedValue(undefined);
+      const nobleBle = { ...createNobleBle(device), release };
+      echoProtocolV2(nobleBle, device.id);
+      const bleTransport = configureTransport(nobleBle);
+      await bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' });
+      await bleTransport.call(device.id, 'Ping', { message: 'before-release' });
+      const notifyCleanup = nobleBle.onNotification.mock.results[0].value;
+
+      try {
+        await bleTransport.release(device.id, false, false, { retainLink: true });
+        expect(release).toHaveBeenCalledWith(device.id, false);
+        expect(bleTransport.getProtocolType(device.id)).toBe('V2');
+        expect(notifyCleanup).not.toHaveBeenCalled();
+
+        await expect(
+          bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' })
+        ).resolves.toMatchObject({ uuid: device.id, protocolType: 'V2' });
+        await expect(
+          bleTransport.call(device.id, 'Ping', { message: 'within-idle-window' })
+        ).resolves.toMatchObject({ type: 'Success' });
+
+        expect(nobleBle.connect).toHaveBeenCalledTimes(1);
+        expect(nobleBle.subscribe).toHaveBeenCalledTimes(1);
+        expect(
+          nobleBle.write.mock.calls.map(([, hex]) => Number.parseInt(hex.slice(12, 14), 16))
+        ).toEqual([1, 2, 3]);
+
+        // Once the main-process 20s idle timer drops the link, retained state is cleared.
+        await bleTransport.release(device.id, false, false, { retainLink: true });
+        const disconnectHandler = nobleBle.onDeviceDisconnected.mock.calls[0][0];
+        disconnectHandler({ ...device, reason: EBleDisconnectReason.IdleKeepAlive });
+        expect(notifyCleanup).toHaveBeenCalledTimes(1);
+        expect(bleTransport.getProtocolType(device.id)).toBeUndefined();
+      } finally {
+        await bleTransport.disconnect(device.id);
+      }
+    }
+  );
+
   test.each(['ordinary release', 'onclose', 'forced probe'])(
     'does not retain renderer state for %s',
     async mode => {

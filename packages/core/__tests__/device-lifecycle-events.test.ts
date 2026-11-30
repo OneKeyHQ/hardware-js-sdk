@@ -92,8 +92,8 @@ describe('public device lifecycle events', () => {
     ['desktop-webusb', 'V2', EDeviceType.Pro2, false],
     ['lowlevel', 'V2', EDeviceType.Neo, false],
   ] as const)(
-    'releases the task and keeps only the intended BLE links: %s / %s / %s',
-    async (env, protocol, deviceType, keepConnection) => {
+    'releases the task with keepSession=false and retains only intended BLE links: %s / %s / %s',
+    async (env, protocol, deviceType, retainBleLink) => {
       jest.spyOn(DataManager, 'getSettings').mockReturnValue(env as never);
       const device = createInitializedDevice(protocol);
       device.features = { ...device.features, deviceType } as never;
@@ -114,13 +114,42 @@ describe('public device lifecycle events', () => {
 
       await device.release();
 
-      expect(release).toHaveBeenCalledWith(device.mainId, false, keepConnection);
+      if (retainBleLink) {
+        expect(release).toHaveBeenCalledWith(device.mainId, false, false, { retainLink: true });
+      } else {
+        expect(release).toHaveBeenCalledWith(device.mainId, false, false);
+      }
       expect(device.hasDeviceAcquire()).toBe(false);
       expect(commands.disposed).toBe(true);
       expect(device.keepSession).toBe(false);
 
       await device.interruptionFromUser();
-      expect(disconnect).toHaveBeenCalledTimes(keepConnection ? 0 : 1);
+      expect(disconnect).toHaveBeenCalledTimes(retainBleLink ? 0 : 1);
+    }
+  );
+
+  test.each([EDeviceType.Pro2, EDeviceType.Neo])(
+    'forwards keepSession=true alongside retainLink when %s has an active session on desktop-web-ble',
+    async deviceType => {
+      jest.spyOn(DataManager, 'getSettings').mockReturnValue('desktop-web-ble' as never);
+      const device = createInitializedDevice('V2');
+      device.features = { ...device.features, deviceType } as never;
+      device.keepSession = true;
+      (device as unknown as { deviceAcquired: boolean }).deviceAcquired = true;
+      const release = jest.fn().mockResolvedValue(true);
+      device.deviceConnector = {
+        release,
+        disconnect: jest.fn().mockResolvedValue(undefined),
+      } as never;
+      device.commands = {
+        disposed: false,
+        dispose: jest.fn().mockResolvedValue(undefined),
+        cancel: jest.fn().mockResolvedValue(undefined),
+      } as never;
+
+      await device.release();
+
+      expect(release).toHaveBeenCalledWith(device.mainId, false, true, { retainLink: true });
     }
   );
 

@@ -26,6 +26,7 @@ import * as check from './utils/highlevel-checks';
 
 export type {
   Transport,
+  TransportReleaseOptions,
   AcquireInput,
   OneKeyDeviceInfo,
   OneKeyMobileDeviceInfo,

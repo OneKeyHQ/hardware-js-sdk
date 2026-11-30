@@ -31,6 +31,7 @@ import type {
   ProtocolType,
   ProtocolV2CallContext,
   TransportCallOptions,
+  TransportReleaseOptions,
 } from '@onekeyfe/hd-transport';
 import type EventEmitter from 'events';
 
@@ -529,10 +530,15 @@ export default class ElectronBleTransport {
     }
   }
 
-  async release(id: string, onclose?: boolean, keepSession?: boolean) {
+  async release(
+    id: string,
+    onclose?: boolean,
+    keepSession?: boolean,
+    options?: TransportReleaseOptions
+  ) {
     try {
       const retainLink =
-        keepSession === true &&
+        (keepSession === true || options?.retainLink === true) &&
         !onclose &&
         this.connectedDevices.has(id) &&
         this.deviceProtocol.get(id) === 'V2' &&
