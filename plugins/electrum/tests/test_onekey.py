@@ -51,7 +51,7 @@ class TestOneKeyPackaging(unittest.TestCase):
         with zipfile.ZipFile(archive) as zipped:
             self.assertIsNone(zipped.testzip())
             names = zipped.namelist()
-            for name in ("manifest.json", "qt.py", "ipc.py", "onekey.svg", "LICENCE"):
+            for name in ("manifest.json", "qt.py", "ipc.py", "onekey.svg", "onekey_unpaired.svg", "LICENCE"):
                 self.assertIn("onekey/" + name, names)
             for suffix in ("messages.py", "transport.py", "entry.cjs", "node"):
                 self.assertNotIn("onekey/" + suffix, names)

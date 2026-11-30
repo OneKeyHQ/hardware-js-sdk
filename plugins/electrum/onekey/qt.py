@@ -18,7 +18,7 @@ from .onekey import OneKeyPlugin
 
 
 class Plugin(OneKeyPlugin, QtPluginBase):
-    icon_unpaired = "onekey.svg"
+    icon_unpaired = "onekey_unpaired.svg"
     icon_paired = "onekey.svg"
 
     def create_handler(self, window):
