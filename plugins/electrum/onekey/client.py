@@ -1,3 +1,4 @@
+import re
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from electrum.storage import get_derivation_used_for_hw_device_encryption
 from electrum.util import UserCancelled, UserFacingException
 
 from .ipc import HelperError, SDK_VERSION
-from .validate import SLIP44_BITCOIN, SLIP44_TESTNET, firmware_account_allowed, validate_binding
+from .validate import SLIP44_BITCOIN, SLIP44_TESTNET, firmware_account_allowed, is_valid_text, validate_binding
 
 
 LIBRARY_VERSION = SDK_VERSION
@@ -22,6 +23,24 @@ INPUT_SCRIPT_TYPES = {"standard": "SPENDADDRESS", "p2pkh": "SPENDADDRESS",
 OUTPUT_SCRIPT_TYPES = {"p2pkh": "PAYTOADDRESS", "p2wpkh-p2sh": "PAYTOP2SHWITNESS", "p2wpkh": "PAYTOWITNESS",
                        "p2sh": "PAYTOMULTISIG", "p2wsh": "PAYTOWITNESS", "p2wsh-p2sh": "PAYTOP2SHWITNESS"}
 MULTISIG_TXIN_TYPES = ("p2sh", "p2wsh", "p2wsh-p2sh")
+
+
+_PRO2_BLE_NAME = re.compile(r"^(onekey\s*)?pro\s*2[\s-]*([0-9a-f]{4})(?:[\s-]*find.*)?$", re.IGNORECASE)
+
+
+def ble_display_name(value):
+    """Bluetooth advertising name as the OneKey app shows it, or None.
+
+    Pro 2 advertises "Pro 2 XXXX", older firmware "Pro2 XXXX", and Find My adds a
+    suffix. Other names (Neo XXXX) are shown as reported.
+    """
+    if not is_valid_text(value, 32):
+        return None
+    value = value.strip()
+    match = _PRO2_BLE_NAME.match(value)
+    if match:
+        return ("OneKey Pro 2 " if match.group(1) else "Pro 2 ") + match.group(2)
+    return value or None
 
 
 def coin_name():
@@ -116,6 +135,7 @@ class OneKeyClient(HardwareClientBase):
             self.device_id = state["deviceId"]
             self.serial = state["serialNo"]
             self.model = MODELS[state["model"]]
+            self.ble_name = ble_display_name(state.get("bleName"))
             self.passphrase_enabled = state.get("passphraseEnabled")
             self.attach_pin_enabled = state.get("attachPinEnabled")
             if self.cancelled.is_set() or (cancelled is not None and cancelled.is_set()):
@@ -140,12 +160,14 @@ class OneKeyClient(HardwareClientBase):
     def _check_state(state):
         if (type(state) is not dict
                 or not {"deviceId", "serialNo", "model"}.issubset(state)
-                or not set(state).issubset({"deviceId", "serialNo", "model", "passphraseEnabled",
+                or not set(state).issubset({"deviceId", "serialNo", "model", "bleName", "passphraseEnabled",
                                             "attachPinEnabled"})
                 or state["model"] not in MODELS
                 or type(state["serialNo"]) is not str or not state["serialNo"]):
             raise UserFacingException(_("Unsupported or incomplete OneKey device state."))
         if state["deviceId"] is not None and (type(state["deviceId"]) is not str or not state["deviceId"]):
+            raise UserFacingException(_("Unsupported or incomplete OneKey device state."))
+        if state.get("bleName") is not None and not is_valid_text(state["bleName"], 32):
             raise UserFacingException(_("Unsupported or incomplete OneKey device state."))
         for key in ("passphraseEnabled", "attachPinEnabled"):
             if state.get(key) is not None and type(state[key]) is not bool:
@@ -419,7 +441,9 @@ class OneKeyClient(HardwareClientBase):
         return not self.closed
 
     def label(self):
-        return f"{self.model} ({self.serial})"
+        # Electrum shows "<model> (<label>)". The Bluetooth name ("Neo 36B1") is what
+        # the user sees on the device and in the OneKey app; the serial is the fallback.
+        return getattr(self, "ble_name", None) or self.serial
 
     def device_model_name(self):
         return self.model

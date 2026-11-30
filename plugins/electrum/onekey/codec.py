@@ -176,20 +176,27 @@ def encode_ping(message="handshake"):
 
 
 def encode_device_info_get():
-    return enc_msg(1, enc_bool(100, True))
+    # targets: hw (model, serial) and coprocessor; types: specific (Bluetooth name).
+    return enc_msg(1, enc_bool(100, True) + enc_bool(300, True)) + enc_msg(2, enc_bool(40, True))
 
 
 def decode_device_info(payload):
     fields = decode_fields(payload)
     hardware = _last(fields, 100, 2) or b""
     nested = decode_fields(hardware)
-    return {"model": MODELS.get(opt_uint(nested, 10)), "serial_no": opt_str(nested, 20)}
+    try:
+        # The Bluetooth name is only a display label. A bad one must not fail identity.
+        bt_name = opt_str(decode_fields(_last(fields, 300, 2) or b""), 100)
+    except (ValueError, UnicodeDecodeError):
+        bt_name = None
+    return {"model": MODELS.get(opt_uint(nested, 10)), "serial_no": opt_str(nested, 20), "bt_name": bt_name}
 
 
-def encode_device_info(model, serial_no):
+def encode_device_info(model, serial_no, bt_name=None):
     kind = DEVICE_PRO2 if model == "pro2" else DEVICE_NEO
     hardware = enc_uint(10, kind) + enc_str(20, serial_no)
-    return enc_uint(1, 1) + enc_msg(100, hardware)
+    coprocessor = b"" if bt_name is None else enc_msg(300, enc_str(100, bt_name))
+    return enc_uint(1, 1) + enc_msg(100, hardware) + coprocessor
 
 
 def encode_status(device_id=None, *, unlocked=False, init_states=True, passphrase_enabled=False,

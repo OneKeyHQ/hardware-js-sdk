@@ -277,6 +277,7 @@ class Session:
             "deviceId": status["device_id"],
             "serialNo": info["serial_no"],
             "model": info["model"],
+            "bleName": info.get("bt_name") if validate.is_valid_text(info.get("bt_name"), 32) else None,
             "passphraseEnabled": status.get("passphrase_enabled") if unlocked else None,
             "attachPinEnabled": status.get("attach_to_pin_enabled") if unlocked else None,
         }

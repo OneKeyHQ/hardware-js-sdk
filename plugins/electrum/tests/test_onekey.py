@@ -85,6 +85,12 @@ class TestOneKeyClient(unittest.TestCase):
         client = run_in_hwd_thread(lambda: OneKeyClient("usb1", handler, plugin))
         return client, helper, handler
 
+    def make_client_from(self, helper):
+        handler = mock.Mock()
+        plugin = SimpleNamespace(helper=helper, SUPPORTED_XTYPES=OneKeyPlugin.SUPPORTED_XTYPES,
+                                 remember_wallet_binding=mock.Mock())
+        return run_in_hwd_thread(lambda: OneKeyClient("usb1", handler, plugin)), helper, handler
+
     def public_key(self):
         # Synthetic test material only; no device or real-wallet secrets.
         root = BIP32Node.from_rootseed(os.urandom(32), xtype="p2wpkh")
@@ -696,6 +702,23 @@ class TestOneKeyClient(unittest.TestCase):
         self.assertTrue(client.has_usable_connection_with_device(cancelled=page))
         self.assertFalse(helper.call.call_args.kwargs["cancelled"].is_set())
         self.assertTrue(client.passphrase_enabled)
+
+    def test_label_is_the_bluetooth_name_with_serial_fallback(self):
+        from onekey.client import ble_display_name
+        for raw, shown in (("Neo 36B1", "Neo 36B1"), ("Pro2 A1B2", "Pro 2 A1B2"), ("Pro 2 A1B2", "Pro 2 A1B2"),
+                           ("OneKey Pro2 a1b2", "OneKey Pro 2 a1b2"), ("Pro 2 A1B2 FindMy", "Pro 2 A1B2"),
+                           ("Pro 22D8", "Pro 22D8"), (None, None), ("", None), ("bad\x00", None)):
+            with self.subTest(raw=raw):
+                self.assertEqual(shown, ble_display_name(raw))
+        client, helper, _ = self.make_client()
+        self.assertEqual(STATE["serialNo"], client.label())
+        helper.call.return_value = dict(STATE, model="neo", bleName="Neo 36B1")
+        client, helper, _ = self.make_client_from(helper)
+        self.assertEqual("Neo 36B1", client.label())
+        self.assertEqual("OneKey Neo", client.device_model_name())
+        helper.call.return_value = dict(STATE, bleName="x" * 33)
+        with self.assertRaises(UserFacingException):
+            self.make_client_from(helper)
 
     def test_mislabeled_but_signable_derivation_fails_the_live_xpub_check(self):
         client, helper, _ = self.make_client()

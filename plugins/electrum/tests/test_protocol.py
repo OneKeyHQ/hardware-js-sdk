@@ -26,6 +26,8 @@ class Scripted:
         self.locked = True
         self.device_id = None
         self.serial = "synthetic-serial"
+        self.bt_name = None
+        self.info_requests = []
         self.passphrase_enabled = True
         self.hidden = "synthetic-public-wallet-identity"
         self.xpub = "xpub-test"
@@ -76,7 +78,8 @@ class Scripted:
         if kind == codec.DEVICE_STATUS_GET:
             return self.status()
         if kind == codec.DEVICE_INFO_GET:
-            return codec.DEVICE_INFO, codec.encode_device_info("pro2", self.serial)
+            self.info_requests.append(payload)
+            return codec.DEVICE_INFO, codec.encode_device_info("pro2", self.serial, self.bt_name)
         if kind == codec.PROTOCOL_INFO_REQUEST:
             if codec.decode_protocol_info_request(payload) is not True:
                 raise AssertionError("eventless_wallet_session")
@@ -303,6 +306,27 @@ class TestFrames(unittest.TestCase):
 
 
 class TestDeviceSession(unittest.TestCase):
+    def test_state_reports_the_bluetooth_name_as_a_display_label(self):
+        for name, expected in (("Neo 36B1", "Neo 36B1"), (None, None), ("x" * 33, None),
+                               ("bad\nname", None), (b"\xff".decode("latin-1"), "\xff")):
+            device = Scripted()
+            device.bt_name = name
+            helper, device = helper_for(device)
+            with self.subTest(name=name):
+                state = call(helper, "state", {"connectId": "usb1"})
+                self.assertEqual(expected, state["bleName"])
+                self.assertEqual("synthetic-serial", state["serialNo"])
+                # targets {hw, coprocessor}, types {specific}: firmware sends bt_adv_name only then.
+                request = codec.decode_fields(device.info_requests[-1])
+                targets = codec.decode_fields(codec._last(request, 1, 2))
+                types = codec.decode_fields(codec._last(request, 2, 2))
+                self.assertEqual((True, True), (codec.opt_bool(targets, 100), codec.opt_bool(targets, 300)))
+                self.assertTrue(codec.opt_bool(types, 40))
+        # Undecodable bytes are dropped instead of failing the identity read.
+        raw = codec.enc_uint(1, 1) + codec.enc_msg(100, codec.enc_uint(10, codec.DEVICE_NEO)
+                                                   + codec.enc_str(20, "s")) + codec.enc_msg(300, codec.enc_msg(100, b"\xff"))
+        self.assertEqual({"model": "neo", "serial_no": "s", "bt_name": None}, codec.decode_device_info(raw))
+
     def test_operations_stay_in_process(self):
         with mock.patch("subprocess.Popen") as popen:
             helper, device = helper_for()
