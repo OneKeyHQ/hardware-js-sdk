@@ -332,7 +332,8 @@ describe('ElectronBleTransport protocol detection', () => {
           bleTransport.call(device.id, 'Ping', { message: 'after-release' })
         ).resolves.toMatchObject({ type: 'Success' });
 
-        expect(nobleBle.connect).toHaveBeenCalledTimes(1);
+        // Reuse renews the kept-alive link in main without resubscribing.
+        expect(nobleBle.connect).toHaveBeenCalledTimes(2);
         expect(nobleBle.subscribe).toHaveBeenCalledTimes(1);
         expect(nobleBle.onNotification).toHaveBeenCalledTimes(1);
         expect(nobleBle.onMtuChanged).toHaveBeenCalledTimes(1);
@@ -373,7 +374,8 @@ describe('ElectronBleTransport protocol detection', () => {
           bleTransport.call(device.id, 'Ping', { message: 'within-idle-window' })
         ).resolves.toMatchObject({ type: 'Success' });
 
-        expect(nobleBle.connect).toHaveBeenCalledTimes(1);
+        // Reuse renews the kept-alive link in main without resubscribing.
+        expect(nobleBle.connect).toHaveBeenCalledTimes(2);
         expect(nobleBle.subscribe).toHaveBeenCalledTimes(1);
         expect(
           nobleBle.write.mock.calls.map(([, hex]) => Number.parseInt(hex.slice(12, 14), 16))
@@ -415,6 +417,35 @@ describe('ElectronBleTransport protocol detection', () => {
       await bleTransport.disconnect(device.id);
     }
   );
+
+  test('rebuilds a retained link when renewing it waits on an idle teardown', async () => {
+    const device = { id: 'retained-idle-race-id', name: 'Pro 2' };
+    const release = jest.fn().mockResolvedValue(undefined);
+    const nobleBle = { ...createNobleBle(device), release };
+    echoProtocolV2(nobleBle, device.id);
+    const bleTransport = configureTransport(nobleBle);
+    await bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' });
+    await bleTransport.release(device.id, false, false, { retainLink: true });
+    const disconnectHandler = nobleBle.onDeviceDisconnected.mock.calls[0][0];
+    const notifyCleanup = nobleBle.onNotification.mock.results[0].value;
+    // Main broadcasts the idle teardown before CONNECT returns on a fresh link.
+    nobleBle.connect.mockImplementationOnce(() => {
+      disconnectHandler({ ...device, reason: EBleDisconnectReason.IdleKeepAlive });
+      return Promise.resolve();
+    });
+
+    await expect(
+      bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' })
+    ).resolves.toMatchObject({ uuid: device.id, protocolType: 'V2' });
+    await expect(bleTransport.call(device.id, 'Ping', {})).resolves.toMatchObject({
+      type: 'Success',
+    });
+
+    expect(notifyCleanup).toHaveBeenCalledTimes(1);
+    expect(nobleBle.connect).toHaveBeenCalledTimes(3);
+    expect(nobleBle.subscribe).toHaveBeenCalledTimes(2);
+    await bleTransport.disconnect(device.id);
+  });
 
   test.each([false, true])(
     'rebuilds a retained link after a disconnect, including during lookup: %s',

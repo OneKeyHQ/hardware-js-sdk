@@ -2218,6 +2218,72 @@ describe('Noble BLE idle release, native cancelConnect, and unconfirmed disconne
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  test('does not let an in-flight disconnect retry tear down the fresh-scan recovery link', async () => {
+    jest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    const { sdk, native, peripheral, handlers } = await setupConnectedEnv('fresh-scan-recovery-id');
+    const workingDiscoverServices = peripheral.discoverServices.getMockImplementation();
+    const workingStartScanning = native.startScanning.getMockImplementation();
+    let scanCount = 0;
+    // The first scan resolves the device; the fresh-scan fallback resolves it only
+    // after the first pending disconnect retry is waiting for its confirmation.
+    native.startScanning.mockImplementation((uuids, duplicates, callback) => {
+      scanCount += 1;
+      if (scanCount === 1) {
+        workingStartScanning?.(uuids, duplicates, callback);
+        return;
+      }
+      callback?.();
+      peripheral.discoverServices.mockImplementation(workingDiscoverServices);
+      setTimeout(() => native.emit('discover', peripheral), 1500);
+    });
+    // Service discovery fails on the first link, forcing the drop + fresh scan path.
+    peripheral.discoverServices.mockImplementation(
+      (_serviceUuids: string[], callback: (error: Error | null, value: unknown[]) => void) =>
+        callback(null, [])
+    );
+    // The pre-discovery reset confirms; the drop after failed discovery and its
+    // retries do not, so the drop schedules bounded ID-based retries.
+    const workingDisconnect = peripheral.disconnect.getMockImplementation();
+    peripheral.disconnect.mockImplementation((callback?: () => void) => {
+      if (peripheral.disconnect.mock.calls.length === 1) {
+        workingDisconnect?.(callback);
+        return;
+      }
+      peripheral.state = 'disconnecting';
+    });
+
+    let settled = false;
+    const connecting = Promise.resolve(
+      handlers.get(EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT)?.({}, peripheral.id)
+    ).finally(() => {
+      settled = true;
+    });
+    let disconnectsByIdAfterRecovery = 0;
+    for (let elapsed = 0; elapsed < 30_000 && !settled; elapsed += 100) {
+      // eslint-disable-next-line no-await-in-loop
+      await flushCallbacks();
+      if (peripheral.state === 'connected' && scanCount > 1) {
+        disconnectsByIdAfterRecovery = native.disconnect.mock.calls.length;
+      }
+      jest.advanceTimersByTime(100);
+    }
+    await flushCallbacks();
+
+    await expect(connecting).resolves.toBeUndefined();
+    expect(scanCount).toBe(2);
+    expect(peripheral.state).toBe('connected');
+    expect(native.disconnect.mock.calls.length).toBe(disconnectsByIdAfterRecovery);
+
+    // No stale retry survives to disconnect the recovered link later.
+    jest.advanceTimersByTime(60_000);
+    await flushCallbacks();
+    expect(peripheral.state).toBe('connected');
+    expect(native.disconnect).not.toHaveBeenCalled();
+
+    peripheral.disconnect.mockImplementation(workingDisconnect);
+    await sdk.disposeNobleBleSupport();
+  });
+
   test('settles pending peripheral connect with BleDeviceDisconnected even when cancelConnect invokes onConnect synchronously', async () => {
     const { sdk, peripheral, handlers } = await setupConnectedEnv('sync-cancel-periph-id');
     let connectCallback: ((error?: Error) => void) | undefined;

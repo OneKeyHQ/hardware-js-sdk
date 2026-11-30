@@ -946,6 +946,16 @@ function scheduleNextPendingDisconnectRetry(entry: PendingDisconnectCleanup): vo
           return;
         }
       }
+      // The confirmation wait can outlive this entry: a new link may own the ID now.
+      if (pendingDisconnectCleanups.get(deviceId) !== entry) return;
+      if (
+        connectedDevices.has(deviceId) ||
+        connectingDevices.has(deviceId) ||
+        hasNativeConnectRequests(deviceId)
+      ) {
+        clearPendingDisconnectCleanup(deviceId);
+        return;
+      }
       disconnectNativeById(deviceId, `pending-disconnect-retry-${entry.attempts}`);
       if (pendingDisconnectCleanups.get(deviceId) === entry) {
         scheduleNextPendingDisconnectRetry(entry);
@@ -2087,6 +2097,12 @@ async function freshScanAndDiscover(
 
   // Update device maps with fresh peripheral
   discoveredDevices.set(deviceId, freshPeripheral);
+
+  // The live-link drop above may have left an unconfirmed disconnect retry; settle
+  // it first so its ID-based disconnect cannot tear down this recovery link.
+  await awaitOrphanDisconnect(deviceId);
+  await settlePendingDisconnectCleanupForConnect(deviceId);
+  assertBleActive();
 
   // Connect to fresh peripheral
   await connectPeripheralWithCancellation(
