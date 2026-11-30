@@ -2217,4 +2217,175 @@ describe('Noble BLE idle release, native cancelConnect, and unconfirmed disconne
     await sdk.disposeNobleBleSupport();
     expect(jest.getTimerCount()).toBe(0);
   });
+
+  test('settles pending peripheral connect with BleDeviceDisconnected even when cancelConnect invokes onConnect synchronously', async () => {
+    const { sdk, peripheral, handlers } = await setupConnectedEnv('sync-cancel-periph-id');
+    let connectCallback: ((error?: Error) => void) | undefined;
+    let resolveConnectStarted!: () => void;
+    const connectStarted = new Promise<void>(resolve => {
+      resolveConnectStarted = resolve;
+    });
+    peripheral.connect.mockImplementation((callback: (error?: Error) => void) => {
+      peripheral.state = 'connecting';
+      connectCallback = callback;
+      resolveConnectStarted();
+    });
+    peripheral.cancelConnect.mockImplementation(() => {
+      peripheral.state = 'disconnected';
+      // Mirrors real @stoprocent/noble synchronously invoking the connect listener on cancelConnect.
+      connectCallback?.(new Error('connection canceled!'));
+    });
+
+    const connectPromise = handlers.get(EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT)?.(
+      {},
+      peripheral.id
+    );
+    await connectStarted;
+
+    await expect(
+      handlers.get(EOneKeyBleMessageKeys.NOBLE_BLE_DISCONNECT)?.({}, peripheral.id)
+    ).resolves.toBeUndefined();
+    await expect(connectPromise).resolves.toMatchObject({
+      type: 'NobleBleIpcError',
+      success: false,
+      error: {
+        errorCode: HardwareErrorCode.BleDeviceDisconnected,
+      },
+    });
+    expect(peripheral.cancelConnect).toHaveBeenCalledTimes(1);
+
+    await sdk.disposeNobleBleSupport();
+  });
+
+  test('stops enclosing Pro2 acquire with BleDeviceDisconnected without scanning when disconnected during connect-by-ID', async () => {
+    jest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    const { sdk, native, peripheral, handlers } = await setupConnectedEnv(
+      'explicit-disconnect-pro2-id',
+      'Pro2 D4E5'
+    );
+    await handlers.get(EOneKeyBleMessageKeys.BLE_AVAILABILITY_CHECK)?.({});
+    // Seed known Pro2 name so connectDeviceOnce picks connect-by-id-first.
+    native.emit('discover', peripheral);
+
+    let resolveDirectStarted!: () => void;
+    const directStarted = new Promise<void>(resolve => {
+      resolveDirectStarted = resolve;
+    });
+    let rejectDirect: ((error: Error) => void) | undefined;
+    Object.assign(native, {
+      connectAsync: jest.fn(
+        () =>
+          new Promise<undefined>((_resolve, reject) => {
+            rejectDirect = reject;
+            resolveDirectStarted();
+          })
+      ),
+    });
+    native.cancelConnect.mockImplementation(() => {
+      rejectDirect?.(new Error('connection canceled!'));
+    });
+    native.startScanning.mockClear();
+
+    const connectPromise = handlers.get(EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT)?.(
+      {},
+      peripheral.id
+    );
+    await directStarted;
+
+    await expect(
+      handlers.get(EOneKeyBleMessageKeys.NOBLE_BLE_DISCONNECT)?.({}, peripheral.id)
+    ).resolves.toBeUndefined();
+    await expect(connectPromise).resolves.toMatchObject({
+      type: 'NobleBleIpcError',
+      success: false,
+      error: {
+        errorCode: HardwareErrorCode.BleDeviceDisconnected,
+      },
+    });
+    // Must not fall back to targeted scan after an explicit disconnect.
+    expect(native.startScanning).not.toHaveBeenCalled();
+
+    await sdk.disposeNobleBleSupport();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test('waits for in-flight unconfirmed orphan teardown before starting a new acquire', async () => {
+    jest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    const { sdk, native, peripheral, handlers } = await setupConnectedEnv(
+      'orphan-teardown-race-id',
+      'OneKey Pro'
+    );
+    const callOrder: string[] = [];
+    let resolveDirect!: (value: typeof peripheral) => void;
+    let scanCount = 0;
+    native.startScanning.mockImplementation((_uuids, _duplicates, callback) => {
+      scanCount += 1;
+      callback?.();
+      if (scanCount >= 2) {
+        native.emit('discover', peripheral);
+      }
+    });
+    Object.assign(native, {
+      connectAsync: jest.fn(
+        () =>
+          new Promise<typeof peripheral>(resolve => {
+            resolveDirect = resolve;
+          })
+      ),
+    });
+
+    // Attempt 1: scan misses, direct connect times out.
+    const firstAttempt = handlers.get(EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT)?.({}, peripheral.id);
+    await flushCallbacks();
+    jest.advanceTimersByTime(1500);
+    await flushCallbacks();
+    jest.advanceTimersByTime(2000);
+    await flushCallbacks();
+    expect(await firstAttempt).toMatchObject({ success: false });
+
+    // Late direct connect resolves and starts an unconfirmed 3s orphan teardown.
+    peripheral.state = 'connected';
+    peripheral.disconnect.mockImplementationOnce(() => {
+      callOrder.push('orphan-peripheral-disconnect');
+      peripheral.state = 'disconnecting';
+    });
+    native.disconnect.mockImplementation(() => {
+      callOrder.push('orphan-native-disconnect-by-id');
+    });
+    peripheral.connect.mockImplementation((callback: (error?: Error) => void) => {
+      callOrder.push('new-peripheral-connect');
+      peripheral.state = 'connected';
+      callback();
+    });
+
+    resolveDirect(peripheral);
+    await flushCallbacks();
+    expect(callOrder).toEqual(['orphan-peripheral-disconnect']);
+
+    // New acquire arrives during the 3s unconfirmed orphan teardown window.
+    const secondAttempt = handlers.get(EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT)?.(
+      {},
+      peripheral.id
+    );
+    await flushCallbacks();
+    // New connect must wait while orphan teardown is still in flight.
+    expect(callOrder).toEqual(['orphan-peripheral-disconnect']);
+
+    // Orphan teardown times out at 3s, runs by-ID disconnect, and releases the new acquire.
+    jest.advanceTimersByTime(sdk.BLE_DISCONNECT_CONFIRM_TIMEOUT_MS);
+    await flushCallbacks();
+    jest.advanceTimersByTime(600);
+    await flushCallbacks();
+    await expect(secondAttempt).resolves.toBeUndefined();
+
+    // All orphan teardown disconnect calls finished BEFORE the new connect started.
+    const byIdIndex = callOrder.indexOf('orphan-native-disconnect-by-id');
+    const newConnectIndex = callOrder.indexOf('new-peripheral-connect');
+    expect(byIdIndex).toBeGreaterThan(-1);
+    expect(newConnectIndex).toBeGreaterThan(byIdIndex);
+    expect(native.disconnect).toHaveBeenCalledTimes(1);
+
+    await sdk.disposeNobleBleSupport();
+    expect(jest.getTimerCount()).toBe(0);
+  });
 });
