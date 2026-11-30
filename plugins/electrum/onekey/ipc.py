@@ -3,7 +3,7 @@ import threading
 import time
 import uuid
 
-from .device import Session, SessionError
+from .device import WALLET_MODES, Session, SessionError
 from .frame import SeqCounter
 from .link import LinkError
 from .usb import list_paths, open_path
@@ -119,7 +119,7 @@ class Helper:
             if op == "state":
                 return session.state()
             if op == "open":
-                if params.get("mode") not in ("standard", "current", "attach", "select-hidden"):
+                if params.get("mode") not in WALLET_MODES:
                     raise SessionError("INVALID_REQUEST")
                 return session.open(params["mode"])
             if op == "xpub":

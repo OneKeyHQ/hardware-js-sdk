@@ -198,10 +198,6 @@ class OneKeyClient(HardwareClientBase):
                 raise UserFacingException(_(
                     "Passphrase is disabled on this OneKey. Enable passphrase in device settings first."
                 )) from None
-            if error.code == "ATTACH_PIN_DISABLED":
-                raise UserFacingException(_(
-                    "No Attach PIN is set on this OneKey. Set one up on the device, or choose another wallet."
-                )) from None
             if error.link_failed or error.code in ("DEVICE_MISMATCH", "STALE", "UNSUPPORTED",
                                                    "USB_UNAVAILABLE", "TIMEOUT", "PROTOCOL"):
                 self._fatal_error = True

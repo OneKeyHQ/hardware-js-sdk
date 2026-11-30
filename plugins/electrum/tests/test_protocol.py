@@ -829,36 +829,28 @@ class TestInteractiveDeadline(unittest.TestCase):
         session._call(codec.DEVICE_STATUS_GET, b"", codec.DEVICE_STATUS)
         self.assertEqual([5.0] * 4, seen)
 
-    def test_attach_mode_asks_attach_pin_and_binds_that_wallet(self):
-        for state in ("locked", "main", "attach"):
-            with self.subTest(state=state):
-                device = Scripted()
-                device.attach_to_pin_enabled = True
-                if state != "locked":
-                    device.locked = False
-                    device.device_id = "synthetic-device"
-                    device.unlocked_by_attach = state == "attach"
-                    device.install_session(device.hidden if state == "attach" else None)
-                helper, device = helper_for(device)
-                opened = call(helper, "open", {"connectId": "usb1", "mode": "attach"})
-                self.assertEqual("hidden", opened["walletType"])
-                self.assertEqual(device.hidden, opened["passphraseState"])
-                self.assertEqual([] if state == "attach" else [codec.PIN_ATTACH], device.pins)
-                self.assertEqual([], device.on_device)
-
-    def test_attach_mode_without_attach_pin_fails_before_asking(self):
+    def test_attach_mode_is_gone_and_attach_pin_still_opens_its_wallet(self):
         device = Scripted()
-        device.locked = False
-        device.device_id = "synthetic-device"
-        device.attach_to_pin_enabled = False
+        device.attach_to_pin_enabled = True
         helper, device = helper_for(device)
-        self.assertIs(False, call(helper, "state", {"connectId": "usb1"})["attachPinEnabled"])
         with self.assertRaises(HelperError) as raised:
             call(helper, "open", {"connectId": "usb1", "mode": "attach"})
-        self.assertEqual("ATTACH_PIN_DISABLED", raised.exception.code)
+        self.assertEqual("INVALID_REQUEST", raised.exception.code)
         self.assertEqual([], device.pins)
+        # An Attach PIN wallet is opened by following the device unlock.
+        device.pin_any_as_attach = True
+        opened = call(helper, "open", {"connectId": "usb1", "mode": "current"})
+        self.assertEqual("hidden", opened["walletType"])
+        self.assertEqual([codec.PIN_ANY], device.pins)
+        self.assertEqual([], device.on_device)
+        # The state still reports the Attach PIN setting (None while locked).
+        unlocked = Scripted()
+        unlocked.locked = False
+        unlocked.device_id = "synthetic-device"
+        unlocked.attach_to_pin_enabled = False
+        helper, unlocked = helper_for(unlocked)
+        self.assertIs(False, call(helper, "state", {"connectId": "usb1"})["attachPinEnabled"])
         locked = Scripted()
-        locked.attach_to_pin_enabled = True
         helper, locked = helper_for(locked)
         self.assertIsNone(call(helper, "state", {"connectId": "usb1"})["attachPinEnabled"])
 

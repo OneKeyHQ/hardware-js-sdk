@@ -40,7 +40,7 @@ _INTERACTIVE_CALLS = frozenset((codec.DEVICE_SESSION_ASK_PIN, codec.DEVICE_SESSI
                                 codec.GET_ADDRESS, codec.SIGN_MESSAGE, codec.SIGN_TX, codec.TX_ACK))
 INTERACTIVE_STEP_TIMEOUT = 120
 INTERACTIVE_OPERATION_BUDGET = 900
-WALLET_MODES = ("standard", "current", "attach", "select-hidden")
+WALLET_MODES = ("standard", "current", "select-hidden")
 # Older firmware may omit the cancel subcode. Same narrow fallback as
 # packages/core DeviceCommands.ts; any other subcode-free ProcessError is a real failure.
 _LEGACY_CANCEL_MESSAGE = re.compile(
@@ -310,22 +310,6 @@ class Session:
                     self._passphrase("", on_device=False)
                 _address, session_id = self._session()
                 wallet_type, passphrase_state = "standard", None
-        elif mode == "attach":
-            # New wallet from the Attach PIN slot. An existing attach unlock is used
-            # as is; otherwise AskPin AttachToPin collects that PIN on the device.
-            if status.get("unlocked") is True and status.get("attach_to_pin_enabled") is False:
-                # No Attach PIN wallet exists on this device; do not ask for one.
-                _fail("ATTACH_PIN_DISABLED")
-            if status.get("unlocked") is not True or status.get("unlocked_by_attach_to_pin") is not True:
-                self._pin(codec.PIN_ATTACH)
-                status, info = self.identity()
-            if status.get("unlocked_by_attach_to_pin") is not True:
-                _fail("WALLET_MISMATCH")
-            # The attach slot loads its bound passphrase wallet. The binding is the
-            # same public identity as an on-device hidden wallet, so restore can use
-            # either PIN path and still prove the wallet by btc_test_address.
-            passphrase_state, session_id = self._session()
-            wallet_type = "hidden"
         else:
             status, info = self._main_pin(status, info)
             if status.get("passphrase_enabled") is not True:
