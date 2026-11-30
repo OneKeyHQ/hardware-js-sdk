@@ -2383,8 +2383,8 @@ function connectDevice(deviceId: string, webContents: WebContents): Promise<void
 
 async function connectDeviceOnce(deviceId: string, webContents: WebContents): Promise<void> {
   await initializeNoble();
+  // Renewal sends CONNECT on every reuse; keep peripheral IDs out of routine INFO logs.
   logger?.info('[NobleBLE] Connect device request:', {
-    deviceId,
     hasDiscovered: discoveredDevices.has(deviceId),
     hasConnected: connectedDevices.has(deviceId),
     hasCharacteristics: deviceCharacteristics.has(deviceId),
@@ -2457,7 +2457,7 @@ async function connectDeviceOnce(deviceId: string, webContents: WebContents): Pr
   // service UUIDs and therefore never reaches handleDeviceDiscovered.
   rememberBleName(deviceId, peripheral.advertisement?.localName);
 
-  logger?.info('[NobleBLE] Connecting to device:', deviceId);
+  logger?.info('[NobleBLE] Connecting to device');
 
   // Check if device is already connected
   if (peripheral.state === 'connected') {
@@ -2848,7 +2848,6 @@ export function setupNobleBleHandlers(webContents: WebContents): void {
       EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT,
       async (_event: IpcMainInvokeEvent, deviceId: string) => {
         logger?.info('[NobleBLE] IPC CONNECT request received:', {
-          deviceId,
           hasPeripheral: connectedDevices.has(deviceId),
           hasCharacteristics: deviceCharacteristics.has(deviceId),
           totalConnectedDevices: connectedDevices.size,
