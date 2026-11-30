@@ -167,6 +167,53 @@ class TestOneKeyClient(unittest.TestCase):
             self.assertEqual(saved["deviceId"], client.device_id)
             self.assertNotIn("select-hidden", json.dumps([call.args for call in helper.call.call_args_list]))
 
+    def test_new_wallet_follows_the_device_unlock_and_asks_only_for_passphrase(self):
+        standard = dict(deviceId=STATE["deviceId"], serialNo=STATE["serialNo"],
+                        walletType="standard", passphraseState=None)
+        cases = (
+            # (open "current" result, passphraseEnabled, dialog answer, expected ops, expected wallet)
+            (BINDING, None, None, ["open", "xpub"], "hidden"),  # Attach PIN unlock: Ledger-style, no dialog
+            (standard, False, None, ["open", "state", "xpub"], "standard"),
+            (standard, True, "standard", ["open", "state", "xpub"], "standard"),
+            (standard, True, "select-hidden", ["open", "state", "open", "xpub"], "hidden"),
+            (standard, True, None, ["open", "state"], None),  # dialog cancelled
+        )
+        for opened, passphrase, answer, ops, wallet in cases:
+            with self.subTest(wallet=opened["walletType"], passphrase=passphrase, answer=answer):
+                client, helper, handler = self.make_client()
+                handler.choose_passphrase_wallet.return_value = answer
+                xpub = self.public_key()
+                responses = [opened]
+                if opened["walletType"] == "standard":
+                    responses.append(dict(STATE, passphraseEnabled=passphrase, attachPinEnabled=None))
+                if answer == "select-hidden":
+                    responses.append(BINDING)
+                responses.append(dict(xpub=xpub, rootFingerprint=None))
+                helper.call.reset_mock()
+                helper.call.side_effect = responses
+                client.begin_new_wallet_selection()
+                client.request_wallet_mode("new")
+                if wallet is None:
+                    with self.assertRaises(UserCancelled):
+                        client.get_xpub("m/84'/0'/0'", "p2wpkh")
+                    self.assertIsNone(client.binding)
+                else:
+                    self.assertEqual(xpub, client.get_xpub("m/84'/0'/0'", "p2wpkh"))
+                    self.assertEqual(wallet, client.binding["walletType"])
+                calls = helper.call.call_args_list
+                self.assertEqual(ops, [call.args[0] for call in calls])
+                self.assertEqual(["current"] + (["select-hidden"] if answer == "select-hidden" else []),
+                                 [call.args[1]["mode"] for call in calls if call.args[0] == "open"])
+                if passphrase is True:
+                    handler.choose_passphrase_wallet.assert_called_once_with()
+                else:
+                    handler.choose_passphrase_wallet.assert_not_called()
+
+    def test_attach_mode_is_no_longer_a_wizard_request(self):
+        client, _, _ = self.make_client()
+        with self.assertRaises(UserFacingException):
+            client.request_wallet_mode("attach")
+
     def test_new_wallet_fetch_does_not_reuse_the_previous_selection(self):
         client, helper, handler = self.make_client()
         client.binding = dict(BINDING)
@@ -1378,20 +1425,21 @@ class TestOneKeyMultisig(unittest.TestCase):
             with mock.patch("electrum.gui.qt.wizard.wallet.WCHWXPub.get_xpub_from_client", return_value="xpub") as parent:
                 self.assertEqual("xpub", WCOneKeyXPub.get_xpub_from_client(step, client, path, xtype))
             client.begin_new_wallet_selection.assert_called_once()
-            client.request_wallet_mode.assert_called_once_with("standard")
+            client.request_wallet_mode.assert_called_once_with("new")
             parent.assert_called_once_with(client, path, xtype)
         step.wizard_data = {"wallet_type": "standard"}
         client.reset_mock()
         with mock.patch("electrum.gui.qt.wizard.wallet.WCHWXPub.get_xpub_from_client", return_value="xpub") as parent:
             self.assertEqual("xpub", WCOneKeyXPub.get_xpub_from_client(step, client, "m/44'/0'/0'", "standard"))
         client.begin_new_wallet_selection.assert_called_once()
-        client.request_wallet_mode.assert_called_once_with("standard")
+        # A stale wizard choice from an older build is ignored: the device unlock decides.
+        client.request_wallet_mode.assert_called_once_with("new")
         parent.assert_called_once()
         step.wizard_data = {"wallet_type": "standard", "onekey_wallet_mode": "select-hidden"}
         client.reset_mock()
         with mock.patch("electrum.gui.qt.wizard.wallet.WCHWXPub.get_xpub_from_client", return_value="xpub"):
             self.assertEqual("xpub", WCOneKeyXPub.get_xpub_from_client(step, client, "m/84'/0'/0'", "p2wpkh"))
-        client.request_wallet_mode.assert_called_once_with("select-hidden")
+        client.request_wallet_mode.assert_called_once_with("new")
         step.wizard_data = {"wallet_type": "imported"}
         client.reset_mock()
         with self.assertRaisesRegex(UserFacingException, "Only standard and multisig"):
@@ -1713,12 +1761,12 @@ class TestOneKeyWizardRepairs(unittest.TestCase):
                         mock.patch.object(helper, "close", wraps=helper.close) as close, \
                         mock.patch.object(helper, "shutdown", wraps=helper.shutdown) as shutdown:
                     future = _hwd_comms_executor.submit(
-                        self.qt.WCOneKeyScript._wallet_options_known_off, component, token, mock.Mock())
+                        self.qt._ensure_wizard_client, component, info, mock.Mock(), cancelled=token)
                     try:
                         self.assertTrue(entered.wait(1))
                     finally:
                         token.set()
-                    self.assertEqual((None, None), future.result(timeout=1))
+                    self.assertIsNone(future.result(timeout=1))
                     _hwd_comms_executor.submit(lambda: None).result(timeout=1)
                     close.assert_not_called()
                     shutdown.assert_not_called()
@@ -1761,8 +1809,7 @@ class TestOneKeyWizardRepairs(unittest.TestCase):
                 try:
                     with mock.patch.object(constants, "net", network), \
                             mock.patch("electrum.gui.qt.wizard.wallet.xpub_type", return_value="standard"), \
-                            mock.patch.object(self.qt.WCScriptAndDerivation, "on_ready", ready), \
-                            mock.patch.object(step, "_start_passphrase_probe"):
+                            mock.patch.object(self.qt.WCScriptAndDerivation, "on_ready", ready):
                         step.on_ready()
                         legacy = next(c for c in step.choice_w.choices if c.key == "standard")
                         self.assertEqual(replacement if network is constants.BitcoinTestnet else "m/45h/0",
@@ -1778,195 +1825,6 @@ class TestOneKeyWizardRepairs(unittest.TestCase):
                             with self.assertRaises(UserFacingException) as error:
                                 account_path("m/45'/0", "standard")
                             self.assertNotIn("BIP45", str(error.exception))
-                finally:
-                    step.close()
-
-    def test_wallet_warning_refresh_preserves_choice_and_unblocks_next(self):
-        from PyQt6.QtWidgets import QApplication
-        from electrum.plugin import _hwd_comms_executor
-
-        app = QApplication.instance() or QApplication([])
-        for mode, passphrase, attach, warning in (("select-hidden", False, True, "Passphrase is disabled"),
-                                                 ("attach", False, True, "Passphrase is disabled"),
-                                                 ("attach", True, False, "No Attach PIN")):
-            with self.subTest(mode=mode, warning=warning):
-                client = mock.Mock(passphrase_enabled=passphrase, attach_pin_enabled=attach)
-                client.has_usable_connection_with_device.return_value = True
-                manager = mock.Mock()
-                manager.client_by_id.return_value = client
-                info = SimpleNamespace(device=SimpleNamespace(id_=STATE["serialNo"]))
-                component = self.wizard_component(mock.Mock(), manager, dict(
-                    wallet_type="standard", keystore_type="hardware", hardware_device=("onekey", info),
-                    onekey_wallet_mode="standard"))
-                component.wizard.check_multisig_constraints = lambda _data: (True, "")
-                step = self.qt.WCOneKeyScript(None, component.wizard)
-                step.wizard_data = component.wizard_data
-                try:
-                    step.on_ready()
-                    choice = step.hidden_cb if mode == "select-hidden" else step.attach_cb
-                    choice.setChecked(True)
-                    _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                    app.processEvents()
-                    self.assertTrue(choice.isChecked())
-                    self.assertFalse(step.valid)
-                    self.assertIn(warning, step.warn_label.label.text())
-                    self.assertFalse(step.refresh_button.isHidden())
-                    self.assertTrue(step.refresh_button.isEnabled())
-                    client.passphrase_enabled = client.attach_pin_enabled = True
-                    step.refresh_button.click()
-                    self.assertTrue(choice.isChecked())
-                    self.assertFalse(step.valid)
-                    self.assertFalse(step.refresh_button.isEnabled())
-                    _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                    app.processEvents()
-                    self.assertEqual(2, client.has_usable_connection_with_device.call_count)
-                    self.assertTrue(choice.isChecked())
-                    self.assertFalse(choice.isHidden())
-                    self.assertEqual(mode, step.wizard_data["onekey_wallet_mode"])
-                    self.assertTrue(step.valid)
-                    self.assertEqual("", step.warn_label.label.text())
-                    self.assertTrue(step.refresh_button.isHidden())
-                finally:
-                    step.close()
-
-    def test_wallet_warning_refresh_unavailable_preserves_block_until_enabled(self):
-        from PyQt6.QtWidgets import QApplication
-        from electrum.plugin import _hwd_comms_executor
-
-        app = QApplication.instance() or QApplication([])
-        for mode, passphrase, attach, warning in (("select-hidden", False, True, "Passphrase is disabled"),
-                                                 ("attach", False, True, "Passphrase is disabled"),
-                                                 ("attach", True, False, "No Attach PIN")):
-            for unavailable in ("connection", "exception", "lookup", "missing-client", "unknown-status"):
-                with self.subTest(mode=mode, warning=warning, unavailable=unavailable):
-                    client = mock.Mock(passphrase_enabled=passphrase, attach_pin_enabled=attach)
-                    client.has_usable_connection_with_device.return_value = True
-                    manager = mock.Mock()
-                    manager.client_by_id.return_value = client
-                    info = SimpleNamespace(device=SimpleNamespace(id_=STATE["serialNo"]))
-                    component = self.wizard_component(mock.Mock(), manager, dict(
-                        wallet_type="standard", keystore_type="hardware", hardware_device=("onekey", info),
-                        onekey_wallet_mode="standard"))
-                    component.wizard.check_multisig_constraints = lambda _data: (True, "")
-                    step = self.qt.WCOneKeyScript(None, component.wizard)
-                    step.wizard_data = component.wizard_data
-                    try:
-                        step.on_ready()
-                        choice = step.hidden_cb if mode == "select-hidden" else step.attach_cb
-                        choice.setChecked(True)
-                        _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                        app.processEvents()
-                        self.assertFalse(step.valid)
-                        self.assertIn(warning, step.warn_label.label.text())
-
-                        if unavailable == "connection":
-                            client.has_usable_connection_with_device.return_value = False
-                        elif unavailable == "exception":
-                            client.has_usable_connection_with_device.side_effect = RuntimeError("unavailable")
-                        elif unavailable == "lookup":
-                            manager.client_by_id.side_effect = RuntimeError("unavailable")
-                        elif unavailable == "missing-client":
-                            manager.client_by_id.return_value = None
-                        else:
-                            client.passphrase_enabled = client.attach_pin_enabled = None
-                        step.refresh_button.click()
-                        self.assertFalse(step.valid)
-                        self.assertFalse(step.refresh_button.isEnabled())
-                        _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                        app.processEvents()
-                        self.assertTrue(choice.isChecked())
-                        self.assertFalse(choice.isHidden())
-                        self.assertEqual(mode, step.wizard_data["onekey_wallet_mode"])
-                        self.assertFalse(step.valid)
-                        self.assertIn(warning, step.warn_label.label.text())
-                        self.assertFalse(step.refresh_button.isHidden())
-                        self.assertTrue(step.refresh_button.isEnabled())
-
-                        manager.client_by_id.side_effect = None
-                        manager.client_by_id.return_value = client
-                        client.has_usable_connection_with_device.side_effect = None
-                        client.has_usable_connection_with_device.return_value = True
-                        client.passphrase_enabled = client.attach_pin_enabled = True
-                        step.refresh_button.click()
-                        _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                        app.processEvents()
-                        self.assertTrue(choice.isChecked())
-                        self.assertEqual(mode, step.wizard_data["onekey_wallet_mode"])
-                        self.assertTrue(step.valid)
-                        self.assertEqual("", step.warn_label.label.text())
-                        self.assertTrue(step.refresh_button.isHidden())
-                    finally:
-                        step.close()
-
-    def test_refresh_repairs_a_client_closed_by_unplug(self):
-        from PyQt6.QtWidgets import QApplication
-        from electrum.plugin import _hwd_comms_executor
-
-        app = QApplication.instance() or QApplication([])
-        for mode, warning in (("select-hidden", "Passphrase is disabled"), ("attach", "No Attach PIN")):
-            with self.subTest(mode=mode):
-                old = mock.Mock(passphrase_enabled=mode != "select-hidden", attach_pin_enabled=False)
-                old.attached.return_value = True
-                old.has_usable_connection_with_device.return_value = True
-                manager = mock.Mock()
-                manager.client_by_id.side_effect = lambda *_a, **_k: old
-                plugin = mock.Mock()
-                gui = threading.current_thread()
-                handler_threads = []
-                plugin.create_handler.side_effect = lambda _w: handler_threads.append(threading.current_thread()) \
-                    or mock.Mock(name="handler")
-                plugin.enumerate_for_recovery.return_value = []
-                info = SimpleNamespace(device=SimpleNamespace(id_=STATE["serialNo"]), plugin_name="onekey")
-                component = self.wizard_component(plugin, manager, dict(
-                    wallet_type="standard", keystore_type="hardware", hardware_device=("onekey", info),
-                    onekey_wallet_mode="standard"))
-                component.wizard.check_multisig_constraints = lambda _data: (True, "")
-                step = self.qt.WCOneKeyScript(None, component.wizard)
-                step.wizard_data = component.wizard_data
-
-                def settle():
-                    _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                    app.processEvents()
-
-                try:
-                    step.on_ready()
-                    choice = step.hidden_cb if mode == "select-hidden" else step.attach_cb
-                    choice.setChecked(True)
-                    settle()
-                    self.assertFalse(step.valid)
-
-                    def unplugged(**_kwargs):
-                        # The failed read closes the cached client, as OneKeyClient does.
-                        old.attached.return_value = False
-                        return False
-
-                    old.has_usable_connection_with_device.side_effect = unplugged
-                    step.refresh_button.click()
-                    settle()
-                    # Still unplugged: Refresh finds no device and keeps the block.
-                    step.refresh_button.click()
-                    settle()
-                    plugin.enumerate_for_recovery.assert_called()
-                    manager.create_client.assert_not_called()
-                    self.assertFalse(step.valid)
-                    self.assertIn(warning, step.warn_label.label.text())
-
-                    # Replugged with the setting enabled: Refresh re-pairs the same serial.
-                    new = mock.Mock(passphrase_enabled=True, attach_pin_enabled=True)
-                    new.has_usable_connection_with_device.return_value = True
-                    device = SimpleNamespace(id_=STATE["serialNo"])
-                    plugin.enumerate_for_recovery.return_value = [SimpleNamespace(id_="other"), device]
-                    manager.create_client.return_value = new
-                    step.refresh_button.click()
-                    settle()
-                    manager.create_client.assert_called_once()
-                    self.assertIs(device, manager.create_client.call_args.args[0])
-                    new.has_usable_connection_with_device.assert_called()
-                    self.assertEqual([gui], handler_threads, "the Qt handler is built once, on the GUI thread")
-                    self.assertTrue(choice.isChecked())
-                    self.assertEqual(mode, step.wizard_data["onekey_wallet_mode"])
-                    self.assertTrue(step.valid)
-                    self.assertTrue(step.refresh_button.isHidden())
                 finally:
                     step.close()
 
@@ -2032,20 +1890,13 @@ class TestOneKeyWizardRepairs(unittest.TestCase):
                     self.assertEqual(set(), plugin._live_clients)
                     plugin.helper.release.assert_called_once_with(device.path)
 
-    def test_current_cosigner_features_and_mode_are_used_on_both_pages(self):
+    def test_xpub_page_uses_the_current_cosigner_device_and_follows_its_unlock(self):
         first = SimpleNamespace(device=SimpleNamespace(id_="first"))
         second = SimpleNamespace(device=SimpleNamespace(id_="second"))
-        clients = {"first": mock.Mock(passphrase_enabled=False), "second": mock.Mock(passphrase_enabled=True)}
-        manager = mock.Mock()
-        manager.client_by_id.side_effect = lambda serial, **_: clients[serial]
-        data = dict(wallet_type="multisig", hardware_device=("onekey", first),
-                    onekey_wallet_mode="standard", multisig_current_cosigner=2,
-                    multisig_cosigner_data={"2": dict(hardware_device=("onekey", second),
-                                                     onekey_wallet_mode="select-hidden")})
-        step = self.wizard_component(mock.Mock(), manager, data)
-        self.assertFalse(self.qt.WCOneKeyScript._passphrase_known_disabled(step))
-        manager.client_by_id.assert_called_once_with("second", scan_now=False)
-        clients["second"].has_usable_connection_with_device.assert_called_once()
+        client = mock.Mock()
+        data = dict(wallet_type="multisig", hardware_device=("onekey", first), multisig_current_cosigner=2,
+                    multisig_cosigner_data={"2": dict(hardware_device=("onekey", second))})
+        step = self.wizard_component(mock.Mock(), mock.Mock(), data)
         xpub_step = self.qt.WCOneKeyXPub.__new__(self.qt.WCOneKeyXPub)
         xpub_step.wizard, xpub_step.wizard_data = step.wizard, data
         with mock.patch.object(self.qt, "_ensure_wizard_client") as ensure, \
@@ -2053,252 +1904,9 @@ class TestOneKeyWizardRepairs(unittest.TestCase):
             xpub_step.on_ready()
         ensure.assert_called_once_with(xpub_step, second)
         with mock.patch.object(self.qt.WCHWXPub, "get_xpub_from_client", return_value="xpub"):
-            xpub_step.get_xpub_from_client(clients["second"], "m/48'/0'/0'/2'", "p2wsh")
-        clients["second"].request_wallet_mode.assert_called_once_with("select-hidden")
-        script_step = self.qt.WCOneKeyScript.__new__(self.qt.WCOneKeyScript)
-        script_step.wizard, script_step.wizard_data = step.wizard, data
-        script_step.hidden_cb = mock.Mock()
-        script_step.hidden_cb.isVisible.return_value = True
-        script_step.hidden_cb.isChecked.return_value = False
-        with mock.patch.object(self.qt.WCScriptAndDerivation, "apply"):
-            script_step.apply()
-        self.assertEqual("standard", data["multisig_cosigner_data"]["2"]["onekey_wallet_mode"])
-        self.assertEqual("standard", data["onekey_wallet_mode"])
-
-    def test_script_page_refreshes_disabled_features_and_preserves_unknown_choice(self):
-        client = mock.Mock(passphrase_enabled=False)
-        manager = mock.Mock()
-        manager.client_by_id.return_value = client
-        info = SimpleNamespace(device=SimpleNamespace(id_=STATE["serialNo"]))
-        step = self.wizard_component(mock.Mock(), manager, dict(hardware_device=("onekey", info)))
-        for current in (True, False, None):
-            def refresh():
-                self.assertTrue(threading.current_thread().name.startswith("hwd_comms_thread"))
-                client.passphrase_enabled = current
-                return True
-            client.has_usable_connection_with_device.side_effect = refresh
-            self.assertEqual(current is False, self.qt.WCOneKeyScript._passphrase_known_disabled(step))
-        client.has_usable_connection_with_device.return_value = False
-        client.has_usable_connection_with_device.side_effect = None
-        client.passphrase_enabled = False
-        self.assertFalse(self.qt.WCOneKeyScript._passphrase_known_disabled(step))
-
-    def test_script_page_returns_while_probe_waits_and_updates_via_qt_signal(self):
-        from PyQt6.QtWidgets import QApplication
-        from electrum.plugin import _hwd_comms_executor
-
-        app = QApplication.instance() or QApplication([])
-        for enabled, usable in ((False, True), (True, True), (None, True), (False, False)):
-            with self.subTest(enabled=enabled, usable=usable):
-                entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-                client = mock.Mock(passphrase_enabled=False)
-
-                def refresh(**_kwargs):
-                    self.assertTrue(threading.current_thread().name.startswith("hwd_comms_thread"))
-                    entered.set()
-                    try:
-                        release.wait(1)
-                        client.passphrase_enabled = enabled
-                        return usable
-                    finally:
-                        finished.set()
-
-                client.has_usable_connection_with_device.side_effect = refresh
-                manager = mock.Mock()
-                manager.client_by_id.return_value = client
-                info = SimpleNamespace(device=SimpleNamespace(id_=STATE["serialNo"]))
-                component = self.wizard_component(mock.Mock(), manager, dict(
-                    hardware_device=("onekey", info), onekey_wallet_mode="select-hidden"))
-                step = self.qt.WCOneKeyScript(None, component.wizard)
-                step.wizard_data = component.wizard_data
-                applied_on = []
-                step.apply = mock.Mock(side_effect=lambda: applied_on.append(threading.current_thread()))
-                step.validate = mock.Mock()
-                try:
-                    with mock.patch.object(self.qt.WCScriptAndDerivation, "on_ready"):
-                        step.on_ready()
-                    self.assertTrue(entered.wait(1))
-                    self.assertFalse(finished.is_set(), "on_ready waited for hardware I/O")
-                    self.assertFalse(step.hidden_cb.isHidden())
-                    self.assertTrue(step.hidden_cb.isChecked())
-                    release.set()
-                    _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                    # The hardware task must queue the UI update, not touch the widget itself.
-                    self.assertFalse(step.hidden_cb.isHidden())
-                    app.processEvents()
-                    disabled = enabled is False and usable
-                    # A ticked hidden choice is never cleared behind the user's back.
-                    self.assertFalse(step.hidden_cb.isHidden())
-                    self.assertTrue(step.hidden_cb.isChecked())
-                    self.assertEqual(disabled, step._passphrase_disabled)
-                    self.assertEqual(disabled, step.attach_cb.isHidden())
-                    self.assertEqual([threading.main_thread()] * 2, applied_on)
-                finally:
-                    release.set()
-                    _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                    app.processEvents()
-                    step.close()
-
-    def test_hidden_choice_waits_for_probe_and_leaving_cancels_it(self):
-        from PyQt6.QtGui import QHideEvent, QShowEvent
-        from PyQt6.QtWidgets import QApplication
-        from electrum.plugin import _hwd_comms_executor
-
-        app = QApplication.instance() or QApplication([])
-        entered, tokens = threading.Event(), []
-        client = mock.Mock(passphrase_enabled=False)
-
-        def refresh(*, cancelled):
-            tokens.append(cancelled)
-            entered.set()
-            cancelled.wait(2)
-            return False
-
-        client.has_usable_connection_with_device.side_effect = refresh
-        manager = mock.Mock()
-        manager.client_by_id.return_value = client
-        info = SimpleNamespace(device=SimpleNamespace(id_=STATE["serialNo"]))
-        component = self.wizard_component(mock.Mock(), manager, dict(
-            hardware_device=("onekey", info), onekey_wallet_mode="select-hidden"))
-        step = self.qt.WCOneKeyScript(None, component.wizard)
-        step.wizard_data = component.wizard_data
-        step.apply = mock.Mock()
-        valid_after_base = []
-
-        def base_validate(page):
-            page.valid = True
-            valid_after_base.append(True)
-
-        try:
-            with mock.patch.object(self.qt.WCScriptAndDerivation, "on_ready"), \
-                    mock.patch.object(self.qt.WCScriptAndDerivation, "validate", base_validate):
-                step.on_ready()
-                self.assertTrue(entered.wait(1))
-                # Checked hidden choice stays blocked while the status request runs.
-                self.assertTrue(step.hidden_cb.isChecked())
-                self.assertFalse(step.valid)
-                step.hidden_cb.setChecked(False)
-                self.assertTrue(step.valid)
-                step.hidden_cb.setChecked(True)
-                self.assertFalse(step.valid)
-                # Leaving the page cancels the device request.
-                step.hideEvent(QHideEvent())
-                self.assertTrue(tokens[0].is_set())
-                _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-                app.processEvents()
-                self.assertTrue(step.valid)
-                # Coming back starts a fresh probe with a new token.
-                entered.clear()
-                step.showEvent(QShowEvent())
-                self.assertTrue(entered.wait(1))
-                self.assertEqual(2, len(tokens))
-                self.assertFalse(tokens[1].is_set())
-                self.assertFalse(step.valid)
-        finally:
-            for token in tokens:
-                token.set()
-            _hwd_comms_executor.submit(lambda: None).result(timeout=2)
-            app.processEvents()
-            step.close()
-
-    def test_disabled_passphrase_keeps_choice_and_drops_queued_result(self):
-        from PyQt6.QtGui import QHideEvent
-        from PyQt6.QtWidgets import QApplication, QLabel
-
-        app = QApplication.instance() or QApplication([])  # noqa: F841 (keep alive)
-        info = SimpleNamespace(device=SimpleNamespace(id_=STATE["serialNo"]))
-        component = self.wizard_component(mock.Mock(), mock.Mock(), dict(
-            hardware_device=("onekey", info), onekey_wallet_mode="attach"))
-        step = self.qt.WCOneKeyScript(None, component.wizard)
-        step.wizard_data = component.wizard_data
-        step.warn_label = QLabel()
-
-        def base_validate(page):
-            # Electrum's WCScriptAndDerivation.validate() applies the page first.
-            page.apply()
-            page.valid = True
-
-        try:
-            with mock.patch.object(self.qt.WCScriptAndDerivation, "on_ready"), \
-                    mock.patch.object(self.qt.WCScriptAndDerivation, "apply"), \
-                    mock.patch.object(self.qt.WCScriptAndDerivation, "validate", base_validate), \
-                    mock.patch.object(self.qt, "_hwd_comms_executor"):
-                step.on_ready()
-                self.assertTrue(step.attach_cb.isChecked())
-                self.assertEqual("attach", step.wizard_data["onekey_wallet_mode"])
-                # Choices are exclusive.
-                step.hidden_cb.setChecked(True)
-                self.assertFalse(step.attach_cb.isChecked())
-                self.assertEqual("select-hidden", step.wizard_data["onekey_wallet_mode"])
-                # Disabled passphrase keeps the ticked choice and blocks Next with a reason.
-                step._on_passphrase_status(step._passphrase_request, True)
-                self.assertTrue(step.hidden_cb.isChecked())
-                self.assertFalse(step.hidden_cb.isHidden())
-                self.assertTrue(step.attach_cb.isHidden())
-                self.assertFalse(step.valid)
-                self.assertIn("Passphrase is disabled", step.warn_label.text())
-                self.assertEqual("select-hidden", step.wizard_data["onekey_wallet_mode"])
-                # Unticking is the user's explicit switch to the standard wallet.
-                step.hidden_cb.setChecked(False)
-                self.assertTrue(step.valid)
-                self.assertTrue(step.hidden_cb.isHidden())
-                self.assertEqual("standard", step.wizard_data["onekey_wallet_mode"])
-                # A result queued before the page was left is discarded.
-                step.on_ready()
-                queued = step._passphrase_request
-                step.hideEvent(QHideEvent())
-                step._on_passphrase_status(queued, True)
-                self.assertFalse(step._passphrase_disabled)
-                self.assertFalse(step.attach_cb.isHidden())
-        finally:
-            step.close()
-
-    def test_missing_attach_pin_gates_only_the_attach_choice(self):
-        from PyQt6.QtWidgets import QApplication, QLabel
-
-        app = QApplication.instance() or QApplication([])  # noqa: F841 (keep alive)
-        client = mock.Mock(passphrase_enabled=True, attach_pin_enabled=False)
-        client.has_usable_connection_with_device.return_value = True
-        manager = mock.Mock()
-        manager.client_by_id.return_value = client
-        info = SimpleNamespace(device=SimpleNamespace(id_=STATE["serialNo"]))
-        for mode in ("attach", "standard"):
-            with self.subTest(mode=mode):
-                component = self.wizard_component(mock.Mock(), manager, dict(
-                    hardware_device=("onekey", info), onekey_wallet_mode=mode))
-                step = self.qt.WCOneKeyScript(None, component.wizard)
-                step.wizard_data = component.wizard_data
-                step.warn_label = QLabel()
-
-                def base_validate(page):
-                    page.apply()
-                    page.valid = True
-
-                try:
-                    with mock.patch.object(self.qt.WCScriptAndDerivation, "on_ready"), \
-                            mock.patch.object(self.qt.WCScriptAndDerivation, "apply"), \
-                            mock.patch.object(self.qt.WCScriptAndDerivation, "validate", base_validate), \
-                            mock.patch.object(self.qt, "_hwd_comms_executor"):
-                        step.on_ready()
-                        self.assertEqual((False, True), run_in_hwd_thread(
-                            lambda: self.qt.WCOneKeyScript._wallet_options_known_off(step)))
-                        step._on_passphrase_status(step._passphrase_request, False, True)
-                        self.assertFalse(step.hidden_cb.isHidden())
-                        if mode == "attach":
-                            # The ticked choice stays and Next explains the missing Attach PIN.
-                            self.assertFalse(step.attach_cb.isHidden())
-                            self.assertFalse(step.valid)
-                            self.assertIn("No Attach PIN", step.warn_label.text())
-                            step.attach_cb.setChecked(False)
-                            self.assertTrue(step.attach_cb.isHidden())
-                        else:
-                            self.assertTrue(step.attach_cb.isHidden())
-                        self.assertTrue(step.valid)
-                        step.hidden_cb.setChecked(True)
-                        self.assertTrue(step.valid)
-                        self.assertEqual("select-hidden", step.wizard_data["onekey_wallet_mode"])
-                finally:
-                    step.close()
+            xpub_step.get_xpub_from_client(client, "m/48'/0'/0'/2'", "p2wsh")
+        client.request_wallet_mode.assert_called_once_with("new")
+        client.begin_new_wallet_selection.assert_called_once()
 
     def test_unlock_refreshes_features_and_retries_new_attach_pin_session(self):
         factory = TestOneKeyClient()
@@ -2351,6 +1959,24 @@ class TestOneKeyWizardRepairs(unittest.TestCase):
                 self.assertEqual(expected, self.qt.WCOneKeyUnlock._unlock_password(step, client))
                 client.handler.choose_passphrase_retry.assert_called_once_with(allow_hidden=enabled is not False)
                 self.assertEqual(1 if mode is None else 2, step._encryption_password.call_count)
+
+    def test_passphrase_wallet_dialog_offers_standard_or_on_device_passphrase(self):
+        for choice in ("standard", "hidden", "cancel"):
+            with self.subTest(choice=choice):
+                standard, hidden, cancel = object(), object(), object()
+                box = mock.Mock()
+                box.addButton.side_effect = [standard, hidden, cancel]
+                box.clickedButton.return_value = {"standard": standard, "hidden": hidden, "cancel": cancel}[choice]
+                handler = SimpleNamespace(top_level_window=lambda: None,
+                                          _wallet_choice=None, _wallet_choice_done=threading.Event())
+                with mock.patch.object(self.qt, "QMessageBox", return_value=box):
+                    self.qt.OneKeyQtHandler._choose_passphrase_wallet(handler)
+                self.assertEqual({"standard": "standard", "hidden": "select-hidden", "cancel": None}[choice],
+                                 handler._wallet_choice)
+                self.assertTrue(handler._wallet_choice_done.is_set())
+                box.setDefaultButton.assert_called_once_with(standard)
+        with self.assertRaises(UserFacingException):
+            self.qt.OneKeyQtHandler.choose_passphrase_wallet(SimpleNamespace())  # never on the GUI thread
 
     def test_wallet_retry_dialog_offers_current_wallet_even_when_hidden_disabled(self):
         for enabled, choice in ((False, "current"), (True, "hidden"), (True, "cancel")):

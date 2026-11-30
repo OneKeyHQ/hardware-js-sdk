@@ -1,7 +1,7 @@
 import threading
 
 from PyQt6.QtCore import pyqtSignal, pyqtSlot
-from PyQt6.QtWidgets import QCheckBox, QMessageBox, QPushButton
+from PyQt6.QtWidgets import QMessageBox
 
 from electrum import constants
 from electrum.bip32 import normalize_bip32_derivation
@@ -9,7 +9,7 @@ from electrum.gui.qt.wizard.wallet import WCScriptAndDerivation, WCHWXPub, WCHWU
 from electrum.hw_wallet.qt import QtHandlerBase, QtPluginBase
 from electrum.hw_wallet.plugin import only_hook_if_libraries_available
 from electrum.i18n import _
-from electrum.plugin import _hwd_comms_executor, hook, runs_in_hwd_thread
+from electrum.plugin import hook, runs_in_hwd_thread
 from electrum.storage import WalletStorage
 from electrum.util import InvalidPassword, UserCancelled, UserFacingException
 from electrum.wallet import Multisig_Wallet, Standard_Wallet
@@ -48,12 +48,46 @@ class Plugin(OneKeyPlugin, QtPluginBase):
 
 class OneKeyQtHandler(QtHandlerBase):
     passphrase_retry_signal = pyqtSignal()
+    passphrase_wallet_signal = pyqtSignal()
 
     def __init__(self, window):
         super().__init__(window, "OneKey")
         self._wallet_choice_done = threading.Event()
         self._wallet_choice = None
         self.passphrase_retry_signal.connect(self._choose_passphrase_retry)
+        self.passphrase_wallet_signal.connect(self._choose_passphrase_wallet)
+
+    def choose_passphrase_wallet(self):
+        """Ask which wallet a new keystore uses when passphrase is enabled (hardware thread)."""
+        if threading.current_thread() is threading.main_thread():
+            raise UserFacingException(_("OneKey wallet selection must run on the hardware thread."))
+        self._wallet_choice = None
+        self._wallet_choice_done.clear()
+        self.passphrase_wallet_signal.emit()
+        self._wallet_choice_done.wait()
+        return self._wallet_choice
+
+    @pyqtSlot()
+    def _choose_passphrase_wallet(self):
+        try:
+            box = QMessageBox(self.top_level_window())
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("OneKey")
+            box.setText(_(
+                "Passphrase is enabled on this OneKey. Use the standard wallet, "
+                "or enter a passphrase on the device to open a hidden wallet."
+            ))
+            standard = box.addButton(_("Standard wallet"), QMessageBox.ButtonRole.AcceptRole)
+            hidden = box.addButton(_("Enter passphrase on device"), QMessageBox.ButtonRole.AcceptRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(standard)
+            box.exec()
+            if box.clickedButton() is standard:
+                self._wallet_choice = "standard"
+            elif box.clickedButton() is hidden:
+                self._wallet_choice = "select-hidden"
+        finally:
+            self._wallet_choice_done.set()
 
     def choose_passphrase_retry(self, *, allow_hidden=True):
         if threading.current_thread() is threading.main_thread():
@@ -147,43 +181,8 @@ def _ensure_wizard_client(component, info, handler=None, *, cancelled=None):
 
 
 class WCOneKeyScript(WCScriptAndDerivation):
-    passphrase_status_signal = pyqtSignal(object, object, object)
-
-    def __init__(self, parent, wizard):
-        super().__init__(parent, wizard)
-        self.passphrase_status_signal.connect(self._on_passphrase_status)
-
-    @runs_in_hwd_thread
-    def _wallet_options_known_off(self, cancelled=None, handler=None):
-        """(passphrase off, Attach PIN off): True/False when read, None when unavailable."""
-        hw = self.wizard.current_cosigner(self.wizard_data).get("hardware_device")
-        if not hw or not isinstance(hw, (tuple, list)) or len(hw) < 2:
-            return None, None
-        manager = _device_manager(self)
-        if manager is None:
-            return None, None
-        info = hw[1]
-        try:
-            client = manager.client_by_id(info.device.id_, scan_now=False)
-        except Exception:
-            return None, None
-        if cancelled is not None and cancelled.is_set():
-            return None, None
-        if (client is None or not getattr(client, "attached", lambda: True)()) and handler is not None:
-            # A failed read closes the client. Re-pair the same serial once it is plugged in again.
-            client = _ensure_wizard_client(self, info, handler, cancelled=cancelled)
-        if client is None or (cancelled is not None and cancelled.is_set()):
-            return None, None
-        kwargs = {} if cancelled is None else {"cancelled": cancelled}
-        if not client.has_usable_connection_with_device(**kwargs):
-            return None, None
-        passphrase = client.passphrase_enabled
-        attach_pin = getattr(client, "attach_pin_enabled", None)
-        return (not passphrase if isinstance(passphrase, bool) else None,
-                not attach_pin if isinstance(attach_pin, bool) else None)
-
-    def _passphrase_known_disabled(self, cancelled=None):
-        return WCOneKeyScript._wallet_options_known_off(self, cancelled=cancelled)[0] is True
+    # No wallet options here. Like Electrum's Trezor and Ledger plugins, the wallet
+    # follows the device: see OneKeyClient._open_new_wallet().
 
     def on_ready(self):
         super().on_ready()
@@ -200,162 +199,6 @@ class WCOneKeyScript(WCScriptAndDerivation):
                             is_default = False
                         if is_default:
                             self.derivation_path_edit.setText(choice.extra_data)
-        if getattr(self, "hidden_cb", None) is None:
-            self.hidden_cb = QCheckBox(_("Use a hidden wallet. Enter its passphrase on the device."))
-            self.attach_cb = QCheckBox(_("Use the Attach PIN wallet. Enter the Attach PIN on the device."))
-            self.hidden_cb.toggled.connect(lambda checked: self._on_choice_toggled(self.hidden_cb, "select-hidden", checked))
-            self.attach_cb.toggled.connect(lambda checked: self._on_choice_toggled(self.attach_cb, "attach", checked))
-            self.layout().insertWidget(self.layout().count() - 2, self.hidden_cb)
-            self.layout().insertWidget(self.layout().count() - 2, self.attach_cb)
-            self.refresh_button = QPushButton(_("Refresh device status"))
-            self.refresh_button.clicked.connect(self._start_passphrase_probe)
-            self.refresh_button.hide()
-            self.layout().addWidget(self.refresh_button)
-        # Keep passphrase-based choices available until an unlocked device confirms otherwise.
-        self._passphrase_disabled = False
-        self._attach_disabled = False
-        mode = self.wizard.current_cosigner(self.wizard_data).get("onekey_wallet_mode")
-        for box, value in self._choices():
-            box.setVisible(True)
-            box.setChecked(mode == value)
-        self.apply()
-        self._start_passphrase_probe()
-
-    def _choices(self):
-        # vars(): a page built without QWidget.__init__ (tests) must not touch Qt attributes.
-        state = vars(self)
-        return [(box, value) for box, value in ((state.get("hidden_cb"), "select-hidden"),
-                                                (state.get("attach_cb"), "attach"))
-                if box is not None]
-
-    def _selected_choice(self):
-        for box, value in self._choices():
-            if not box.isHidden() and box.isChecked():
-                return value
-        return None
-
-    def _on_choice_toggled(self, source, value, checked):
-        if checked:
-            for box, _value in self._choices():
-                if box is not source:
-                    box.setChecked(False)
-        elif self._blocked_reason(value):
-            # The device cannot open this wallet: an unticked choice can go away now.
-            source.setVisible(False)
-        self.validate()
-
-    def _blocked_reason(self, value):
-        if getattr(self, "_passphrase_disabled", False):
-            return _("Passphrase is disabled on this OneKey. Enable it on the device, then refresh, "
-                     "or untick the hidden or Attach PIN wallet option to continue "
-                     "with the standard wallet.")
-        if value == "attach" and getattr(self, "_attach_disabled", False):
-            return _("No Attach PIN is set on this OneKey. Set one up on the device, then refresh, "
-                     "or untick the Attach PIN wallet option to choose another wallet.")
-        return None
-
-    def _start_passphrase_probe(self):
-        previous = getattr(self, "_passphrase_cancel", None)
-        if previous is not None:
-            previous.set()
-        request = self._passphrase_request = object()
-        cancel = self._passphrase_cancel = threading.Event()
-        self._passphrase_pending = True
-        self._passphrase_interrupted = False
-        # A checked hidden-wallet choice cannot advance until the probe answers.
-        self.validate()
-        handler = self._repair_handler()
-
-        def refresh():
-            disabled = attach_disabled = None
-            try:
-                if not cancel.is_set():
-                    disabled, attach_disabled = self._wallet_options_known_off(
-                        cancelled=cancel, handler=handler)
-            finally:
-                if not cancel.is_set():
-                    try:
-                        self.passphrase_status_signal.emit(request, disabled, attach_disabled)
-                    except RuntimeError:
-                        pass  # The page was deleted while the probe ran.
-
-        _hwd_comms_executor.submit(refresh)
-
-    def _repair_handler(self):
-        # Built here on the GUI thread, so the hardware worker can re-pair a closed client.
-        if vars(self).get("_handler") is None:
-            hw = self.wizard.current_cosigner(self.wizard_data).get("hardware_device")
-            plugins = getattr(self.wizard, "plugins", None)
-            try:
-                plugin = (plugins.get_plugin(hw[1].plugin_name)
-                          if plugins is not None and isinstance(hw, (tuple, list)) and len(hw) >= 2 else None)
-                self._handler = plugin.create_handler(self.wizard) if hasattr(plugin, "create_handler") else None
-            except Exception:
-                self._handler = None
-        return self._handler
-
-    def _stop_passphrase_probe(self):
-        cancel = getattr(self, "_passphrase_cancel", None)
-        if cancel is not None and getattr(self, "_passphrase_pending", False):
-            cancel.set()
-            # A result already queued on the Qt loop no longer matches and is dropped.
-            self._passphrase_request = None
-            self._passphrase_pending = False
-            self._passphrase_interrupted = True
-            self.validate()
-
-    def hideEvent(self, event):
-        # Back, Next and closing the wizard all hide this page. Stop the probe so
-        # it does not hold Electrum's only hardware worker.
-        if not event.spontaneous():
-            self._stop_passphrase_probe()
-        super().hideEvent(event)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if not event.spontaneous() and getattr(self, "_passphrase_interrupted", False):
-            self._start_passphrase_probe()
-
-    def validate(self):
-        super().validate()
-        selected = self._selected_choice()
-        refresh = vars(self).get("refresh_button")
-        if refresh is not None:
-            refresh.setVisible(selected is not None and self._blocked_reason(selected) is not None)
-            refresh.setEnabled(not getattr(self, "_passphrase_pending", False))
-        if selected is None:
-            return
-        if getattr(self, "_passphrase_pending", False):
-            # A passphrase-based choice cannot advance until the probe answers.
-            self.valid = False
-            return
-        reason = self._blocked_reason(selected)
-        if reason:
-            # Never swap the user's choice for another wallet. Ask them to change it.
-            self.valid = False
-            warn = getattr(self, "warn_label", None)
-            if warn is not None:
-                warn.setText(reason)
-
-    @pyqtSlot(object, object, object)
-    def _on_passphrase_status(self, request, disabled, attach_disabled=None):
-        if request is None or request is not self._passphrase_request:
-            return
-        self._passphrase_pending = False
-        # An unavailable read cannot clear a previously confirmed block.
-        if disabled is not None:
-            self._passphrase_disabled = disabled
-        if attach_disabled is not None:
-            self._attach_disabled = attach_disabled
-        for box, value in self._choices():
-            # A ticked choice stays visible so the user sees why Next is blocked.
-            box.setVisible(self._blocked_reason(value) is None or box.isChecked())
-        self.apply()
-        self.validate()
-
-    def apply(self):
-        super().apply()
-        self.wizard.current_cosigner(self.wizard_data)["onekey_wallet_mode"] = self._selected_choice() or "standard"
 
 
 class WCOneKeyUnlock(WCHWUnlock):
@@ -428,10 +271,8 @@ class WCOneKeyXPub(WCHWXPub):
             raise UserFacingException(_("Only standard and multisig OneKey wallets are supported."))
         if self.wizard_data["wallet_type"] == "multisig" and xtype not in ("standard", "p2wsh", "p2wsh-p2sh"):
             raise UserFacingException(_("OneKey supports p2sh, p2wsh and p2wsh-p2sh multisig wallets."))
-        mode = self.wizard.current_cosigner(self.wizard_data).get("onekey_wallet_mode") or "standard"
-        if mode not in ("standard", "attach", "select-hidden"):
-            mode = "standard"
-        client.request_wallet_mode(mode)
+        # Follow the device unlock; a Main PIN unlock with passphrase enabled asks which wallet.
+        client.request_wallet_mode("new")
         # DeviceMgr keeps one client per serial. A new wallet must not inherit the previous choice.
         client.begin_new_wallet_selection()
         return super().get_xpub_from_client(client, derivation, xtype)

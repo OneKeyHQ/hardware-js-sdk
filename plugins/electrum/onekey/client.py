@@ -23,6 +23,7 @@ INPUT_SCRIPT_TYPES = {"standard": "SPENDADDRESS", "p2pkh": "SPENDADDRESS",
 OUTPUT_SCRIPT_TYPES = {"p2pkh": "PAYTOADDRESS", "p2wpkh-p2sh": "PAYTOP2SHWITNESS", "p2wpkh": "PAYTOWITNESS",
                        "p2sh": "PAYTOMULTISIG", "p2wsh": "PAYTOWITNESS", "p2wsh-p2sh": "PAYTOP2SHWITNESS"}
 MULTISIG_TXIN_TYPES = ("p2sh", "p2wsh", "p2wsh-p2sh")
+WALLET_REQUESTS = ("standard", "new", "current", "select-hidden")
 
 
 _PRO2_BLE_NAME = re.compile(r"^(onekey\s*)?pro\s*2[\s-]*([0-9a-f]{4})(?:[\s-]*find.*)?$", re.IGNORECASE)
@@ -259,8 +260,9 @@ class OneKeyClient(HardwareClientBase):
         return isinstance(error, UserCancelled) and self._firmware_cancelled and self.attached()
 
     def request_wallet_mode(self, mode):
-        # The next open uses this. Unset means the standard wallet; "current" (storage unlock) follows the open session.
-        if mode not in ("standard", "current", "attach", "select-hidden"):
+        # The next open uses this. Unset means the standard wallet. "new" (new wallet) and
+        # "current" (storage unlock) follow how the device was unlocked.
+        if mode not in WALLET_REQUESTS:
             raise UserFacingException(_("Invalid OneKey wallet binding. Reconnect using the wallet wizard."))
         self._requested_mode = mode
 
@@ -270,8 +272,39 @@ class OneKeyClient(HardwareClientBase):
         self.handler.finished()
         mode = self._requested_mode or "standard"
         self._requested_mode = None
-        if mode not in ("standard", "current", "attach", "select-hidden"):
+        if mode not in WALLET_REQUESTS:
             raise UserCancelled()
+        if mode == "new":
+            self._open_new_wallet()
+        else:
+            self._open(mode)
+
+    def _open_new_wallet(self):
+        """Open the wallet for a new Electrum keystore the way the device was unlocked.
+
+        As with Ledger's PIN-bound passphrase, the Main PIN opens the standard wallet
+        and an Attach PIN opens its hidden wallet; a locked device accepts either.
+        As with Trezor, a Main PIN unlock with passphrase enabled asks which wallet to
+        open. The passphrase itself is only ever entered on the device.
+        """
+        self._open("current")
+        if self.binding["walletType"] != "standard":
+            return
+        state = self._call("state", {"connectId": self.connect_id})
+        self._check_state(state)
+        self.passphrase_enabled = state.get("passphraseEnabled")
+        self.attach_pin_enabled = state.get("attachPinEnabled")
+        if self.passphrase_enabled is not True:
+            return
+        choice = self.handler.choose_passphrase_wallet()
+        if choice == "standard":
+            return
+        self.binding = None
+        if choice != "select-hidden":
+            raise UserCancelled()
+        self._open("select-hidden")
+
+    def _open(self, mode):
         self.binding = check_binding(self._call("open", {"connectId": self.connect_id, "mode": mode}))
         if self.binding["serialNo"] != self.serial:
             self._fatal_error = True
