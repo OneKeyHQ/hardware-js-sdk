@@ -2156,6 +2156,32 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
   );
 
   test.each(['ios', 'android'] as const)(
+    'retains Protocol V2 link on %s when retainLink option is set with keepSession=false',
+    async platform => {
+      setPlatformOS(platform);
+      const { transport, uuid, notifyCharacteristic, sentSeqs } = createHarness();
+      await transport.acquire({ uuid, expectedProtocol: 'V2' });
+      const subscription = notifyCharacteristic.monitor.mock.results[0].value;
+      const invalidateLink = jest.spyOn((transport as any).protocolV2Links, 'invalidateLink');
+
+      try {
+        await transport.release(uuid, false, false, { retainLink: true });
+        expect(transport.getProtocolType(uuid)).toBe('V2');
+        expect(subscription.remove).not.toHaveBeenCalled();
+        expect(invalidateLink).not.toHaveBeenCalled();
+
+        await transport.acquire({ uuid, expectedProtocol: 'V2' });
+        await expect(
+          transport.call(uuid, 'Ping', { message: 'after-retain-release' })
+        ).resolves.toMatchObject({ type: 'Success' });
+        expect(sentSeqs).toEqual([1, 2]);
+      } finally {
+        await transport.disconnect(uuid);
+      }
+    }
+  );
+
+  test.each(['ios', 'android'] as const)(
     'keeps the legacy release path without retention and for V1 on %s',
     async platform => {
       setPlatformOS(platform);

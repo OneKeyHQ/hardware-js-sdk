@@ -1,7 +1,6 @@
 import { PermissionsAndroid, Platform } from 'react-native';
 import { Buffer } from 'buffer';
 import {
-  BleError,
   BleErrorCode,
   BleManager as BlePlxManager,
   ConnectionPriority,
@@ -57,7 +56,7 @@ import timer from './utils/timer';
 import { bleLogger, setBleLogger } from './logger';
 
 import type { Deferred } from '@onekeyfe/hd-shared';
-import type { Characteristic, Device, Subscription } from 'react-native-ble-plx';
+import type { BleError, Characteristic, Device, Subscription } from 'react-native-ble-plx';
 import type EventEmitter from 'events';
 import type { BleAcquireInput, TransportOptions } from './types';
 
@@ -1777,14 +1776,27 @@ export default class ReactNativeBleTransport {
     return subscription;
   }
 
-  async release(uuid: string, onclose = false, keepSession = false) {
-    return this.runLifecycleOperation(uuid, () => this.releaseUnlocked(uuid, onclose, keepSession));
+  async release(
+    uuid: string,
+    onclose = false,
+    keepSession = false,
+    options: { retainLink?: boolean } = {}
+  ) {
+    return this.runLifecycleOperation(uuid, () =>
+      this.releaseUnlocked(uuid, onclose, keepSession, options)
+    );
   }
 
-  private async releaseUnlocked(uuid: string, onclose = false, keepSession = false) {
+  private async releaseUnlocked(
+    uuid: string,
+    onclose = false,
+    keepSession = false,
+    options: { retainLink?: boolean } = {}
+  ) {
     const transport = transportCache[uuid];
+    const retainLink = keepSession || options?.retainLink === true;
     if (
-      keepSession &&
+      retainLink &&
       !onclose &&
       transport &&
       this.deviceProtocol.get(uuid) === 'V2' &&

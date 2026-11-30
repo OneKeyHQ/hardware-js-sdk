@@ -618,17 +618,21 @@ export class Device extends EventEmitter {
       }
       try {
         const deviceType = this.getCurrentDeviceType();
-        const keepBleConnection =
+        const retainBleLink =
           (env === 'react-native' || env === 'desktop-web-ble') &&
           this.isProtocolV2() &&
           (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo);
-        // BLE releases even when keepSession is set, so forward the intent.
-        await this.deviceConnector?.release(
-          this.mainId,
-          false,
-          this.keepSession || keepBleConnection
-        );
-        this.releasedBleConnection = keepBleConnection;
+        // Separate reusable Protocol V2 subscription retention from keepSession so
+        // ordinary desktop BLE releases pass keepSession=false (20s idle disconnect)
+        // instead of arming the long busy backstop.
+        if (retainBleLink) {
+          await this.deviceConnector?.release(this.mainId, false, this.keepSession, {
+            retainLink: true,
+          });
+        } else {
+          await this.deviceConnector?.release(this.mainId, false, this.keepSession);
+        }
+        this.releasedBleConnection = retainBleLink;
       } catch (err) {
         Log.error('[Device] release error: ', err);
       } finally {

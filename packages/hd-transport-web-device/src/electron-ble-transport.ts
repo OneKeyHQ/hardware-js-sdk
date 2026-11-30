@@ -36,6 +36,7 @@ import type {
   ProtocolType,
   ProtocolV2CallContext,
   TransportCallOptions,
+  TransportReleaseOptions,
 } from '@onekeyfe/hd-transport';
 import type EventEmitter from 'events';
 
@@ -520,16 +521,29 @@ export default class ElectronBleTransport {
         throw ERRORS.TypedError(HardwareErrorCode.DeviceNotFound, `Device ${uuid} not found`);
       }
       // A disconnect during the IPC lookup invalidates the retained notification generation.
-      if (
+      const isRetainedLinkCurrent = () =>
         retainedToken !== undefined &&
         this.notificationTokens.get(uuid) === retainedToken &&
         this.connectedDevices.has(uuid) &&
-        this.deviceProtocol.get(uuid) === 'V2'
-      ) {
-        return {
-          ...toBleDescriptor({ id: device.id, name: device.name }, 'V2'),
-          uuid,
-        };
+        this.deviceProtocol.get(uuid) === 'V2';
+      if (isRetainedLinkCurrent()) {
+        // Renew the kept-alive link in the main process before reusing it: CONNECT
+        // cancels a pending idle disconnect, waits for one already tearing the link
+        // down, and arms the busy backstop. A teardown it waited on broadcasts the
+        // disconnect first, which invalidates the retained generation checked below.
+        connectAttempted = true;
+        try {
+          await invokeNobleBle(window.desktopApi.nobleBle.connect(uuid));
+        } catch (error) {
+          this.handleBluetoothError(error);
+        }
+        assertAcquireActive();
+        if (isRetainedLinkCurrent()) {
+          return {
+            ...toBleDescriptor({ id: device.id, name: device.name }, 'V2'),
+            uuid,
+          };
+        }
       }
       const protocolHint = expectedProtocol
         ? undefined
@@ -613,10 +627,15 @@ export default class ElectronBleTransport {
     }
   }
 
-  async release(id: string, onclose?: boolean, keepSession?: boolean) {
+  async release(
+    id: string,
+    onclose?: boolean,
+    keepSession?: boolean,
+    options?: TransportReleaseOptions
+  ) {
     try {
       const retainLink =
-        keepSession === true &&
+        (keepSession === true || options?.retainLink === true) &&
         !onclose &&
         this.connectedDevices.has(id) &&
         this.deviceProtocol.get(id) === 'V2' &&
