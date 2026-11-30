@@ -671,6 +671,32 @@ class TestOneKeyClient(unittest.TestCase):
         self.assertFalse(client.has_usable_connection_with_device())
         self.assertTrue(client.closed)
 
+    def test_cancelling_the_wizard_status_dialog_keeps_the_client_paired(self):
+        client, helper, handler = self.make_client()
+        outer = client.cancelled
+        page = threading.Event()
+
+        def cancel_dialog(_op, _params, **kwargs):
+            kwargs["on_ui"]("pin")
+            handler.show_message.call_args.kwargs["on_cancel"]()
+            self.assertTrue(kwargs["cancelled"].is_set())
+            raise HelperError("CANCELLED")
+
+        helper.call.side_effect = cancel_dialog
+        with mock.patch.object(client, "_release_helper_ref") as release:
+            self.assertFalse(client.has_usable_connection_with_device(cancelled=page))
+        self.assertFalse(client.closed)
+        release.assert_not_called()  # The wallet resume entry stays.
+        self.assertFalse(page.is_set())
+        # The Cancel belonged to that read only.
+        self.assertIs(outer, client.cancelled)
+        self.assertFalse(outer.is_set())
+        helper.call.side_effect = None
+        helper.call.return_value = dict(STATE, passphraseEnabled=True)
+        self.assertTrue(client.has_usable_connection_with_device(cancelled=page))
+        self.assertFalse(helper.call.call_args.kwargs["cancelled"].is_set())
+        self.assertTrue(client.passphrase_enabled)
+
     def test_mislabeled_but_signable_derivation_fails_the_live_xpub_check(self):
         client, helper, _ = self.make_client()
         stored = self.public_key()  # an m/84'/0'/0' account

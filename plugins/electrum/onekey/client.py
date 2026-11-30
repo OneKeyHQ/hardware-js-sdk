@@ -429,8 +429,19 @@ class OneKeyClient(HardwareClientBase):
 
     @runs_in_hwd_thread
     def has_usable_connection_with_device(self, *, cancelled=None):
+        dialog = None
         try:
-            state = self._call("state", {"connectId": self.connect_id}, cancelled=cancelled)
+            if cancelled is None:
+                state = self._call("state", {"connectId": self.connect_id})
+            else:
+                # A wizard read gets its own dialog Cancel, so a Cancel here never
+                # leaves the client's next operation already cancelled.
+                dialog, previous = threading.Event(), self.cancelled
+                self.cancelled = dialog
+                try:
+                    state = self._call("state", {"connectId": self.connect_id}, cancelled=cancelled)
+                finally:
+                    self.cancelled = previous
             self._check_state(state)
             if state["serialNo"] != self.serial:
                 self._detach_without_cache_drop()
@@ -442,8 +453,9 @@ class OneKeyClient(HardwareClientBase):
             self.attach_pin_enabled = state.get("attachPinEnabled")
             return True
         except UserCancelled:
-            # An abandoned wizard probe is not a lost device. Keep the client paired.
-            if cancelled is not None and cancelled.is_set():
+            # An abandoned wizard probe, or its dialog's Cancel, is not a lost device.
+            # Keep the client paired and its wallet resume entry.
+            if cancelled is not None and (cancelled.is_set() or dialog.is_set()):
                 return False
             self._detach_without_cache_drop()
             return False
