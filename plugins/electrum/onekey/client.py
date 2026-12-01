@@ -16,9 +16,7 @@ from .validate import SLIP44_BITCOIN, SLIP44_TESTNET, firmware_account_allowed, 
 
 
 LIBRARY_VERSION = SDK_VERSION
-MODELS = {"pro2": "OneKey Pro 2", "neo": "OneKey Neo", "classic": "OneKey Classic",
-          "classic1s": "OneKey Classic 1S", "mini": "OneKey Mini", "pure": "OneKey Classic 1S Pure",
-          "touch": "OneKey Touch", "pro": "OneKey Pro"}
+MODELS = {"pro2": "OneKey Pro 2", "neo": "OneKey Neo"}
 INPUT_SCRIPT_TYPES = {"standard": "SPENDADDRESS", "p2pkh": "SPENDADDRESS",
                       "p2wpkh-p2sh": "SPENDP2SHWITNESS", "p2wpkh": "SPENDWITNESS",
                       "p2sh": "SPENDMULTISIG", "p2wsh": "SPENDWITNESS", "p2wsh-p2sh": "SPENDP2SHWITNESS"}

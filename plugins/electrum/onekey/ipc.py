@@ -3,7 +3,7 @@ import threading
 import time
 import uuid
 
-from .device import WALLET_MODES, Session, SessionError, SessionV1
+from .device import WALLET_MODES, Session, SessionError
 from .frame import SeqCounter
 from .link import LinkError
 from .usb import list_paths, open_path
@@ -12,11 +12,6 @@ from .usb import list_paths, open_path
 VERSION = 1
 SDK_VERSION = "1.2.10"
 OPERATIONS = {"hello", "search", "state", "open", "xpub", "address", "sign", "sign-message", "dispose"}
-
-
-def _session(link, **kwargs):
-    # Classic, Classic 1S, Mini, Pure, Touch and Pro speak Protocol V1.
-    return (SessionV1 if getattr(link, "protocol", 2) == 1 else Session)(link, **kwargs)
 
 
 class HelperError(Exception):
@@ -118,8 +113,8 @@ class Helper:
         # Keep a successful session claimed; an interrupted exchange is link-fatal.
         link = self._acquire(connect_id)
         try:
-            session = _session(link, deadline=deadline, cancelled=cancelled, on_ui=on_ui,
-                               cache=self._wallets, connect_id=connect_id)
+            session = Session(link, deadline=deadline, cancelled=cancelled, on_ui=on_ui,
+                              cache=self._wallets, connect_id=connect_id)
             session.handshake(force=(op == "state"))
             if op == "state":
                 return session.state()
@@ -172,11 +167,9 @@ class Helper:
             try:
                 link = self._links[path] if path in self._links else self._borrow(path)
                 # Recovery cannot let one retained peer consume the whole scan.
-                # Classic firmware takes about 1.7 s to answer GetFeatures.
-                probe = 5 if getattr(link, "protocol", 2) == 1 else 1
-                probe_deadline = deadline if held and serial is None else min(deadline, time.monotonic() + probe)
-                session = _session(link, deadline=probe_deadline, cancelled=cancelled, on_ui=on_ui,
-                                   cache=self._wallets, connect_id=path)
+                probe_deadline = deadline if held and serial is None else min(deadline, time.monotonic() + 1)
+                session = Session(link, deadline=probe_deadline, cancelled=cancelled, on_ui=on_ui,
+                                  cache=self._wallets, connect_id=path)
                 session.handshake(force=True)
                 try:
                     state = session.state()
