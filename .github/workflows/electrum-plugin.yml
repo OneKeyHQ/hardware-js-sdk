@@ -12,6 +12,7 @@ on:
     paths:
       - 'plugins/electrum/**'
       - '.github/workflows/electrum-plugin.yml'
+  workflow_dispatch:
 
 jobs:
   test-and-package:
@@ -43,9 +44,23 @@ jobs:
         run: python -m unittest discover -s plugins/electrum/tests -v
 
       - name: Build and verify plugin ZIP
+        id: build
         run: |
           output=$(python plugins/electrum/build.py)
           test -f "$output"
           size=$(stat -c%s "$output")
           echo "Built $output ($size bytes)"
           test "$size" -lt 10000000
+          sha256sum "$output" | tee "$output.sha256"
+          echo "zip=$output" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$output" .zip)-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+
+      # The installable ZIP for Electrum's plugin window, with its SHA-256.
+      - name: Upload plugin ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.name }}
+          path: |
+            ${{ steps.build.outputs.zip }}
+            ${{ steps.build.outputs.zip }}.sha256
+          if-no-files-found: error
