@@ -202,6 +202,21 @@ class LinkV1:
             body.extend(self._report(deadline, cancelled)[1:])
         return msg_type, bytes(body[:length])
 
+    def cancel_stale(self, timeout=1.5):
+        """End a prompt another host left open, and drop the device's reply.
+
+        A V1 device inside a workflow (or just woken from idle) does not answer the
+        next request until it gets a Cancel. Seen on Classic after the OneKey app or
+        an idle period; an idle device answers Cancel with a Failure.
+        """
+        for report in self._reports(CANCEL, b""):
+            self._write(report)
+        try:
+            self._receive(time.monotonic() + timeout, None)
+        except LinkError as error:
+            if error.code != "TIMEOUT":
+                raise
+
     def abort_pending(self):
         if not self._closed and self._pending:
             try:

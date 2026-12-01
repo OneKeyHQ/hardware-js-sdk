@@ -203,8 +203,11 @@ def open_path(path):
                     break
             else:
                 raise LinkError("PROTOCOL")
+            link = Link(read, write, close) if bulk else LinkV1(read, write, close)
+            if not bulk:
+                link.cancel_stale()
         except BaseException:
             close()
             raise
-        return Link(read, write, close) if bulk else LinkV1(read, write, close)
+        return link
     raise LinkError("SDK_FAILED")
