@@ -37,7 +37,9 @@ _SESSION_CALLS = frozenset((codec.DEVICE_SESSION_GET, codec.DEVICE_SESSION_ASK_P
 # A ButtonAck renews only when the request it answers is interactive, and no
 # window may pass the operation's hard budget. Management probes never renew.
 _INTERACTIVE_CALLS = frozenset((codec.DEVICE_SESSION_ASK_PIN, codec.DEVICE_SESSION_ASK_PASSPHRASE,
-                                codec.GET_ADDRESS, codec.SIGN_MESSAGE, codec.SIGN_TX, codec.TX_ACK))
+                                codec.GET_ADDRESS, codec.SIGN_MESSAGE, codec.SIGN_TX, codec.TX_ACK,
+                                # V1 asks for the PIN and passphrase while answering these.
+                                codec.GET_PUBLIC_KEY, codec.V1_GET_PASSPHRASE_STATE))
 INTERACTIVE_STEP_TIMEOUT = 120
 INTERACTIVE_OPERATION_BUDGET = 900
 WALLET_MODES = ("standard", "current", "select-hidden")
@@ -618,3 +620,226 @@ class Session:
         if script_type not in codec.INPUT_SCRIPTS:
             _fail("INVALID_REQUEST")
         _path(path, coin, account=not address)
+
+
+# Testnet BIP44 address the V1 SDK uses as a wallet's public passphrase state
+# when the firmware has no GetPassphraseState (packages/core getPassphraseState).
+_V1_STATE_PATH = [0x80000000 + 44, 0x80000000 + 1, 0x80000000, 0, 0]
+_V1_CANCEL_FAILURES = (codec.V1_FAILURE_ACTION_CANCELLED, codec.V1_FAILURE_PIN_CANCELLED)
+_V1_MODELS = frozenset(codec.V1_DEVICE_TYPES.values())
+
+
+def _version_at_least(text, minimum):
+    try:
+        parts = tuple(int(part) for part in text.split(".")[:3])
+    except (AttributeError, ValueError):
+        return False
+    return parts >= minimum
+
+
+class SessionV1(Session):
+    """Classic, Classic 1S, Mini, Pure, Touch and Pro over Protocol V1.
+
+    PIN and passphrase are always entered on the device: a PinMatrixRequest is
+    answered with BixinPinInputOnDevice and a PassphraseRequest with on_device or
+    the empty standard passphrase. The wallet binding is the same public tuple as
+    on V2; a hidden wallet is identified by its passphrase state.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # How to answer a PassphraseRequest during this operation:
+        # "standard" sends the empty passphrase, "hidden" asks for entry on the device.
+        self._passphrase_policy = "standard"
+        self._features = None
+        # Only Initialize (and GetPassphraseState) report the session id; GetFeatures does not.
+        self._session_id = None
+
+    def handshake(self, *, force=False):
+        # V1 needs no link negotiation. Initialize would end the device session.
+        return None
+
+    def _eventless_session(self):
+        return None
+
+    def _features_call(self, msg_type, payload=b""):
+        features = _payload(codec.decode_v1_features, self._call(msg_type, payload, codec.V1_FEATURES))
+        if (not features["onekey"] or features["bootloader_mode"] or features["initialized"] is not True
+                or features["model"] not in _V1_MODELS or not validate.is_valid_text(features["serial_no"])):
+            _fail("UNSUPPORTED")
+        self._features = features
+        if msg_type == codec.V1_INITIALIZE:
+            self._session_id = features["session_id"]
+        return features
+
+    @staticmethod
+    def _status(features):
+        status = {
+            "device_id": features["device_id"] if validate.is_valid_text(features["device_id"]) else None,
+            "unlocked": features["unlocked"],
+            "init_states": True,
+            "passphrase_enabled": features["passphrase_protection"],
+            "unlocked_by_attach_to_pin": features["unlocked_attach_pin"],
+            "attach_to_pin_enabled": features["attach_to_pin_user"],
+        }
+        info = {"model": features["model"], "serial_no": features["serial_no"], "bt_name": features["bt_name"]}
+        return status, info
+
+    def identity(self):
+        return self._status(self._features_call(codec.V1_GET_FEATURES))
+
+    def _start(self, session_id=None, *, main=False):
+        """Initialize a device session, resuming session_id when the device still has it.
+
+        main: the standard wallet and a passphrase wallet need the Main PIN. If an
+        Attach PIN unlocked the device, lock it so the user enters the Main PIN.
+        """
+        features = self._features_call(codec.V1_INITIALIZE, codec.encode_initialize(session_id))
+        if main and features["unlocked"] is True and features["unlocked_attach_pin"] is True:
+            self._call(codec.LOCK_DEVICE, b"", codec.V1_SUCCESS)
+            features = self._features_call(codec.V1_INITIALIZE, codec.encode_initialize())
+        return features
+
+    def open(self, mode):
+        if mode not in WALLET_MODES:
+            _fail("INVALID_REQUEST")
+        if mode == "current":
+            # Whichever wallet the unlock opens: an Attach PIN opens its hidden
+            # wallet, the Main PIN the standard wallet.
+            self._start()
+            self._passphrase_policy = "standard"
+            passphrase_state, attach = self._wallet_state()
+            wallet_type = "hidden" if attach else "standard"
+            if not attach:
+                passphrase_state = None
+        elif mode == "standard":
+            self._start(main=True)
+            self._passphrase_policy = "standard"
+            _state, attach = self._wallet_state()
+            if attach:
+                _fail("WALLET_MISMATCH")
+            wallet_type, passphrase_state = "standard", None
+        else:
+            self._start(main=True)
+            self.on_ui("passphrase-select")
+            self._passphrase_policy = "hidden"
+            passphrase_state, attach = self._wallet_state()
+            # Locked Touch and Pro report passphrase protection only once unlocked.
+            if self._features["passphrase_protection"] is not True:
+                _fail("PASSPHRASE_DISABLED")
+            if attach:
+                _fail("WALLET_MISMATCH")
+            wallet_type = "hidden"
+        status, info = self._status(self._features)
+        if not status["device_id"] or status.get("unlocked") is not True:
+            _fail("DEVICE_MISMATCH")
+        result = {"deviceId": status["device_id"], "serialNo": info["serial_no"],
+                  "walletType": wallet_type, "passphraseState": passphrase_state}
+        self._remember(wallet_type, passphrase_state, status["device_id"], self._session_id,
+                       status.get("unlocked_by_attach_to_pin") is True)
+        return result
+
+    def _ready(self, binding):
+        kind = binding["walletType"]
+        self._passphrase_policy = "standard" if kind == "standard" else "hidden"
+        cached = self.cache.get(self.connect_id)
+        resume_id = None
+        if (type(cached) is tuple and len(cached) == 5 and _session_id(cached[3])
+                and cached[:3] == (kind, binding["passphraseState"], binding["deviceId"])):
+            resume_id = cached[3]
+        features = self._start(resume_id, main=kind == "standard")
+        if features["serial_no"] != binding["serialNo"]:
+            _fail("DEVICE_MISMATCH")
+        if validate.is_valid_text(features["device_id"]) and features["device_id"] != binding["deviceId"]:
+            _fail("DEVICE_MISMATCH")
+        if resume_id is not None and self._session_id != resume_id:
+            # The device dropped the session (lock, replug or another host).
+            self.cache.pop(self.connect_id, None)
+        restored, attach = self._wallet_state()
+        if kind == "standard":
+            if attach:
+                _fail("WALLET_MISMATCH")
+        elif restored != binding["passphraseState"]:
+            self.cache.pop(self.connect_id, None)
+            # An Attach PIN unlock opened another wallet; otherwise the passphrase
+            # entered on the device opened another hidden wallet.
+            _fail("WALLET_MISMATCH" if attach else "PASSPHRASE_MISMATCH")
+        status, info = self._status(self._features)
+        if (status.get("unlocked") is not True or status["device_id"] != binding["deviceId"]
+                or info["serial_no"] != binding["serialNo"]):
+            self.cache.pop(self.connect_id, None)
+            _fail("DEVICE_MISMATCH")
+        self._remember(kind, binding["passphraseState"], binding["deviceId"], self._session_id,
+                       status.get("unlocked_by_attach_to_pin") is True)
+        return status, info
+
+    def _wallet_state(self):
+        """(passphrase state, unlocked by Attach PIN) of the session's wallet.
+
+        Either request unlocks the device and opens the wallet first, so the PIN
+        and passphrase prompts happen here.
+        """
+        features = self._features
+        attach_capable = codec.V1_CAPABILITY_ATTACH_TO_PIN in features["capabilities"] or (
+            features["model"] == "pro" and _version_at_least(features["firmware_version"], (4, 15, 0)))
+        if attach_capable:
+            reply = _payload(codec.decode_passphrase_state, self._call(
+                codec.V1_GET_PASSPHRASE_STATE, b"", codec.V1_PASSPHRASE_STATE))
+            state = reply["passphrase_state"]
+            attach = reply["unlocked_attach_pin"] is True
+            if _session_id(reply["session_id"]):
+                self._session_id = reply["session_id"]
+        else:
+            state = _payload(codec.decode_address, self._call(
+                codec.GET_ADDRESS, codec.encode_get_address(_V1_STATE_PATH, "Testnet", "SPENDADDRESS", False),
+                codec.ADDRESS))
+            attach = False
+        if not validate.is_valid_text(state):
+            _fail("SDK_FAILED")
+        # Initialize/unlock changed the session: read its id and unlock state again.
+        features = self._features_call(codec.V1_GET_FEATURES)
+        return state, attach or features["unlocked_attach_pin"] is True
+
+    def _confirm(self, binding):
+        status, info = self.identity()
+        if (status.get("unlocked") is not True or status["device_id"] != binding["deviceId"]
+                or info["serial_no"] != binding["serialNo"]):
+            self.cache.pop(self.connect_id, None)
+            _fail("DEVICE_MISMATCH")
+
+    def _call(self, msg_type, payload, expect):
+        kind, body = self.link.exchange(msg_type, payload, deadline=self._step_deadline(msg_type),
+                                        cancelled=self.cancelled)
+        while kind in (codec.BUTTON_REQUEST, codec.V1_PIN_MATRIX_REQUEST, codec.V1_PASSPHRASE_REQUEST):
+            if kind == codec.BUTTON_REQUEST:
+                self.on_ui("button")
+                reply, reply_payload = codec.BUTTON_ACK, b""
+            elif kind == codec.V1_PIN_MATRIX_REQUEST:
+                # Classic, Classic 1S, Mini and Pure: enter the PIN on the device,
+                # never on the host. Touch and Pro ask for it on screen by themselves.
+                self.on_ui("pin")
+                reply, reply_payload = codec.V1_PIN_INPUT_ON_DEVICE, b""
+            else:
+                _payload(codec.decode_passphrase_request, body)
+                if self._passphrase_policy == "hidden":
+                    self.on_ui("passphrase")
+                    reply_payload = codec.encode_passphrase_ack(on_device=True)
+                else:
+                    reply_payload = codec.encode_passphrase_ack("")
+                reply = codec.V1_PASSPHRASE_ACK
+            # msg_type is the originating request: its deadline window covers the prompts.
+            kind, body = self.link.exchange(reply, reply_payload, deadline=self._step_deadline(msg_type),
+                                            cancelled=self.cancelled)
+        if kind == codec.V1_FAILURE:
+            try:
+                code, _message = codec.decode_v1_failure(body)
+            except ValueError:
+                raise SessionError("PROTOCOL") from None
+            if code in _V1_CANCEL_FAILURES:
+                _fail("FIRMWARE_CANCELLED")
+            if code == codec.V1_FAILURE_INVALID_SESSION:
+                _fail("WALLET_SESSION_INVALID")
+            _fail("SDK_FAILED")
+        if kind != expect:
+            _fail("PROTOCOL")
+        return body

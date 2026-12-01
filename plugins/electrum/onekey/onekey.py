@@ -191,6 +191,7 @@ class OneKeyPlugin(HW_PluginBase):
         return self._enumerate(serial=serial, cancelled=cancelled)
 
     def _enumerate(self, *, serial=None, cancelled=None):
+        from .client import MODELS
         try:
             params = {} if serial is None else {"serialNo": serial}
             found = self.helper.call("search", params, timeout=30, cancelled=cancelled)
@@ -199,7 +200,7 @@ class OneKeyPlugin(HW_PluginBase):
             result = []
             for device in found:
                 if (type(device) is not dict or set(device) != {"connectId", "serialNo", "deviceId", "model"}
-                        or device["model"] not in ("pro2", "neo")):
+                        or device["model"] not in MODELS):
                     raise HelperError("PROTOCOL")
                 for key in ("connectId", "serialNo", "model"):
                     if type(device[key]) is not str or not device[key] or len(device[key]) > 256:

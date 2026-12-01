@@ -187,7 +187,7 @@ def decode_device_info(payload):
     try:
         # The Bluetooth name is only a display label. A bad one must not fail identity.
         bt_name = opt_str(decode_fields(_last(fields, 300, 2) or b""), 100)
-    except (ValueError, UnicodeDecodeError):
+    except ValueError:  # UnicodeDecodeError is a ValueError
         bt_name = None
     return {"model": MODELS.get(opt_uint(nested, 10)), "serial_no": opt_str(nested, 20), "bt_name": bt_name}
 
@@ -485,3 +485,101 @@ def encode_tx_ack(kind, item=None, *, meta=None):
     else:
         tx = enc_msg(5, _output(item))
     return enc_msg(1, tx)
+
+
+# ---- Protocol V1 (Classic, Classic 1S, Mini, Pure, Touch, Pro) ----
+# The Bitcoin messages above use the same numbers on V1. These are the V1
+# management messages, from packages/core/src/data/messages/messages.json.
+
+V1_INITIALIZE = 0
+V1_SUCCESS = 2
+V1_FAILURE = 3
+V1_FEATURES = 17
+V1_PIN_MATRIX_REQUEST = 18
+V1_PASSPHRASE_REQUEST = 41
+V1_PASSPHRASE_ACK = 42
+V1_GET_FEATURES = 55
+V1_PIN_INPUT_ON_DEVICE = 10000  # BixinPinInputOnDevice: enter the PIN on the device
+V1_GET_PASSPHRASE_STATE = 10028
+V1_PASSPHRASE_STATE = 10029
+
+V1_FAILURE_ACTION_CANCELLED = 4
+V1_FAILURE_PIN_CANCELLED = 6
+V1_FAILURE_INVALID_SESSION = 14
+V1_CAPABILITY_PASSPHRASE_ENTRY = 17
+V1_CAPABILITY_ATTACH_TO_PIN = 8000
+
+# OneKeyDeviceType, then the serial prefixes packages/core uses when the
+# firmware does not report a device type (deviceFeaturesCompat.ts).
+V1_DEVICE_TYPES = {0: "classic", 1: "classic1s", 2: "mini", 3: "touch", 5: "pro", 6: "pure"}
+V1_SERIAL_PREFIXES = {"bi": "classic", "cl": "classic", "cp": "pure", "mi": "mini", "tc": "touch", "pr": "pro"}
+V1_VENDORS = ("onekey.so", "onekey.com", "trezor.io")
+
+
+def encode_initialize(session_id=None):
+    return b"" if session_id is None else enc_bytes(1, session_id)
+
+
+def encode_passphrase_ack(passphrase=None, *, on_device=False):
+    if on_device:
+        return enc_bool(3, True)
+    return enc_str(1, passphrase or "")
+
+
+def decode_passphrase_request(payload):
+    fields = decode_fields(payload)
+    return {"on_device": opt_bool(fields, 1), "exists_attach_pin_user": opt_bool(fields, 8000)}
+
+
+def decode_passphrase_state(payload):
+    fields = decode_fields(payload)
+    return {"passphrase_state": opt_str(fields, 1), "session_id": _last(fields, 2, 2),
+            "unlocked_attach_pin": opt_bool(fields, 3)}
+
+
+def decode_v1_failure(payload):
+    fields = decode_fields(payload)
+    return opt_uint(fields, 1), opt_str(fields, 2)
+
+
+def _first_text(fields, *numbers):
+    for number in numbers:
+        try:
+            value = opt_str(fields, number)
+        except UnicodeDecodeError:
+            value = None
+        if value:
+            return value
+    return None
+
+
+def decode_v1_features(payload):
+    """Identity and wallet state from V1 Features. Field numbers follow messages.json."""
+    fields = decode_fields(payload)
+    vendor = _first_text(fields, 1)
+    # Serial: onekey_serial_no, onekey_serial, serial_no (resolveDeviceSerialNo).
+    serial = _first_text(fields, 612, 509, 511)
+    device_type = opt_uint(fields, 600)
+    model = V1_DEVICE_TYPES.get(device_type)
+    if model is None and serial:
+        model = V1_SERIAL_PREFIXES.get(serial[:2].lower())
+    # Real Trezor devices share these USB ids and the "trezor.io" vendor. A OneKey
+    # in Trezor-compatible mode still reports its OneKey fields.
+    onekey = vendor in V1_VENDORS and (vendor != "trezor.io" or device_type is not None or bool(serial)
+                                       or _first_text(fields, 508, 609) is not None)
+    return {
+        "onekey": onekey,
+        "model": model,
+        "serial_no": serial,
+        "bt_name": _first_text(fields, 614, 501),
+        "device_id": _first_text(fields, 6),
+        "bootloader_mode": opt_bool(fields, 5) is True,
+        "initialized": opt_bool(fields, 12),
+        "unlocked": opt_bool(fields, 16),
+        "passphrase_protection": opt_bool(fields, 8),
+        "session_id": _last(fields, 35, 2),
+        "capabilities": [value for wire, value in fields.get(30, ()) if wire == 0] + packed_uints(fields, 30),
+        "attach_to_pin_user": opt_bool(fields, 625),
+        "unlocked_attach_pin": opt_bool(fields, 626),
+        "firmware_version": _first_text(fields, 609, 508),
+    }
