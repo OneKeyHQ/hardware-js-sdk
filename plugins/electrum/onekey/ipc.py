@@ -24,11 +24,6 @@ class HelperError(Exception):
                 "Active OneKey wallet does not match this Electrum wallet (WALLET_MISMATCH). "
                 "Lock your OneKey, unlock with the PIN for the saved wallet, and retry."
             )
-        elif code == "ATTACH_PIN_ACTIVE":
-            message = (
-                "Your OneKey is already unlocked with an Attach PIN (ATTACH_PIN_ACTIVE). Lock it, "
-                "then unlock it with the PIN of the wallet you want to add and retry."
-            )
         elif code == "PASSPHRASE_MISMATCH":
             message = (
                 "The passphrase entered on your OneKey opened a different hidden wallet "

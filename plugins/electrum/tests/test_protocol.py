@@ -751,19 +751,32 @@ if __name__ == "__main__":
 
 
 class TestReviewRegressions(unittest.TestCase):
-    def test_new_wallet_refuses_an_attach_pin_unlock_it_did_not_ask_for(self):
+    def test_new_wallet_relocks_an_attach_pin_unlock_it_did_not_ask_for(self):
+        for pin_any_as_attach, wallet in ((False, "standard"), (True, "hidden")):
+            with self.subTest(entered="attach" if pin_any_as_attach else "main"):
+                device = Scripted()
+                device.locked, device.device_id = False, "synthetic-device"
+                device.unlocked_by_attach = True
+                device.install_session(device.hidden)
+                device.pin_any_as_attach = pin_any_as_attach
+                helper = Helper(ports={"usb1": pipe_link(device)})
+                call(helper, "search", {})
+                binding = call(helper, "open", {"connectId": "usb1", "mode": "new"})
+                # The earlier unlock is ended; the wallet follows the PIN entered now.
+                self.assertEqual(1, device.locks)
+                self.assertEqual([codec.PIN_ANY], device.pins)
+                self.assertEqual(wallet, binding["walletType"])
+                self.assertFalse(device.material)
+
+    def test_storage_unlock_still_uses_the_current_attach_pin_unlock(self):
         device = Scripted()
         device.locked, device.device_id = False, "synthetic-device"
         device.unlocked_by_attach = True
+        device.install_session(device.hidden)
         helper = Helper(ports={"usb1": pipe_link(device)})
         call(helper, "search", {})
-        with self.assertRaises(HelperError) as raised:
-            call(helper, "open", {"connectId": "usb1", "mode": "new"})
-        self.assertEqual("ATTACH_PIN_ACTIVE", raised.exception.code)
-        self.assertIn("Lock it", str(raised.exception))
-        self.assertFalse(device.material)
-        # Storage unlock still follows the current unlock.
         self.assertEqual("hidden", call(helper, "open", {"connectId": "usb1", "mode": "current"})["walletType"])
+        self.assertEqual((0, []), (device.locks, device.pins))
 
     def test_new_wallet_accepts_an_attach_pin_entered_in_its_own_prompt(self):
         device = Scripted()

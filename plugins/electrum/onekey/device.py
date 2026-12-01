@@ -299,11 +299,14 @@ class Session:
         elif mode in ("new", "current"):
             # "current" (storage unlock) uses whichever wallet the device has open.
             # "new" binds a new keystore: an Attach PIN unlock that happened before
-            # this wizard step was not chosen by the user here, so it is refused.
+            # this wizard step was not chosen by the user here. Lock the device so
+            # the user picks the wallet by the PIN entered in the prompt below.
             # PIN_ANY accepts both Main PIN and Attach PIN natively on the device.
             if (mode == "new" and status.get("unlocked") is True
                     and status.get("unlocked_by_attach_to_pin") is True):
-                _fail("ATTACH_PIN_ACTIVE")
+                self._call(codec.LOCK_DEVICE, b"", codec.SUCCESS)
+                self.cache.pop(self.connect_id, None)
+                status, info = self.identity()
             if status.get("unlocked") is not True:
                 self._pin(codec.PIN_ANY)
                 status, info = self.identity()
