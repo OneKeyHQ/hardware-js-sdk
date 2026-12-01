@@ -106,6 +106,8 @@ export type InitOptions = {
    * short value so an unanswered probe settles before the next poll tick.
    */
   timeoutMs?: number;
+  onlyConnectBleDevice?: boolean;
+  abortSignal?: AbortSignal;
 };
 
 export type RunOptions = {
@@ -413,7 +415,11 @@ export class Device extends EventEmitter {
    */
   connect(
     connectProtocol?: HardwareConnectProtocol,
-    options?: { forceProtocolDetection?: boolean }
+    options?: {
+      forceProtocolDetection?: boolean;
+      onlyConnectBleDevice?: boolean;
+      abortSignal?: AbortSignal;
+    }
   ) {
     const env = DataManager.getSettings('env');
     // eslint-disable-next-line no-async-promise-executor
@@ -451,7 +457,12 @@ export class Device extends EventEmitter {
 
   async acquire(
     expectedProtocol?: HardwareConnectProtocol,
-    options?: { throwOnRunPromiseError?: boolean; forceProtocolDetection?: boolean }
+    options?: {
+      throwOnRunPromiseError?: boolean;
+      forceProtocolDetection?: boolean;
+      onlyConnectBleDevice?: boolean;
+      abortSignal?: AbortSignal;
+    }
   ) {
     const attempt = this.connectionAttempt;
     this.throwIfInterruptedByUser();
@@ -471,14 +482,30 @@ export class Device extends EventEmitter {
         // session, such as an interrupted probe or firmware-update reboot, and would
         // otherwise block the new session. Device cannot distinguish recovery from a
         // regular acquire, so BLE always clears it intentionally.
-        acquireResult = await this.deviceConnector?.acquire(
-          this.originalDescriptor.id,
-          undefined,
-          true,
-          strictProtocol,
-          undefined,
-          options?.forceProtocolDetection
-        );
+        const hasBleOptions =
+          options?.onlyConnectBleDevice !== undefined || options?.abortSignal !== undefined;
+        acquireResult = hasBleOptions
+          ? await this.deviceConnector?.acquire(
+              this.originalDescriptor.id,
+              undefined,
+              true,
+              strictProtocol,
+              undefined,
+              options?.forceProtocolDetection,
+              undefined,
+              {
+                onlyConnectBleDevice: options?.onlyConnectBleDevice,
+                abortSignal: options?.abortSignal,
+              }
+            )
+          : await this.deviceConnector?.acquire(
+              this.originalDescriptor.id,
+              undefined,
+              true,
+              strictProtocol,
+              undefined,
+              options?.forceProtocolDetection
+            );
         this.mainId = (acquireResult as any)?.uuid ?? '';
         Log.debug('Expected uuid:', this.mainId);
       } else {
@@ -591,17 +618,21 @@ export class Device extends EventEmitter {
       }
       try {
         const deviceType = this.getCurrentDeviceType();
-        const keepBleConnection =
+        const retainBleLink =
           (env === 'react-native' || env === 'desktop-web-ble') &&
           this.isProtocolV2() &&
           (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo);
-        // BLE releases even when keepSession is set, so forward the intent.
-        await this.deviceConnector?.release(
-          this.mainId,
-          false,
-          this.keepSession || keepBleConnection
-        );
-        this.releasedBleConnection = keepBleConnection;
+        // Separate reusable Protocol V2 subscription retention from keepSession so
+        // ordinary desktop BLE releases pass keepSession=false (20s idle disconnect)
+        // instead of arming the long busy backstop.
+        if (retainBleLink) {
+          await this.deviceConnector?.release(this.mainId, false, this.keepSession, {
+            retainLink: true,
+          });
+        } else {
+          await this.deviceConnector?.release(this.mainId, false, this.keepSession);
+        }
+        this.releasedBleConnection = retainBleLink;
       } catch (err) {
         Log.error('[Device] release error: ', err);
       } finally {
@@ -1536,12 +1567,13 @@ export class Device extends EventEmitter {
     };
 
     const env = DataManager.getSettings('env');
-    if (options.forceProtocolDetection && env !== 'react-native' && this.isUsedHere()) {
+    const isBleEnv = DataManager.isBleConnect(env);
+    if (options.forceProtocolDetection && !isBleEnv && this.isUsedHere()) {
       await this.release();
     }
 
     if (options.forceProtocolDetection || !this.isUsedHere() || this.commands.disposed) {
-      if (env !== 'react-native') {
+      if (!isBleEnv) {
         try {
           await this.acquire(options.connectProtocol, {
             forceProtocolDetection: options.forceProtocolDetection,
@@ -1573,12 +1605,11 @@ export class Device extends EventEmitter {
           );
           return;
         }
-      } else if (env === 'react-native') {
-        // TODO: implement react-native acquire
+      } else if (this.commands) {
+        // BLE transports (react-native, desktop-web-ble, lowlevel) already ran acquire
+        // and protocol detection in connectDeviceForBle with the request's abortSignal.
         // cancel input pin or passphrase on device request, then the following requests will report an error
-        if (this.commands) {
-          this.commands.disposed = false;
-        }
+        this.commands.disposed = false;
       }
     }
 
