@@ -89,9 +89,8 @@ class Session(t.Generic[ClientType, SessionIdType]):
         self._root_fingerprint = root_fingerprint
 
     def _log_short_id(self) -> str:
-        if self.id is None:
-            return f"(none:{id(self)})"
-        return repr(self.id)[:8]
+        # A local object tag: V1 session IDs come from firmware and stay out of logs.
+        return f"{id(self) & 0xFFFFFFFF:08x}"
 
     @enter_context
     def get_root_fingerprint(self) -> bytes:

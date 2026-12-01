@@ -17,7 +17,9 @@
 
 from __future__ import annotations
 
+import functools
 import warnings
+from contextlib import suppress
 from copy import copy
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, AnyStr, List, Optional, Sequence, Tuple
@@ -274,7 +276,30 @@ def verify_message(
         return False
 
 
+def _releases_signing_workflow(func):
+    """End the device signing exchange if the host side fails between replies.
+
+    A Protocol V2 client keeps the wallet reserved while the device waits for
+    transaction data. An error raised here (for example a missing previous
+    transaction) would otherwise leave that reservation in place.
+    """
+
+    @functools.wraps(func)
+    def wrapper(session: "Session", *args: Any, **kwargs: Any):
+        try:
+            return func(session, *args, **kwargs)
+        except BaseException:
+            abort = getattr(session.client, "abort_workflow", None)
+            if abort is not None:
+                with suppress(Exception):
+                    abort(session)
+            raise
+
+    return wrapper
+
+
 @workflow(capability=messages.Capability.Bitcoin)
+@_releases_signing_workflow
 def sign_tx(
     session: "Session",
     coin_name: str,

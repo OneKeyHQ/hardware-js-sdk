@@ -105,16 +105,25 @@ class UdpTransport(Transport):
 
     def _open(self) -> None:
         host, port = self.device
-        try:
-            infos = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
-        except OSError as e:
-            raise TransportException(f"Cannot resolve UDP emulator host: {host}") from e
-        loopback = [info for info in infos if self._is_loopback(info[4][0])]
-        if not infos or len(loopback) != len(infos):
+        # Resolve locally: `localhost` maps to IPv4 loopback, which emulators listen
+        # on, and any other host must already be a numeric loopback address. No host
+        # string reaches a DNS resolver.
+        address = "127.0.0.1" if host.lower() == "localhost" else host
+        if not self._is_loopback(address):
             raise TransportException(
                 f"UDP emulator transport is restricted to loopback addresses, got: {host}"
             )
-        family, socktype, proto, _canon, sockaddr = loopback[0]
+        try:
+            infos = socket.getaddrinfo(
+                address, port, type=socket.SOCK_DGRAM, flags=socket.AI_NUMERICHOST
+            )
+        except OSError as e:
+            raise TransportException(f"Invalid UDP emulator address: {host}") from e
+        if not infos or not all(self._is_loopback(info[4][0]) for info in infos):
+            raise TransportException(
+                f"UDP emulator transport is restricted to loopback addresses, got: {host}"
+            )
+        family, socktype, proto, _canon, sockaddr = infos[0]
         sock = socket.socket(family, socktype, proto)
         try:
             sock.connect(sockaddr)

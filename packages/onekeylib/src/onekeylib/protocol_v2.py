@@ -56,7 +56,13 @@ _SESSION_REQUESTS = (
     messages.DeviceSessionAskPassphrase,
 )
 # Messages a seedless session may send: nothing here reaches a wallet seed.
-_SEEDLESS_MESSAGES = (messages.Cancel, messages.LockDevice, *_MANAGEMENT_REQUESTS)
+# VerifyMessage checks a public address and signature only.
+_SEEDLESS_MESSAGES = (
+    messages.Cancel,
+    messages.LockDevice,
+    messages.VerifyMessage,
+    *_MANAGEMENT_REQUESTS,
+)
 
 _FAILURE_PROCESS_ERROR = 5
 # firmware-pro2: DeviceSessionErrorCode (session requests) and
@@ -143,6 +149,9 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         # Session whose multi-message workflow (e.g. SignTx/TxAck) is in progress.
         self._workflow_session: SessionV2 | None = None
         self._workflow_generation: int | None = None
+        # Identifies one signing exchange, so cleanup for an old exchange never
+        # clears a newer one started by the same session.
+        self._workflow_token: object | None = None
         self._sessions: dict[str, SessionV2] = {}
 
     def _reset_link_state(self) -> None:
@@ -165,16 +174,51 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             if self._workflow_session is session:
                 self._end_workflow()
 
-    def _end_workflow(self) -> None:
+    def _end_workflow(self, token: object | None = None) -> None:
+        if token is not None and token is not self._workflow_token:
+            return
         self._workflow_session = None
         self._workflow_generation = None
+        self._workflow_token = None
 
-    def _check_workflow_owner(self, session: SessionV2 | None) -> None:
-        owner = self._workflow_session
-        if owner is not None and owner is not session:
-            raise exceptions.OneKeyException(
-                "Another OneKey wallet session has a workflow in progress"
-            )
+    def _check_no_workflow(self) -> None:
+        """Refuse a new top-level request while a signing exchange is reserved."""
+        if self._workflow_session is None:
+            return
+        if (
+            self._workflow_generation != self._link_generation()
+            or not self.transport.is_open()
+        ):
+            # The link the exchange ran on is gone, and the device dropped it.
+            self._end_workflow()
+            return
+        raise exceptions.OneKeyException(
+            "A OneKey signing workflow is in progress"
+        )
+
+    def abort_workflow(self, session: SessionV2) -> None:
+        """End a signing exchange this session left unfinished on the host side.
+
+        Sends Cancel and reads the device's reply so the link stays in sync. If
+        that fails, the link is closed so the device drops the exchange.
+        """
+        with self._lock:
+            if self._workflow_session is not session:
+                return
+            token = self._workflow_token
+            try:
+                if (
+                    self._workflow_generation == self._link_generation()
+                    and self.transport.is_open()
+                ):
+                    seq = self._raw_write(messages.Cancel())
+                    self._raw_read(timeout=5.0, expected_ack_seq=seq)
+            except Exception:
+                with suppress(Exception):
+                    self.transport.close()
+                self._reset_link_state()
+            finally:
+                self._end_workflow(token)
 
     def _raw_write(self, msg: MessageType) -> int:
         active_mapping = self._mapping or mapping_mod.DEFAULT_MAPPING
@@ -378,7 +422,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             # selector could silently resolve to a different one.
             raise ValueError("session_ref cannot be combined with an explicit passphrase setting")
         with self._lock:
-            self._check_workflow_owner(None)
+            self._check_no_workflow()
             self._ensure_handshake()
             if self._features is None:
                 self.refresh_features()
@@ -564,11 +608,13 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
 
     def cancel(self) -> None:
         """Send a host Cancel, interrupting the current device workflow."""
+        # Only the exchange this Cancel interrupts is released; a new one started
+        # after the Cancel was sent keeps its reservation.
+        token = self._workflow_token
         with self._get_any_session() as session:
             session.cancel()
-        # A cancelled workflow can no longer be continued; release the wallet even
-        # if no thread is waiting for its response.
-        self._end_workflow()
+        if token is not None:
+            self._end_workflow(token)
 
     def _call(
         self,
@@ -592,11 +638,13 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 ):
                     raise exceptions.InvalidSessionError(None)
             else:
-                self._check_workflow_owner(session)
-                self._end_workflow()
+                # A top-level request, even from the signing session itself, must
+                # not interleave with a reserved signing exchange.
+                self._check_no_workflow()
+                # Negotiate on this link before its first request.
+                self._ensure_handshake()
                 if not session.seedless:
                     # Restore and verify the exact wallet session before top-level commands.
-                    self._ensure_handshake()
                     status = self._v2_call(
                         messages.DeviceStatusGet(),
                         expect=messages.DeviceStatus,
@@ -604,14 +652,15 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                     )
                     self._resume_firmware_session(session, status)
                     self._active_session = session
+            token = self._workflow_token
             try:
                 resp = self._v2_call(msg, expect=expect, timeout=timeout or 120.0)
             except (exceptions.Cancelled, exceptions.OneKeyFailure):
                 # The device returned a complete response; the link stays usable.
-                self._end_workflow()
+                self._end_workflow(token)
                 raise
             except BaseException:
-                self._end_workflow()
+                self._end_workflow(token)
                 with suppress(Exception):
                     self._raw_write(messages.Cancel())
                 with suppress(Exception):
@@ -624,8 +673,10 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 and not session.seedless
             ):
                 # Keep this wallet reserved until the signing exchange finishes.
+                if not mid_workflow:
+                    self._workflow_token = object()
                 self._workflow_session = session
                 self._workflow_generation = self._link_generation()
             else:
-                self._end_workflow()
+                self._end_workflow(token)
             return resp

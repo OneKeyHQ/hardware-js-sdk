@@ -1,3 +1,4 @@
+import secrets
 import unittest
 from unittest import mock
 
@@ -9,6 +10,9 @@ from onekeylib.transport.protolink import ProtoLinkTransport
 from onekeylib.transport.udp import UdpTransport
 
 SUPPORTED_V2 = [60200, 60600, 60602, 61200, 61202, 61203]
+
+# Generated per run: no wallet session ID is stored in the source.
+TEST_SESSION_ID = secrets.token_bytes(32)
 
 
 class FakeProtoLinkTransport(ProtoLinkTransport):
@@ -54,7 +58,7 @@ def make_status(**kwargs):
 
 def make_session_msg(**kwargs):
     fields = dict(
-        session_id=b"s" * 32,
+        session_id=TEST_SESSION_ID,
         btc_test_address="1OneKeyTestWalletAddr",
         seed_domains=[1],
     )
@@ -317,7 +321,7 @@ class TestProtocolV2ReviewRegressions(TestProtocolV2):
                 c.get_session(passphrase=client.PassphraseSetting.STANDARD_WALLET)
             # A TxAck from a different session is refused without device I/O.
             other = c.get_seedless_session()
-            other._firmware_session_id = b"o" * 32
+            other._firmware_session_id = secrets.token_bytes(32)
             sent = len(transport.requests)
             with self.assertRaises(exceptions.InvalidSessionError):
                 other.call(messages.TxAck(tx=messages.TransactionType()))
@@ -377,6 +381,107 @@ class TestProtocolV2ReviewRegressions(TestProtocolV2):
             release.set()
             worker.join(5)
 
+    def start_signing(self, extra_responses=()):
+        tx_input = messages.TxRequest(
+            request_type=messages.RequestType.TXINPUT,
+            details=messages.TxRequestDetailsType(request_index=0),
+        )
+        c, transport, sess = self.open_standard_session(
+            [make_status(), make_session_msg(), tx_input, *extra_responses]
+        )
+        sess.call(
+            messages.SignTx(coin_name="Bitcoin", inputs_count=1, outputs_count=1),
+            expect=messages.TxRequest,
+        )
+        self.assertIs(sess, c._workflow_session)
+        return c, transport, sess
+
+    def test_same_session_top_level_request_waits_for_signing(self):
+        c, transport, sess = self.start_signing()
+        sent = len(transport.requests)
+        with self.assertRaises(exceptions.OneKeyException):
+            self.get_address(sess)
+        # Refused before any device I/O, and the signing exchange stays reserved.
+        self.assertEqual(sent, len(transport.requests))
+        self.assertIs(sess, c._workflow_session)
+
+    def test_reservation_from_a_replaced_link_does_not_block_new_sessions(self):
+        c, transport, sess = self.start_signing([
+            messages.V2Success(message="handshake"),
+            messages.ProtocolInfo(version=1, build_fingerprint="app__pro2", supported_messages=SUPPORTED_V2),
+            make_status(),
+            make_session_msg(),
+        ])
+        transport.generation = getattr(transport, "generation", 0) + 1
+        reopened = c.get_session(passphrase=client.PassphraseSetting.STANDARD_WALLET)
+        self.assertIsNone(c._workflow_session)
+        self.assertIsNot(sess, reopened)
+
+    def test_host_side_signing_error_cancels_and_releases_the_wallet(self):
+        prev_hash = secrets.token_bytes(32)
+        c, transport, sess = self.open_standard_session([
+            make_status(),
+            make_session_msg(),
+            messages.TxRequest(
+                request_type=messages.RequestType.TXMETA,
+                details=messages.TxRequestDetailsType(tx_hash=prev_hash),
+            ),
+            messages.V2Failure(code=5, subcode=1, message="Cancelled"),
+        ])
+        tx_input = messages.TxInputType(
+            address_n=[0x80000054, 0x80000000, 0x80000000, 0, 0],
+            prev_hash=prev_hash,
+            prev_index=0,
+            amount=1000,
+            script_type=messages.InputScriptType.SPENDWITNESS,
+        )
+        tx_output = messages.TxOutputType(
+            address_n=[0x80000054, 0x80000000, 0x80000000, 1, 0],
+            amount=900,
+            script_type=messages.OutputScriptType.PAYTOWITNESS,
+        )
+        with sess:
+            with self.assertRaises(ValueError):
+                btc.sign_tx(sess, "Bitcoin", [tx_input], [tx_output], prev_txes={})
+            self.assertIsInstance(transport.requests[-1], messages.Cancel)
+            self.assertIsNone(c._workflow_session)
+            # Cancel's reply was read, so the link stays open and in sync.
+            self.assertFalse(transport.closed)
+        self.assertEqual([], transport.responses)
+
+    def test_cancel_releases_only_the_exchange_it_interrupted(self):
+        c, transport, sess = self.start_signing()
+        newer = object()
+        write = transport.write_message
+
+        def write_and_start_newer(wire_type, payload):
+            seq = write(wire_type, payload)
+            # The request thread finishes the cancelled exchange and starts another.
+            c._workflow_token = newer
+            return seq
+
+        transport.write_message = write_and_start_newer
+        c.cancel()
+        self.assertIsInstance(transport.requests[-1], messages.Cancel)
+        self.assertIs(newer, c._workflow_token)
+        self.assertIs(sess, c._workflow_session)
+
+    def test_seedless_session_may_verify_messages(self):
+        c, transport = self.make_client([messages.Success(message="Message verified")])
+        c.features
+        seedless = c.get_session(passphrase=client.PassphraseSetting.NONE)
+        resp = btc.verify_message(
+            seedless, "Bitcoin", "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", b"\x00" * 65, "hello"
+        )
+        self.assertTrue(resp)
+        self.assertIsInstance(transport.requests[-1], messages.VerifyMessage)
+
+    def test_log_tag_never_contains_the_firmware_session_id(self):
+        session = client.Session(mock.Mock(), TEST_SESSION_ID)
+        tag = session._log_short_id()
+        self.assertNotIn(TEST_SESSION_ID.hex()[:6], tag)
+        self.assertNotIn(repr(TEST_SESSION_ID)[:8], tag)
+
 
 class TestReviewSecurityRegressions(unittest.TestCase):
     def test_from_json_rejects_fractional_satoshis(self):
@@ -409,6 +514,24 @@ class TestReviewSecurityRegressions(unittest.TestCase):
         finally:
             ok._close()
 
+    def test_udp_never_resolves_a_non_loopback_host(self):
+        for host in ("emulator.example", "203.0.113.5"):
+            with self.subTest(host=host):
+                udp = UdpTransport(f"{host}:21324")
+                with mock.patch("onekeylib.transport.udp.socket.getaddrinfo") as resolve:
+                    with self.assertRaises(TransportException):
+                        udp._open()
+                resolve.assert_not_called()
+                self.assertIsNone(udp.socket)
+
+    def test_udp_localhost_uses_ipv4_loopback(self):
+        udp = UdpTransport("localhost:21324")
+        udp._open()
+        try:
+            self.assertEqual("127.0.0.1", udp.socket.getpeername()[0])
+        finally:
+            udp._close()
+
     def test_trezor_vendor_requires_onekey_fields(self):
         base = dict(vendor="trezor.io", major_version=4, minor_version=0, patch_version=0)
         self.assertFalse(models.is_onekey_features(messages.Features(**base)))
@@ -427,10 +550,13 @@ class TestReviewSecurityRegressions(unittest.TestCase):
             client.OneKeyClient.model.fget(c)
 
     def test_exception_strings_omit_payloads_and_session_ids(self):
-        secret = messages.PassphraseAck(passphrase="hunter2-secret")
-        err = exceptions.UnexpectedMessageError(messages.Success, secret)
-        self.assertNotIn("hunter2", str(err))
+        # Redaction markers are generated at runtime; they are not real credentials.
+        marker = secrets.token_hex(16)
+        err = exceptions.UnexpectedMessageError(
+            messages.Success, messages.PassphraseAck(passphrase=marker)
+        )
+        self.assertNotIn(marker, str(err))
         self.assertIn("PassphraseAck", str(err))
-        sid = b"\xaa" * 32
+        sid = secrets.token_bytes(32)
         self.assertNotIn(sid.hex(), str(exceptions.InvalidSessionError(sid)))
         self.assertNotIn(repr(sid), str(exceptions.InvalidSessionError(sid)))
