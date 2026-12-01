@@ -415,8 +415,11 @@ def _hd_path(node):
 
 def encode_multisig(multisig):
     # Firmware writes the redeem script in this order and does not sort it.
-    # Empty signature slots are omitted; the device pads them.
+    # Send one empty signature slot per pubkey, as Electrum's Trezor plugin does.
+    # firmware-pro2 scripts.write_input_script_multisig_prefixed indexes
+    # signatures[signature_index] for P2SH multisig without padding the list.
     body = b"".join(enc_msg(1, _hd_path(node)) for node in multisig["pubkeys"])
+    body += b"".join(enc_bytes(2, b"") for _ in multisig["pubkeys"])
     return body + enc_uint(3, multisig["m"])
 
 

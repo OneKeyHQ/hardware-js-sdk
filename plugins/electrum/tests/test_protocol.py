@@ -282,7 +282,8 @@ class TestFrames(unittest.TestCase):
         multisig = {"m": 2, "pubkeys": [node, {**node, "public_key": "03" + "22" * 32}]}
         decoded = codec.decode_multisig(codec.encode_multisig(multisig))
         self.assertEqual(2, decoded["m"])
-        self.assertEqual((), decoded["signatures"])
+        # One empty slot per pubkey: P2SH multisig signing indexes signatures[i] and does not pad.
+        self.assertEqual([(2, b""), (2, b"")], list(decoded["signatures"]))
         self.assertEqual(bytes.fromhex(node["public_key"]), decoded["pubkeys"][0]["public_key"])
         self.assertEqual(bytes.fromhex(node["chain_code"]), decoded["pubkeys"][0]["chain_code"])
         self.assertEqual([0, 1], decoded["pubkeys"][0]["address_n"])
