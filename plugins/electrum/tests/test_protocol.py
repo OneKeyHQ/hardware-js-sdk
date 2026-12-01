@@ -750,6 +750,48 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestReviewRegressions(unittest.TestCase):
+    def test_new_wallet_refuses_an_attach_pin_unlock_it_did_not_ask_for(self):
+        device = Scripted()
+        device.locked, device.device_id = False, "synthetic-device"
+        device.unlocked_by_attach = True
+        helper = Helper(ports={"usb1": pipe_link(device)})
+        call(helper, "search", {})
+        with self.assertRaises(HelperError) as raised:
+            call(helper, "open", {"connectId": "usb1", "mode": "new"})
+        self.assertEqual("ATTACH_PIN_ACTIVE", raised.exception.code)
+        self.assertIn("Lock it", str(raised.exception))
+        self.assertFalse(device.material)
+        # Storage unlock still follows the current unlock.
+        self.assertEqual("hidden", call(helper, "open", {"connectId": "usb1", "mode": "current"})["walletType"])
+
+    def test_new_wallet_accepts_an_attach_pin_entered_in_its_own_prompt(self):
+        device = Scripted()
+        device.pin_any_as_attach = True
+        helper = Helper(ports={"usb1": pipe_link(device)})
+        call(helper, "search", {})
+        binding = call(helper, "open", {"connectId": "usb1", "mode": "new"})
+        self.assertEqual("hidden", binding["walletType"])
+        self.assertEqual([codec.PIN_ANY], device.pins)
+
+    def test_resume_id_is_not_sent_on_a_new_usb_claim(self):
+        device = Scripted()
+        ports = {"usb1": pipe_link(device)}
+        helper = Helper(ports=ports)
+        call(helper, "search", {})
+        binding = call(helper, "open", {"connectId": "usb1", "mode": "select-hidden"})
+        params = {"connectId": "usb1", "binding": binding, "coin": "Bitcoin", "path": ACCOUNT,
+                  "scriptType": "SPENDWITNESS"}
+        call(helper, "xpub", params)
+        self.assertTrue(any(session_id for session_id, _address in device.session_queries))
+        # The path is claimed again: the old id must not reach whatever is there now.
+        ports["usb1"] = pipe_link(device)
+        device.session_queries.clear()
+        call(helper, "xpub", params)
+        self.assertTrue(device.session_queries)
+        self.assertFalse(any(session_id for session_id, _address in device.session_queries))
+
+
 class TestFailureRequestFamily(unittest.TestCase):
     """V2 Failure subcodes are decoded against the request that produced them."""
 

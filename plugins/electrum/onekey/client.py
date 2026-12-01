@@ -283,7 +283,7 @@ class OneKeyClient(HardwareClientBase):
         As with Trezor, a Main PIN unlock with passphrase enabled asks which wallet to
         open. The passphrase itself is only ever entered on the device.
         """
-        self._open("current")
+        self._open("new")
         if self.binding["walletType"] != "standard":
             return
         state = self._call("state", {"connectId": self.connect_id})

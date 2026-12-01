@@ -24,6 +24,11 @@ class HelperError(Exception):
                 "Active OneKey wallet does not match this Electrum wallet (WALLET_MISMATCH). "
                 "Lock your OneKey, unlock with the PIN for the saved wallet, and retry."
             )
+        elif code == "ATTACH_PIN_ACTIVE":
+            message = (
+                "Your OneKey is already unlocked with an Attach PIN (ATTACH_PIN_ACTIVE). Lock it, "
+                "then unlock it with the PIN of the wallet you want to add and retry."
+            )
         elif code == "PASSPHRASE_MISMATCH":
             message = (
                 "The passphrase entered on your OneKey opened a different hidden wallet "
@@ -44,6 +49,8 @@ class Helper:
         self._lock = threading.RLock()
         self._wallets = {}
         self._links = {}
+        # The USB claim each cached wallet session id was obtained on.
+        self._claims = {}
         self._sequences = {}
 
     def call(self, op, params, timeout=120, generation=None, cancelled=None, on_ui=None):
@@ -112,6 +119,12 @@ class Helper:
             raise SessionError("INVALID_REQUEST")
         # Keep a successful session claimed; an interrupted exchange is link-fatal.
         link = self._acquire(connect_id)
+        if self._claims.get(connect_id) is not link:
+            # A resume id is a credential for the device it came from. On a new claim
+            # the path may lead to another device, so re-establish the session
+            # through the identity checks instead of sending the old id.
+            self._forget_resume(connect_id)
+            self._claims[connect_id] = link
         try:
             session = Session(link, deadline=deadline, cancelled=cancelled, on_ui=on_ui,
                               cache=self._wallets, connect_id=connect_id)
@@ -257,7 +270,13 @@ class Helper:
         link._seq = self._sequences.setdefault(connect_id, SeqCounter())
         return link
 
+    def _forget_resume(self, connect_id):
+        cached = self._wallets.get(connect_id)
+        if type(cached) is tuple and len(cached) == 5:
+            self._wallets[connect_id] = cached[:3] + (None,) + cached[4:]
+
     def _drop(self, connect_id):
+        self._claims.pop(connect_id, None)
         link = self._links.pop(connect_id, None)
         if link is None:
             return

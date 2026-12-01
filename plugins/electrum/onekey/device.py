@@ -40,7 +40,7 @@ _INTERACTIVE_CALLS = frozenset((codec.DEVICE_SESSION_ASK_PIN, codec.DEVICE_SESSI
                                 codec.GET_ADDRESS, codec.SIGN_MESSAGE, codec.SIGN_TX, codec.TX_ACK))
 INTERACTIVE_STEP_TIMEOUT = 120
 INTERACTIVE_OPERATION_BUDGET = 900
-WALLET_MODES = ("standard", "current", "select-hidden")
+WALLET_MODES = ("standard", "new", "current", "select-hidden")
 # Older firmware may omit the cancel subcode. Same narrow fallback as
 # packages/core DeviceCommands.ts; any other subcode-free ProcessError is a real failure.
 _LEGACY_CANCEL_MESSAGE = re.compile(
@@ -296,9 +296,14 @@ class Session:
                 self._passphrase("", on_device=False)
             _address, session_id = self._session()
             wallet_type, passphrase_state = "standard", None
-        elif mode == "current":
-            # Storage unlock only: use whichever wallet the device has open.
+        elif mode in ("new", "current"):
+            # "current" (storage unlock) uses whichever wallet the device has open.
+            # "new" binds a new keystore: an Attach PIN unlock that happened before
+            # this wizard step was not chosen by the user here, so it is refused.
             # PIN_ANY accepts both Main PIN and Attach PIN natively on the device.
+            if (mode == "new" and status.get("unlocked") is True
+                    and status.get("unlocked_by_attach_to_pin") is True):
+                _fail("ATTACH_PIN_ACTIVE")
             if status.get("unlocked") is not True:
                 self._pin(codec.PIN_ANY)
                 status, info = self.identity()

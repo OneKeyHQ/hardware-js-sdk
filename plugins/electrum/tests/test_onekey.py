@@ -171,7 +171,7 @@ class TestOneKeyClient(unittest.TestCase):
         standard = dict(deviceId=STATE["deviceId"], serialNo=STATE["serialNo"],
                         walletType="standard", passphraseState=None)
         cases = (
-            # (open "current" result, passphraseEnabled, dialog answer, expected ops, expected wallet)
+            # (open "new" result, passphraseEnabled, dialog answer, expected ops, expected wallet)
             (BINDING, None, None, ["open", "xpub"], "hidden"),  # Attach PIN unlock: Ledger-style, no dialog
             (standard, False, None, ["open", "state", "xpub"], "standard"),
             (standard, True, "standard", ["open", "state", "xpub"], "standard"),
@@ -202,7 +202,7 @@ class TestOneKeyClient(unittest.TestCase):
                     self.assertEqual(wallet, client.binding["walletType"])
                 calls = helper.call.call_args_list
                 self.assertEqual(ops, [call.args[0] for call in calls])
-                self.assertEqual(["current"] + (["select-hidden"] if answer == "select-hidden" else []),
+                self.assertEqual(["new"] + (["select-hidden"] if answer == "select-hidden" else []),
                                  [call.args[1]["mode"] for call in calls if call.args[0] == "open"])
                 if passphrase is True:
                     handler.choose_passphrase_wallet.assert_called_once_with()
@@ -1772,6 +1772,10 @@ class TestOneKeyWizardRepairs(unittest.TestCase):
                     shutdown.assert_not_called()
                 self.assertTrue(links[active_path]._closed)
                 self.assertEqual(generation, helper.generation)
+                if phase == "creation":
+                    # The new USB claim keeps the public identity but not the old resume id.
+                    entry = wallets[active_path]
+                    wallets[active_path] = entry[:3] + (None,) + entry[4:]
                 self.assertEqual(wallets, helper._wallets)
                 self.assertIsNone(getattr(plugin, "_creation_cancelled", None))
                 self.assertEqual({healthy: "healthy"}, manager.clients)
