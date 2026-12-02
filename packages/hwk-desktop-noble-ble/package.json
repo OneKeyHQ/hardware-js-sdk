@@ -1,6 +1,6 @@
 {
   "name": "@onekeyfe/hwk-desktop-noble-ble",
-  "version": "1.2.11",
+  "version": "1.2.12-alpha.0",
   "description": "Main-process BLE service (noble) shared by third-party hardware connectors on desktop.",
   "author": "OneKey",
   "license": "MIT",
@@ -58,7 +58,7 @@
     "connector"
   ],
   "dependencies": {
-    "@onekeyfe/hwk-adapter-core": "1.2.11"
+    "@onekeyfe/hwk-adapter-core": "1.2.12-alpha.0"
   },
   "peerDependencies": {
     "@stoprocent/noble": "*",
