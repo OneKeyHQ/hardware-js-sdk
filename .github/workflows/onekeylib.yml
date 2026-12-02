@@ -120,6 +120,9 @@ jobs:
       url: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org/project/onekeylib/' || 'https://pypi.org/project/onekeylib/' }}
     permissions:
       id-token: write
+    defaults:
+      run:
+        working-directory: .
     steps:
       - name: Download distributions
         uses: actions/download-artifact@v7
@@ -127,11 +130,15 @@ jobs:
           name: onekeylib-dist
           path: dist/
 
+      # skip-existing lets "Re-run failed jobs" finish an upload that stopped
+      # part-way: files PyPI already has are skipped, missing ones are sent.
+      # The next step checks that what PyPI holds is exactly this build.
       - name: Publish to PyPI
         if: inputs.repository == 'pypi'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+          skip-existing: true
 
       - name: Publish to TestPyPI
         if: inputs.repository == 'testpypi'
@@ -139,6 +146,42 @@ jobs:
         with:
           repository-url: https://test.pypi.org/legacy/
           packages-dir: dist/
+          skip-existing: true
+
+      # The tag and GitHub release follow only once the index serves every
+      # file of this build with the same SHA-256.
+      - name: Verify the files on the index
+        env:
+          VERSION: ${{ needs.test-and-build.outputs.version }}
+          INDEX: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org' || 'https://pypi.org' }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys, time, urllib.request
+
+          url = f"{os.environ['INDEX']}/pypi/onekeylib/{os.environ['VERSION']}/json"
+          local = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in pathlib.Path("dist").iterdir() if p.is_file()}
+          for attempt in range(18):
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as response:
+                      remote = {f["filename"]: f["digests"]["sha256"]
+                                for f in json.load(response)["urls"]}
+              except Exception as e:  # the JSON API can lag behind an upload
+                  remote, error = {}, e
+              else:
+                  error = None
+              mismatched = [n for n in local if n in remote and remote[n] != local[n]]
+              if mismatched:
+                  sys.exit(f"❌ The index has different files for {mismatched}")
+              missing = [n for n in local if n not in remote]
+              if not missing:
+                  print(f"✅ The index serves {sorted(local)} with matching SHA-256")
+                  break
+              print(f"Waiting for {missing} ({error or 'not listed yet'})")
+              time.sleep(10)
+          else:
+              sys.exit(f"❌ The index does not list {missing}")
+          PY
 
   create-github-release:
     if: inputs.repository == 'pypi' && needs.test-and-build.outputs.is_prerelease == 'false'
