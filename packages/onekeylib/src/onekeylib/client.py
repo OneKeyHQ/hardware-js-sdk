@@ -50,6 +50,8 @@ MAX_PASSPHRASE_LENGTH = 50
 MAX_PIN_LENGTH = 50
 
 _DEFAULT_READ_TIMEOUT: int | None = None
+# Seconds a V1 USB candidate gets to answer Initialize during discovery.
+_DISCOVERY_READ_TIMEOUT = 5.0
 
 
 class PassphraseSetting(enum.Enum):
@@ -619,12 +621,16 @@ def _first_onekey_client(app: AppManifest, **kwargs: t.Any) -> "OneKeyClient":
         candidate = get_client(app, transport, **kwargs)
         if isinstance(candidate, OneKeyClientV2):
             return candidate
+        # A V1 candidate that never answers must not stall discovery.
+        candidate._read_timeout = _DISCOVERY_READ_TIMEOUT
         try:
             if models.is_onekey_features(candidate.features):
                 return candidate
         except Exception as e:
             LOG.info("Skipping %s: %s", transport, e)
             continue
+        finally:
+            candidate._read_timeout = None
         LOG.info("Skipping %s: not a OneKey device", transport)
     raise TransportException("No OneKey device found")
 

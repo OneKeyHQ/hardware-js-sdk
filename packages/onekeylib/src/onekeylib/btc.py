@@ -286,13 +286,17 @@ def _releases_signing_workflow(func):
 
     @functools.wraps(func)
     def wrapper(session: "Session", *args: Any, **kwargs: Any):
+        # An exchange already reserved before this call belongs to another
+        # caller: if this call is refused, that exchange must keep running.
+        token_of = getattr(session.client, "workflow_token", None)
+        running = token_of() if token_of is not None else None
         try:
             return func(session, *args, **kwargs)
         except BaseException:
             abort = getattr(session.client, "abort_workflow", None)
             if abort is not None:
                 with suppress(Exception):
-                    abort(session)
+                    abort(session, keep=running)
             raise
 
     return wrapper

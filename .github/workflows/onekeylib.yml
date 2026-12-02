@@ -3,10 +3,12 @@ name: onekeylib
 # Tests and builds the onekeylib Python package on pull requests that touch it.
 #
 # Releases follow the npm flow (package-publish.yml): run this workflow by hand
-# from the branch to release. It reads the version from pyproject.toml, checks
-# it against onekeylib.__version__, tests, builds and publishes. A stable
-# version published to PyPI then gets the tag `onekeylib-v<version>` and a
-# GitHub release with the distributions attached. A prerelease (for example
+# on the onekey branch (PyPI publishing refuses any other ref). Like npm
+# publishing, a manual run needs write access to the repository, and the
+# `pypi` environment carries no separate approval. The run reads the version
+# from pyproject.toml, checks it against onekeylib.__version__, tests, builds
+# and publishes. A stable version published to PyPI then gets the tag
+# `onekeylib-v<version>` and a GitHub release with the distributions attached. A prerelease (for example
 # 0.2.0rc1) is published to PyPI without a tag or release; pip installs it only
 # with --pre. Choosing `testpypi` publishes to TestPyPI as a rehearsal.
 #
@@ -66,6 +68,29 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "📦 Version $VERSION, prerelease: $IS_PRERELEASE"
+
+      # Production releases come from the reviewed release branch only, and a
+      # stable version's tag, if it already exists, must name this commit.
+      - name: Check the release branch and tag
+        if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi'
+        env:
+          VERSION: ${{ steps.version-info.outputs.version }}
+          IS_PRERELEASE: ${{ steps.version-info.outputs.is_prerelease }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/onekey" ]; then
+            echo "❌ Publish to PyPI from the onekey branch, not $GITHUB_REF"
+            exit 1
+          fi
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            TAG_NAME="onekeylib-v$VERSION"
+            TAGGED=$(git ls-remote origin "refs/tags/$TAG_NAME^{}" | cut -f1)
+            [ -n "$TAGGED" ] || TAGGED=$(git ls-remote origin "refs/tags/$TAG_NAME" | cut -f1)
+            if [ -n "$TAGGED" ] && [ "$TAGGED" != "$GITHUB_SHA" ]; then
+              echo "❌ $TAG_NAME already points to $TAGGED, not $GITHUB_SHA"
+              exit 1
+            fi
+          fi
+          echo "✅ Releasing $GITHUB_SHA from $GITHUB_REF"
 
       - name: Lint
         run: flake8 src tests --select=E9,F63,F7,F82
@@ -140,11 +165,17 @@ jobs:
           name: onekeylib-dist
           path: dist/
 
-      # Tag the commit this run built and published.
+      # Tag the commit this run built and published. An existing tag must name
+      # that commit, so the release's source archive matches the distributions.
       - name: Create Git tag
         run: |
-          if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
-            echo "⚠️ Tag $TAG_NAME already exists"
+          if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+            TAGGED=$(git rev-parse "refs/tags/$TAG_NAME^{commit}")
+            if [ "$TAGGED" != "$GITHUB_SHA" ]; then
+              echo "❌ $TAG_NAME points to $TAGGED, not the published $GITHUB_SHA"
+              exit 1
+            fi
+            echo "⚠️ Tag $TAG_NAME already exists at $GITHUB_SHA"
           else
             git config --local user.email "${{ github.actor }}@users.noreply.github.com"
             git config --local user.name "${{ github.actor }}"

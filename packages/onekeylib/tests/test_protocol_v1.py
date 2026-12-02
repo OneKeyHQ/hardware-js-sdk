@@ -136,3 +136,53 @@ class TestDefaultClientDeviceSelection(unittest.TestCase):
     def test_reports_no_onekey_when_only_a_trezor_is_connected(self):
         with self.assertRaises(TransportException):
             self.default_client([FakeV1Transport([trezor_features()])])
+
+    def test_discovery_skips_a_v1_device_that_never_answers(self):
+        from onekeylib.transport import Timeout
+
+        class SilentV1Transport(FakeV1Transport):
+            def read_chunk(self, *, timeout=None) -> bytes:
+                # A real device that never replies would block a read without a deadline.
+                if timeout is None:
+                    raise AssertionError("discovery read without a timeout")
+                raise Timeout("no reply")
+
+        silent = SilentV1Transport([])
+        onekey = FakeV1Transport([classic1s_features()])
+        c = self.default_client([silent, onekey])
+        self.assertIs(onekey, c.transport)
+        # The probe timeout does not outlive discovery.
+        self.assertIsNone(c._read_timeout)
+
+
+class TestV1LogRecords(unittest.TestCase):
+    def test_log_records_carry_only_the_session_tag(self):
+        import logging
+
+        records = []
+
+        class Collect(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        logger = logging.getLogger("onekeylib")
+        handler = Collect(level=1)
+        old_level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(1)
+        try:
+            transport = FakeV1Transport([classic1s_features()])
+            c = client.get_client(client.AppManifest(app_name="test"), transport)
+            c.features
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+
+        tagged = [r for r in records if hasattr(r, "session")]
+        self.assertTrue(tagged)
+        for record in records:
+            # Handlers that export extras or arguments must never get a live session.
+            self.assertFalse(isinstance(getattr(record, "session", None), client.Session))
+            self.assertFalse(any(isinstance(a, client.Session) for a in (record.args or ())))
+        for record in tagged:
+            self.assertIsInstance(record.session, str)

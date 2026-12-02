@@ -73,6 +73,7 @@ _INTERACTIVE_REQUESTS = (
     messages.GetPublicKey,
     messages.GetAddress,
     messages.SignMessage,
+    messages.VerifyMessage,
     messages.SignTx,
     messages.TxAck,
     messages.ButtonAck,
@@ -180,12 +181,16 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         # returns True the request is abandoned: Cancel is sent if the device
         # may be showing a prompt, the link is closed, and Cancelled is raised.
         self.cancel_check: t.Callable[[], bool] | None = None
+        # The last request sent through the raw `write()`/`call_raw()` API, so a
+        # host cancel during a later raw `read()` knows what it interrupts.
+        self._last_raw_request: MessageType | None = None
 
     def _reset_link_state(self) -> None:
         self._handshaked = False
         self._eventless = False
         self._negotiated_generation = None
         self._active_session = None
+        self._last_raw_request = None
         self._end_workflow()
 
     def _link_generation(self) -> int:
@@ -223,14 +228,20 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             "A OneKey signing workflow is in progress"
         )
 
-    def abort_workflow(self, session: SessionV2) -> None:
+    def abort_workflow(self, session: SessionV2, *, keep: object | None = None) -> None:
         """End a signing exchange this session left unfinished on the host side.
 
         Sends Cancel and reads the device's reply so the link stays in sync. If
         that fails, the link is closed so the device drops the exchange.
+
+        `keep` is a `workflow_token()` value read before the failed call. An
+        exchange with that token was already running and is left alone: the
+        failed call was refused, it did not start that exchange.
         """
         with self._lock:
             if self._workflow_session is not session:
+                return
+            if keep is not None and self._workflow_token is keep:
                 return
             token = self._workflow_token
             try:
@@ -246,6 +257,10 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 self._reset_link_state()
             finally:
                 self._end_workflow(token)
+
+    def workflow_token(self) -> object | None:
+        """Identity of the signing exchange reserved now, or None."""
+        return self._workflow_token
 
     def _raw_write(self, msg: MessageType) -> int:
         active_mapping = self._mapping or mapping_mod.DEFAULT_MAPPING
@@ -270,7 +285,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             # A reply that does not decode leaves the exchange in an unknown state.
             raise exceptions.ProtocolError(f"Malformed OneKey V2 reply (wire type {wire_type})") from e
 
-    def _abandon_for_host_cancel(self, request: MessageType) -> t.NoReturn:
+    def _abandon_for_host_cancel(self, request: MessageType | None) -> t.NoReturn:
         if isinstance(request, _INTERACTIVE_REQUESTS):
             with suppress(Exception):
                 self.transport.write_message(
@@ -433,6 +448,9 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
     @property
     def ble_name(self) -> str | None:
         """Bluetooth advertising name reported by the device, if any."""
+        if self._device_info is None:
+            # Discovery returns the client before reading device information.
+            self.refresh_features()
         if self._device_info is None or self._device_info.coprocessor is None:
             return None
         return self._device_info.coprocessor.bt_adv_name or None
@@ -483,6 +501,11 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             for session in list(self._sessions.values()):
                 self._retire_session(session)
             self._active_session = None
+            # The device is locked now. Drop the unlocked state first, so an
+            # interrupted refresh leaves nothing stale: the next read reloads it.
+            self._features = None
+            self._device_info = None
+            self._device_status = None
             self.refresh_features()
 
     @enter_context
@@ -704,23 +727,74 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 "Wallet operations are not available on a seedless session"
             )
 
+    def _prepare_request(self, session: SessionV2, msg: MessageType, *, raw: bool = False) -> bool:
+        """Check that `msg` may be sent for `session` now. Returns whether it
+        continues a running exchange.
+
+        Typed and raw sends share this gate: a top-level wallet command first
+        restores and verifies the exact wallet session, so a request made for
+        wallet A never runs under wallet B. The caller holds the request lock.
+        """
+        self._check_seedless(session, msg)
+        if session.is_invalid:
+            raise exceptions.InvalidSessionError(None)
+        if isinstance(msg, _MID_WORKFLOW_MESSAGES):
+            if self._workflow_session is not None or not raw:
+                # Continuations must stay on the wallet and link that started the
+                # workflow; another session or a reconnect voids it.
+                if (
+                    self._workflow_session is not session
+                    or self._active_session is not session
+                    or self._workflow_generation != self._link_generation()
+                    or not self.transport.is_open()
+                ):
+                    raise exceptions.InvalidSessionError(None)
+            elif not session.seedless and self._active_session is not session:
+                # A raw exchange keeps no reservation. It continues only on the
+                # wallet its first request verified.
+                raise exceptions.InvalidSessionError(None)
+            return True
+        # A top-level request, even from the signing session itself, must not
+        # interleave with a reserved signing exchange.
+        self._check_no_workflow()
+        # Negotiate on this link before its first request.
+        self._ensure_handshake()
+        if not session.seedless:
+            # Restore and verify the exact wallet session before top-level commands.
+            status = self._v2_call(
+                messages.DeviceStatusGet(),
+                expect=messages.DeviceStatus,
+                timeout=5.0,
+            )
+            self._resume_firmware_session(session, status)
+            self._active_session = session
+        return False
+
     def _write(self, session: SessionV2, msg: MessageType) -> None:
         if isinstance(msg, messages.Cancel):
             # Host Cancel is flow control: it must reach the device while another
             # thread holds the request lock waiting for user confirmation. The
             # transport serializes the USB write and tracks the extra ACK.
+            # As with cancel(), only the exchange this Cancel interrupts is released.
+            token = self._workflow_token
             self.transport.write_message(
                 *(self._mapping or mapping_mod.DEFAULT_MAPPING).encode(msg)
             )
+            if token is not None:
+                self._end_workflow(token)
             return
-        self._check_seedless(session, msg)
         with self._lock:
+            self._prepare_request(session, msg, raw=True)
             self._raw_write(msg)
+            self._last_raw_request = msg
 
     def _read(self, session: SessionV2, timeout: float | None = None) -> MessageType:
         del session
         with self._lock:
-            return self._raw_read(timeout=timeout)
+            try:
+                return self._raw_read(timeout=timeout)
+            except ReadCancelled:
+                self._abandon_for_host_cancel(self._last_raw_request)
 
     def _call_raw(
         self,
@@ -728,10 +802,14 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         msg: MessageType,
         timeout: float | None = None,
     ) -> MessageType:
-        self._check_seedless(session, msg)
         with self._lock:
+            self._prepare_request(session, msg, raw=True)
             seq = self._raw_write(msg)
-            return self._raw_read(timeout=timeout, expected_ack_seq=seq)
+            self._last_raw_request = msg
+            try:
+                return self._raw_read(timeout=timeout, expected_ack_seq=seq)
+            except ReadCancelled:
+                self._abandon_for_host_cancel(msg)
 
     def cancel(self) -> None:
         """Send a host Cancel, interrupting the current device workflow."""
@@ -760,34 +838,8 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         expect: type[MT] = messages.protobuf.MessageType,  # type: ignore[assignment]
         timeout: float | None = None,
     ) -> MT:
-        self._check_seedless(session, msg)
         with self._lock:
-            mid_workflow = isinstance(msg, _MID_WORKFLOW_MESSAGES)
-            if mid_workflow:
-                # Continuations must stay on the wallet and link that started the
-                # workflow; another session or a reconnect voids it.
-                if (
-                    self._workflow_session is not session
-                    or self._active_session is not session
-                    or self._workflow_generation != self._link_generation()
-                    or not self.transport.is_open()
-                ):
-                    raise exceptions.InvalidSessionError(None)
-            else:
-                # A top-level request, even from the signing session itself, must
-                # not interleave with a reserved signing exchange.
-                self._check_no_workflow()
-                # Negotiate on this link before its first request.
-                self._ensure_handshake()
-                if not session.seedless:
-                    # Restore and verify the exact wallet session before top-level commands.
-                    status = self._v2_call(
-                        messages.DeviceStatusGet(),
-                        expect=messages.DeviceStatus,
-                        timeout=5.0,
-                    )
-                    self._resume_firmware_session(session, status)
-                    self._active_session = session
+            mid_workflow = self._prepare_request(session, msg)
             token = self._workflow_token
             try:
                 resp = self._v2_call(msg, expect=expect, timeout=timeout or 120.0)

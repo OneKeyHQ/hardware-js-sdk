@@ -36,9 +36,13 @@ class PrettyProtobufFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         from . import client, protobuf
 
+        # Emission sites pass the session's local tag, never the session object,
+        # so handlers that export record extras never see firmware session IDs.
         session = getattr(record, "session", None)
         if isinstance(session, client.Session):
             session = f" [s:{session._log_short_id()}]"
+        elif isinstance(session, str):
+            session = f" [s:{session}]"
         else:
             session = ""
 

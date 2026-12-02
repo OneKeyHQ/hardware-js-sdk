@@ -129,7 +129,7 @@ class SessionV1(client.Session["OneKeyClientV1", t.Optional[bytes]]):
 
         # notify the client that this is now the active session
         self.client._last_active_session = self
-        LOG.info("Activating session %s", self, extra={"session": self})
+        LOG.info("Activating session %s", self._log_short_id(), extra={"session": self._log_short_id()})
         resp = self.call_raw(
             messages.Initialize(session_id=self.id, derive_cardano=derive_cardano)
         )
@@ -223,6 +223,9 @@ class OneKeyClientV1(client.OneKeyClient[SessionV1]):
     _last_active_session: SessionV1 | None
     """The currently active session on the connected OneKey device."""
 
+    _read_timeout: float | None = None
+    """Read timeout used when a call gives none. Discovery bounds its probe with it."""
+
     def __init__(
         self,
         app: client.AppManifest,
@@ -286,7 +289,7 @@ class OneKeyClientV1(client.OneKeyClient[SessionV1]):
         LOG.debug(
             "sending message: %s",
             msg.__class__.__name__,
-            extra={"session": session},
+            extra={"session": session._log_short_id()},
         )
         msg_type, msg_bytes = self.mapping.encode(msg)
         LOG.log(
@@ -294,7 +297,7 @@ class OneKeyClientV1(client.OneKeyClient[SessionV1]):
             "encoded as type %d (%d bytes)",
             msg_type,
             len(msg_bytes),
-            extra={"session": session},
+            extra={"session": session._log_short_id()},
         )
         write(self.transport, msg_type, msg_bytes)
 
@@ -303,19 +306,21 @@ class OneKeyClientV1(client.OneKeyClient[SessionV1]):
             raise exceptions.InvalidSessionError(None)
         if self._last_active_session is not session:
             raise exceptions.OneKeyException("Reading from the wrong session")
+        if timeout is None:
+            timeout = self._read_timeout
         msg_type, msg_bytes = read(self.transport, timeout=timeout)
         LOG.log(
             DUMP_BYTES,
             "received type %d (%d bytes)",
             msg_type,
             len(msg_bytes),
-            extra={"session": session},
+            extra={"session": session._log_short_id()},
         )
         msg = self.mapping.decode(msg_type, msg_bytes)
         LOG.debug(
             "received message: %s",
             msg.__class__.__name__,
-            extra={"session": session},
+            extra={"session": session._log_short_id()},
         )
         return msg
 

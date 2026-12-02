@@ -735,3 +735,148 @@ class TestHostCancelAtButtonRequest(unittest.TestCase):
         self.assertIsInstance(transport.requests[-1], messages.Cancel)
         self.assertFalse(any(isinstance(r, messages.ButtonAck) for r in transport.requests))
         self.assertTrue(transport.closed)
+
+
+class TestReviewFollowups(unittest.TestCase):
+    """Raw sends, cancellation and cache handling raised in PR review."""
+
+    make_client = TestProtocolV2.make_client
+    open_standard_session = TestProtocolV2ReviewRegressions.open_standard_session
+    start_signing = TestProtocolV2ReviewRegressions.start_signing
+
+    def get_address_msg(self):
+        return messages.GetAddress(
+            address_n=[0x80000054, 0x80000000, 0x80000000, 0, 0],
+            coin_name="Bitcoin",
+            script_type=messages.InputScriptType.SPENDWITNESS,
+        )
+
+    def cancel_on(self, c, transport, request_type):
+        """Raise a host cancel while waiting for the reply to `request_type`."""
+        from onekeylib.transport.protolink import ReadCancelled
+
+        read = transport.read_message
+
+        def read_or_cancel(*, timeout=120.0, cancelled=None, expected_ack_seq=None):
+            if isinstance(transport.requests[-1], request_type) and cancelled is not None and cancelled():
+                raise ReadCancelled("Cancelled by host")
+            return read(timeout=timeout, cancelled=cancelled, expected_ack_seq=expected_ack_seq)
+
+        transport.read_message = read_or_cancel
+        c.cancel_check = lambda: True
+
+    def test_raw_call_verifies_the_wallet_before_sending(self):
+        c, transport, sess = self.open_standard_session([
+            make_status(),
+            make_session_msg(btc_test_address="1AnotherWalletIsActive"),
+        ])
+        with sess:
+            with self.assertRaises(exceptions.InvalidSessionError):
+                sess.call_raw(self.get_address_msg())
+        self.assertFalse(any(isinstance(r, messages.GetAddress) for r in transport.requests))
+        self.assertTrue(sess.is_invalid)
+
+    def test_raw_call_resumes_the_wallet_then_sends(self):
+        c, transport, sess = self.open_standard_session([
+            make_status(),
+            make_session_msg(),
+            messages.Address(address="bc1qexample"),
+        ])
+        with sess:
+            resp = sess.call_raw(self.get_address_msg())
+        self.assertEqual("bc1qexample", resp.address)
+        resume = transport.requests[-2]
+        self.assertIsInstance(resume, messages.DeviceSessionGet)
+        self.assertEqual(TEST_SESSION_ID, resume.session_id)
+        self.assertIsInstance(transport.requests[-1], messages.GetAddress)
+
+    def test_raw_write_refuses_a_retired_session(self):
+        c, transport, sess = self.open_standard_session()
+        c._retire_session(sess)
+        sent = len(transport.requests)
+        with sess:
+            with self.assertRaises(exceptions.InvalidSessionError):
+                sess.write(self.get_address_msg())
+        self.assertEqual(sent, len(transport.requests))
+
+    def test_host_cancel_during_raw_call_sends_cancel(self):
+        c, transport, sess = self.open_standard_session([make_status(), make_session_msg()])
+        self.cancel_on(c, transport, messages.GetAddress)
+        with sess:
+            with self.assertRaises(exceptions.Cancelled):
+                sess.call_raw(self.get_address_msg())
+        self.assertIsInstance(transport.requests[-2], messages.GetAddress)
+        self.assertIsInstance(transport.requests[-1], messages.Cancel)
+        self.assertTrue(transport.closed)
+
+    def test_host_cancel_during_raw_read_sends_cancel(self):
+        c, transport, sess = self.open_standard_session([make_status(), make_session_msg()])
+        with sess:
+            sess.write(self.get_address_msg())
+            self.cancel_on(c, transport, messages.GetAddress)
+            with self.assertRaises(exceptions.Cancelled):
+                sess.read()
+        self.assertIsInstance(transport.requests[-1], messages.Cancel)
+        self.assertTrue(transport.closed)
+
+    def test_refused_sign_tx_keeps_the_running_exchange(self):
+        c, transport, sess = self.start_signing()
+        running = c.workflow_token()
+        tx_input = messages.TxInputType(
+            address_n=[0x80000054, 0x80000000, 0x80000000, 0, 0],
+            prev_hash=secrets.token_bytes(32),
+            prev_index=0,
+            amount=1000,
+            script_type=messages.InputScriptType.SPENDWITNESS,
+        )
+        tx_output = messages.TxOutputType(
+            address_n=[0x80000054, 0x80000000, 0x80000000, 1, 0],
+            amount=900,
+            script_type=messages.OutputScriptType.PAYTOWITNESS,
+        )
+        sent = len(transport.requests)
+        with sess:
+            with self.assertRaises(exceptions.OneKeyException):
+                btc.sign_tx(sess, "Bitcoin", [tx_input], [tx_output], prev_txes={})
+        self.assertEqual(sent, len(transport.requests))
+        self.assertIs(sess, c._workflow_session)
+        self.assertIs(running, c.workflow_token())
+
+    def test_session_cancel_releases_the_exchange(self):
+        c, transport, sess = self.start_signing()
+        sess.cancel()
+        self.assertIsInstance(transport.requests[-1], messages.Cancel)
+        self.assertIsNone(c._workflow_session)
+
+    def test_lock_leaves_no_unlocked_state_when_its_refresh_is_cancelled(self):
+        c, transport, sess = self.open_standard_session([messages.V2Success()])
+        self.assertTrue(c.features.unlocked)
+        self.cancel_on(c, transport, messages.DeviceInfoGet)
+        with self.assertRaises(exceptions.Cancelled):
+            c.lock()
+        self.assertTrue(sess.is_invalid)
+        self.assertIsNone(c._features)
+        self.assertIsNone(c._device_status)
+
+    def test_host_cancel_during_verify_message_sends_cancel(self):
+        c, transport = self.make_client()
+        c.features
+        self.cancel_on(c, transport, messages.VerifyMessage)
+        seedless = c.get_session(passphrase=client.PassphraseSetting.NONE)
+        with self.assertRaises(exceptions.Cancelled):
+            btc.verify_message(
+                seedless, "Bitcoin", "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", b"\x00" * 65, "hello"
+            )
+        self.assertIsInstance(transport.requests[-2], messages.VerifyMessage)
+        self.assertIsInstance(transport.requests[-1], messages.Cancel)
+
+
+class TestBleNameFirstAccess(unittest.TestCase):
+    make_client = TestProtocolV2.make_client
+    info = TestHostWalletControlApi.info
+
+    def test_ble_name_reads_device_information_on_first_access(self):
+        c, transport = self.make_client()
+        transport.responses[2] = self.info("Neo 36B1")
+        self.assertIsNone(c._device_info)
+        self.assertEqual("Neo 36B1", c.ble_name)
