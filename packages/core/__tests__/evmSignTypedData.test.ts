@@ -1051,9 +1051,7 @@ describe('EVMSignTypedData — OneKey Pro typed-hash fallback', () => {
       type: 'EthereumTypedDataSignature',
       message: signatureMessage,
     });
-    const method = createRunnableMethod(data, EDeviceType.Pro, typedCall, {
-      firmwareVersion: 'custom-dev-build',
-    });
+    const method = createRunnableMethod(data, EDeviceType.Pro, typedCall, 'custom-dev-build');
 
     const result = await method.run();
 

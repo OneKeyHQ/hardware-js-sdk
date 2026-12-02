@@ -553,9 +553,12 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       return false;
     };
 
-    return (
-      walkValue('EIP712Domain', item.domain) || walkValue(item.primaryType as string, item.message)
-    );
+    const primaryType = item.primaryType as string;
+    if (primaryType === 'EIP712Domain') {
+      return walkValue('EIP712Domain', item.domain);
+    }
+
+    return walkValue('EIP712Domain', item.domain) || walkValue(primaryType, item.message);
   }
 
   supportSignTyped() {
@@ -615,9 +618,12 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       return false;
     };
 
-    return (
-      walkValue('EIP712Domain', item.domain) || walkValue(item.primaryType as string, item.message)
-    );
+    const primaryType = item.primaryType as string;
+    if (primaryType === 'EIP712Domain') {
+      return walkValue('EIP712Domain', item.domain);
+    }
+
+    return walkValue('EIP712Domain', item.domain) || walkValue(primaryType, item.message);
   }
 
   /**
@@ -735,12 +741,12 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       this.hasBiggerData(this.params.data)
     ) {
       let { domainHash, messageHash } = this.params;
-      if (proHasOversizedValue) {
+      if (proHasOversizedValue && !domainHash) {
         const hashes = getEIP712Hashes(this.params.data, this.params.metamaskV4Compat);
         domainHash = formatAnyHex(hashes.domainHash);
         messageHash =
           hashes.messageHash === undefined ? undefined : formatAnyHex(hashes.messageHash);
-      } else {
+      } else if (!proHasOversizedValue) {
         validateParams(this.params, [
           { name: 'domainHash', type: 'hexString', required: true },
           { name: 'messageHash', type: 'hexString', required: true },

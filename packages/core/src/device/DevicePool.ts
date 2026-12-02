@@ -212,7 +212,7 @@ export class DevicePool extends EventEmitter {
         if (!initOptions?.onlyConnectBleDevice) {
           if (initOptions?.refreshRuntimeState && !device.isProtocolV2()) {
             // Discovery must not abort an on-device creation or recovery workflow.
-            await device.getFeatures();
+            await device.getFeatures({ timeoutMs: initOptions?.timeoutMs ?? 25 * 1000 });
             await TransportManager.reconfigure(device.features);
           } else {
             await device.initialize(initOptions);

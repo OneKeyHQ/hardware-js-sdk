@@ -1120,15 +1120,21 @@ export class Device extends EventEmitter {
     }
   }
 
-  async getFeatures() {
+  async getFeatures(options?: { timeoutMs?: number }) {
     if (this.isProtocolV2()) {
       const deviceInfo = await requestProtocolV2DeviceInfo({
         commands: this.commands,
+        timeoutMs: options?.timeoutMs,
       });
-      return this.probeProtocolV2RuntimeState(deviceInfo);
+      return this.probeProtocolV2RuntimeState(deviceInfo, options?.timeoutMs);
     }
 
-    const { message } = await this.commands.typedCall('GetFeatures', 'Features', {});
+    const { message } = await this.commands.typedCall(
+      'GetFeatures',
+      'Features',
+      {},
+      options?.timeoutMs ? { timeoutMs: options.timeoutMs } : undefined
+    );
     this._updateFeatures(message);
     return this.features;
   }

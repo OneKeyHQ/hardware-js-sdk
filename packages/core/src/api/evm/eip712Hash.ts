@@ -1,7 +1,9 @@
 import { keccak_256 } from '@noble/hashes/sha3';
-import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils';
+import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils';
 import BigNumber from 'bignumber.js';
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
+
+const utf8Bytes = (value: string): Uint8Array => Uint8Array.from(Buffer.from(value, 'utf8'));
 
 import type {
   EthereumSignTypedDataMessage,
@@ -45,6 +47,12 @@ const toHexBytes = (value: unknown, fieldName: string): Uint8Array => {
 };
 
 const toBigNumber = (value: unknown, fieldName: string): BigNumber => {
+  if (BigNumber.isBigNumber(value)) {
+    if (!value.isInteger() || !value.isFinite()) {
+      return invalidTypedData(`${fieldName} must be an integer`);
+    }
+    return value;
+  }
   if (typeof value === 'bigint') {
     return new BigNumber(value.toString());
   }
@@ -85,7 +93,14 @@ const encodeAddress = (value: unknown, fieldName: string): Uint8Array => {
 };
 
 const encodeFixedBytes = (size: number, value: unknown, fieldName: string): Uint8Array => {
-  const bytes = toHexBytes(value, fieldName);
+  let bytes: Uint8Array;
+  if (value instanceof Uint8Array) {
+    bytes = value;
+  } else if (value instanceof ArrayBuffer) {
+    bytes = new Uint8Array(value);
+  } else {
+    bytes = toHexBytes(value, fieldName);
+  }
   if (bytes.length !== size) {
     return invalidTypedData(`${fieldName} must be ${size} bytes`);
   }
@@ -213,7 +228,7 @@ const hashStruct = (
   types: EthereumSignTypedDataTypes,
   metamaskV4Compat: boolean
 ): Uint8Array => {
-  const typeHash = keccak_256(utf8ToBytes(encodeType(typeName, types)));
+  const typeHash = keccak_256(utf8Bytes(encodeType(typeName, types)));
   return keccak_256(
     concatBytes(typeHash, encodeStructData(typeName, value, types, metamaskV4Compat))
   );
@@ -258,7 +273,7 @@ const encodeValue = (
     if (typeof value !== 'string') {
       return invalidTypedData(`${fieldName} must be a string`);
     }
-    return keccak_256(utf8ToBytes(value));
+    return keccak_256(utf8Bytes(value));
   }
 
   if (typeName === 'bytes') {
