@@ -40,6 +40,13 @@ USB_WRITE_TIMEOUT_MS = 5000
 USB_POLL_TIMEOUT_MS = 200
 
 
+class ReadCancelled(TransportException):
+    """The host's cancel check fired while waiting for a reply.
+
+    The link is left open so the caller can still send Cancel to the device.
+    """
+
+
 def crc8(data: bytes | bytearray) -> int:
     crc = 0x30
     for byte in data:
@@ -257,7 +264,7 @@ class ProtoLinkTransport(Transport):
         try:
             while True:
                 if cancelled is not None and cancelled():
-                    raise TransportException("Cancelled by host")
+                    raise ReadCancelled("Cancelled by host")
                 if len(self._buffer) >= 1 and self._buffer[0] != FRAME_MAGIC:
                     raise TransportException("Invalid OneKey proto_link SOF")
                 if len(self._buffer) >= 3:
@@ -304,6 +311,8 @@ class ProtoLinkTransport(Transport):
                     self._buffer.extend(chunk)
                 except Timeout:
                     continue
+        except ReadCancelled:
+            raise
         except (TransportException, Timeout):
             self._close_after_link_error()
             raise

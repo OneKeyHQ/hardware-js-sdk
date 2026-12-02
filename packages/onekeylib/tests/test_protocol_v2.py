@@ -672,3 +672,66 @@ class TestHostWalletControlApi(unittest.TestCase):
         # A retired session never resumes, even after the device is unlocked again.
         with self.assertRaises(exceptions.InvalidSessionError):
             sess.call(messages.GetAddress(address_n=[0], coin_name="Bitcoin"))
+
+
+class TestHostCancelCheck(unittest.TestCase):
+    make_client = TestProtocolV2.make_client
+
+    def cancelled_client(self):
+        from onekeylib.transport.protolink import ReadCancelled
+
+        c, transport = self.make_client()
+        c.features
+
+        def read(*, timeout=120.0, cancelled=None, expected_ack_seq=None):
+            if cancelled is not None and cancelled():
+                raise ReadCancelled("Cancelled by host")
+            raise AssertionError("read without a host cancel")
+
+        transport.read_message = read
+        c.cancel_check = lambda: True
+        return c, transport
+
+    def test_cancel_during_a_prompt_sends_cancel_and_closes_the_link(self):
+        c, transport = self.cancelled_client()
+        with self.assertRaises(exceptions.Cancelled):
+            c.ask_pin()
+        self.assertIsInstance(transport.requests[-2], messages.DeviceSessionAskPin)
+        self.assertIsInstance(transport.requests[-1], messages.Cancel)
+        self.assertTrue(transport.closed)
+
+    def test_cancel_during_a_status_read_closes_without_cancel(self):
+        c, transport = self.cancelled_client()
+        with self.assertRaises(exceptions.Cancelled):
+            c.device_status()
+        self.assertIsInstance(transport.requests[-1], messages.DeviceStatusGet)
+        self.assertTrue(transport.closed)
+
+
+class TestMalformedReplies(unittest.TestCase):
+    make_client = TestProtocolV2.make_client
+
+    def test_a_reply_that_does_not_decode_is_a_protocol_error(self):
+        for wire_type, body in ((60603, b"\x08\x80"), (60603, b"\x0a\x02\xff\xfe"), (59999, b"")):
+            with self.subTest(wire_type=wire_type, body=body):
+                c, transport = self.make_client()
+                c.features
+                transport.read_message = lambda **_kwargs: (wire_type, body)  # noqa: B023
+                with self.assertRaises(exceptions.ProtocolError):
+                    c.device_status()
+
+
+class TestHostCancelAtButtonRequest(unittest.TestCase):
+    make_client = TestProtocolV2.make_client
+
+    def test_cancel_raised_by_the_button_callback_sends_cancel_not_button_ack(self):
+        c, transport = self.make_client(extra_responses=[messages.ButtonRequest()])
+        c.features
+        cancelled = []
+        c.app.button_callback = lambda _request: cancelled.append(True)
+        c.cancel_check = lambda: bool(cancelled)
+        with self.assertRaises(exceptions.Cancelled):
+            c.ask_pin()
+        self.assertIsInstance(transport.requests[-1], messages.Cancel)
+        self.assertFalse(any(isinstance(r, messages.ButtonAck) for r in transport.requests))
+        self.assertTrue(transport.closed)

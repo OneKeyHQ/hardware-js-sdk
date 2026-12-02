@@ -20,6 +20,7 @@ from contextlib import suppress
 
 from . import client, exceptions, mapping as mapping_mod, messages, models
 from .tools import enter_context
+from .transport.protolink import ReadCancelled
 
 if t.TYPE_CHECKING:
     from .mapping import ProtobufMapping
@@ -62,6 +63,19 @@ _SEEDLESS_MESSAGES = (
     messages.LockDevice,
     messages.VerifyMessage,
     *_MANAGEMENT_REQUESTS,
+)
+
+# Requests that can wait for the user on the device. A host cancel during one
+# of them sends Cancel so the device leaves its prompt.
+_INTERACTIVE_REQUESTS = (
+    messages.DeviceSessionAskPin,
+    messages.DeviceSessionAskPassphrase,
+    messages.GetPublicKey,
+    messages.GetAddress,
+    messages.SignMessage,
+    messages.SignTx,
+    messages.TxAck,
+    messages.ButtonAck,
 )
 
 _FAILURE_PROCESS_ERROR = 5
@@ -162,6 +176,10 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         # clears a newer one started by the same session.
         self._workflow_token: object | None = None
         self._sessions: dict[str, SessionV2] = {}
+        # Optional host cancel check, polled while waiting for a reply. When it
+        # returns True the request is abandoned: Cancel is sent if the device
+        # may be showing a prompt, the link is closed, and Cancelled is raised.
+        self.cancel_check: t.Callable[[], bool] | None = None
 
     def _reset_link_state(self) -> None:
         self._handshaked = False
@@ -243,9 +261,25 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         active_mapping = self._mapping or mapping_mod.DEFAULT_MAPPING
         wire_type, payload = self.transport.read_message(
             timeout=timeout,
+            cancelled=self.cancel_check,
             expected_ack_seq=expected_ack_seq,
         )
-        return active_mapping.decode(wire_type, payload)
+        try:
+            return active_mapping.decode(wire_type, payload)
+        except (ValueError, OSError, KeyError, EOFError) as e:
+            # A reply that does not decode leaves the exchange in an unknown state.
+            raise exceptions.ProtocolError(f"Malformed OneKey V2 reply (wire type {wire_type})") from e
+
+    def _abandon_for_host_cancel(self, request: MessageType) -> t.NoReturn:
+        if isinstance(request, _INTERACTIVE_REQUESTS):
+            with suppress(Exception):
+                self.transport.write_message(
+                    *(self._mapping or mapping_mod.DEFAULT_MAPPING).encode(messages.Cancel())
+                )
+        with suppress(Exception):
+            self.transport.close()
+        self._reset_link_state()
+        raise exceptions.Cancelled("Cancelled by host")
 
     def _v2_call(
         self,
@@ -256,8 +290,12 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
     ) -> MT:
         with self._lock:
             seq = self._raw_write(msg)
+            pending: MessageType = msg
             while True:
-                resp = self._raw_read(timeout=timeout, expected_ack_seq=seq)
+                try:
+                    resp = self._raw_read(timeout=timeout, expected_ack_seq=seq)
+                except ReadCancelled:
+                    self._abandon_for_host_cancel(pending)
                 if isinstance(resp, messages.V2Failure):
                     # Decode against the originating request: a ButtonAck relay
                     # still answers the request that started this exchange.
@@ -281,7 +319,12 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                     raise exceptions.OneKeyFailure(resp)
                 if isinstance(resp, messages.ButtonRequest):
                     self.app._callback_button(resp)
-                    seq = self._raw_write(messages.ButtonAck())
+                    if self.cancel_check is not None and self.cancel_check():
+                        # The device is waiting on the user: leave the prompt
+                        # with Cancel instead of acknowledging it.
+                        self._abandon_for_host_cancel(messages.ButtonAck())
+                    pending = messages.ButtonAck()
+                    seq = self._raw_write(pending)
                     continue
                 if expect is messages.Success and isinstance(resp, messages.V2Success):
                     return messages.Success(message=resp.message)  # type: ignore[return-value]
