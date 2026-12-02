@@ -1,0 +1,105 @@
+name: onekeylib
+
+# Tests and builds the onekeylib Python package on pull requests that touch it.
+# A tag `onekeylib-v<version>` publishes that version to PyPI; a manual run
+# publishes to TestPyPI, for a rehearsal before the real release.
+# Publishing uses PyPI Trusted Publishing (OIDC): no API token is stored.
+on:
+  pull_request:
+    paths:
+      - 'packages/onekeylib/**'
+      - '.github/workflows/onekeylib.yml'
+  push:
+    tags:
+      - 'onekeylib-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: packages/onekeylib
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install package and dev tools
+        run: python -m pip install -e '.[dev]' build twine
+
+      - name: Lint
+        run: flake8 src tests --select=E9,F63,F7,F82
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Check the tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/onekeylib-v')
+        run: |
+          tag="${GITHUB_REF_NAME#onekeylib-v}"
+          project=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          module=$(python -c "import onekeylib; print(onekeylib.__version__)")
+          echo "tag=$tag pyproject=$project module=$module"
+          test "$tag" = "$project"
+          test "$tag" = "$module"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v6
+        with:
+          name: onekeylib-dist
+          path: packages/onekeylib/dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/onekeylib-v')
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/onekeylib/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v7
+        with:
+          name: onekeylib-dist
+          path: dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  publish-testpypi:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/onekeylib/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v7
+        with:
+          name: onekeylib-dist
+          path: dist/
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
