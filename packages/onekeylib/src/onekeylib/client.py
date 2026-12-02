@@ -34,7 +34,7 @@ from . import exceptions, messages, models
 from .mapping import DEFAULT_MAPPING
 from .protobuf import MessageType
 from .tools import enter_context, parse_path
-from .transport import Transport, get_transport
+from .transport import Transport, TransportException, enumerate_devices, get_transport
 
 if t.TYPE_CHECKING:
     from .mapping import ProtobufMapping
@@ -589,21 +589,44 @@ def get_default_client(
     """Get a client for a connected OneKey device.
 
     If path is specified, does a prefix-search for the specified device. Otherwise, uses
-    the value of ONEKEY_PATH (or ONEKEY_PATH) env variable, or finds first connected device.
+    the value of the ONEKEY_PATH env variable, or finds the first connected OneKey.
     """
     if path_or_transport is None:
         path_or_transport = os.getenv("ONEKEY_PATH")
-    if isinstance(path_or_transport, Transport):
-        transport = path_or_transport
-    else:
-        transport = get_transport(path_or_transport, prefix_search=True)
 
     app = AppManifest(
         app_name=app_name,
         button_callback=button_callback,
         pin_callback=pin_callback,
     )
-    return get_client(app, transport, **kwargs)
+    if isinstance(path_or_transport, Transport):
+        return get_client(app, path_or_transport, **kwargs)
+    if path_or_transport is not None:
+        transport = get_transport(path_or_transport, prefix_search=True)
+        return get_client(app, transport, **kwargs)
+    return _first_onekey_client(app, **kwargs)
+
+
+def _first_onekey_client(app: AppManifest, **kwargs: t.Any) -> "OneKeyClient":
+    """Return a client for the first connected OneKey.
+
+    Protocol V1 shares USB IDs with Trezor, so a V1 candidate is kept only when
+    its Features identify a OneKey. The Protocol V2 USB ID is OneKey's own.
+    """
+    from .protocol_v2 import OneKeyClientV2
+
+    for transport in enumerate_devices():
+        candidate = get_client(app, transport, **kwargs)
+        if isinstance(candidate, OneKeyClientV2):
+            return candidate
+        try:
+            if models.is_onekey_features(candidate.features):
+                return candidate
+        except Exception as e:
+            LOG.info("Skipping %s: %s", transport, e)
+            continue
+        LOG.info("Skipping %s: not a OneKey device", transport)
+    raise TransportException("No OneKey device found")
 
 
 def get_default_session(

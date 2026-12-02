@@ -1,10 +1,12 @@
+import os
 import struct
 import unittest
+from unittest import mock
 
 from onekeylib import btc, client, messages, models
 from onekeylib.mapping import DEFAULT_MAPPING
 from onekeylib.protocol_v1 import OneKeyClientV1
-from onekeylib.transport import Transport
+from onekeylib.transport import Transport, TransportException
 
 
 class FakeV1Transport(Transport):
@@ -90,3 +92,47 @@ class TestProtocolV1(unittest.TestCase):
             script_type=messages.InputScriptType.SPENDWITNESS,
         )
         self.assertEqual("bc1qclassic1saddress", addr)
+
+
+def classic1s_features():
+    return messages.Features(
+        vendor="onekey.so",
+        major_version=3,
+        minor_version=10,
+        patch_version=0,
+        session_id=b"\x02" * 32,
+        initialized=True,
+        model="Classic1S",
+        internal_model="Classic1S",
+        capabilities=[messages.Capability.Bitcoin],
+    )
+
+
+def trezor_features():
+    return messages.Features(
+        vendor="trezor.io",
+        major_version=2,
+        minor_version=8,
+        patch_version=0,
+        session_id=b"\x03" * 32,
+        initialized=True,
+        model="T",
+    )
+
+
+class TestDefaultClientDeviceSelection(unittest.TestCase):
+    def default_client(self, transports):
+        env = {k: v for k, v in os.environ.items() if k != "ONEKEY_PATH"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(client, "enumerate_devices", return_value=transports):
+            return client.get_default_client("test")
+
+    def test_skips_a_trezor_that_shares_v1_usb_ids(self):
+        trezor = FakeV1Transport([trezor_features()])
+        onekey = FakeV1Transport([classic1s_features()])
+        c = self.default_client([trezor, onekey])
+        self.assertIs(onekey, c.transport)
+
+    def test_reports_no_onekey_when_only_a_trezor_is_connected(self):
+        with self.assertRaises(TransportException):
+            self.default_client([FakeV1Transport([trezor_features()])])

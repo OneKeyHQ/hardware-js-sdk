@@ -560,3 +560,39 @@ class TestReviewSecurityRegressions(unittest.TestCase):
         sid = secrets.token_bytes(32)
         self.assertNotIn(sid.hex(), str(exceptions.InvalidSessionError(sid)))
         self.assertNotIn(repr(sid), str(exceptions.InvalidSessionError(sid)))
+
+
+class TestDeviceIdentityAndCancelRegressions(unittest.TestCase):
+    # Borrow the fixtures without re-running the inherited tests.
+    make_client = TestProtocolV2.make_client
+    open_standard_session = TestProtocolV2ReviewRegressions.open_standard_session
+
+    def test_cancel_on_an_open_link_leaves_the_open_count_alone(self):
+        c, transport, sess = self.open_standard_session()
+        # A request thread holds the link open; Cancel comes from another thread.
+        transport.closed = False
+        transport._opened = 1
+        with mock.patch.object(
+            FakeProtoLinkTransport, "__enter__", side_effect=AssertionError("entered transport")
+        ):
+            c.cancel()
+        self.assertEqual(1, transport._opened)
+        self.assertFalse(transport.closed)
+        self.assertIsInstance(transport.requests[-1], messages.Cancel)
+
+    def test_older_touch_and_pro_compat_fields_identify_onekey(self):
+        base = dict(vendor="trezor.io", major_version=4, minor_version=0, patch_version=0)
+        for extra in (
+            {"onekey_serial": "TC01WBD2022"},
+            {"onekey_version": "4.3.0"},
+            {"onekey_firmware_version": "4.10.0"},
+        ):
+            with self.subTest(**extra):
+                self.assertTrue(models.is_onekey_features(messages.Features(**base, **extra)))
+        # The 5xx fields decode from the wire.
+        wire_type, payload = DEFAULT_MAPPING.encode(
+            messages.Features(**base, onekey_version="4.3.0", onekey_serial="TC01WBD2022")
+        )
+        decoded = DEFAULT_MAPPING.decode(wire_type, payload)
+        self.assertEqual("4.3.0", decoded.onekey_version)
+        self.assertEqual("TC01WBD2022", decoded.onekey_serial)

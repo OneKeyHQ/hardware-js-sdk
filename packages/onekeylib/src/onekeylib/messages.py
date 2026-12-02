@@ -1536,7 +1536,10 @@ class Features(protobuf.MessageType):
         59: protobuf.Field("usb_connected", "bool", repeated=False, required=False, default=None),
         60: protobuf.Field("wireless_connected", "bool", repeated=False, required=False, default=None),
         63: protobuf.Field("tap_to_wake", "bool", repeated=False, required=False, default=None),
+        508: protobuf.Field("onekey_version", "string", repeated=False, required=False, default=None),
+        509: protobuf.Field("onekey_serial", "string", repeated=False, required=False, default=None),
         600: protobuf.Field("onekey_device_type", "uint32", repeated=False, required=False, default=None),
+        609: protobuf.Field("onekey_firmware_version", "string", repeated=False, required=False, default=None),
         612: protobuf.Field("onekey_serial_no", "string", repeated=False, required=False, default=None),
     }
 
@@ -1604,7 +1607,10 @@ class Features(protobuf.MessageType):
         usb_connected: Optional["bool"] = None,
         wireless_connected: Optional["bool"] = None,
         tap_to_wake: Optional["bool"] = None,
+        onekey_version: Optional["str"] = None,
+        onekey_serial: Optional["str"] = None,
         onekey_device_type: Optional["int"] = None,
+        onekey_firmware_version: Optional["str"] = None,
         onekey_serial_no: Optional["str"] = None,
     ) -> None:
         self.capabilities: Sequence["Capability"] = capabilities if capabilities is not None else []
@@ -1668,7 +1674,10 @@ class Features(protobuf.MessageType):
         self.usb_connected = usb_connected
         self.wireless_connected = wireless_connected
         self.tap_to_wake = tap_to_wake
+        self.onekey_version = onekey_version
+        self.onekey_serial = onekey_serial
         self.onekey_device_type = onekey_device_type
+        self.onekey_firmware_version = onekey_firmware_version
         self.onekey_serial_no = onekey_serial_no
 
 class LockDevice(protobuf.MessageType):

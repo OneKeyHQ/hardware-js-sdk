@@ -31,7 +31,14 @@ def is_onekey_features(features: messages.Features) -> bool:
         return False
     if features.vendor != TREZOR_COMPAT_VENDOR:
         return True
-    return features.onekey_device_type is not None or bool(features.onekey_serial_no)
+    # Older Touch/Pro firmware reports only the 5xx OneKey fields.
+    return (
+        features.onekey_device_type is not None
+        or bool(features.onekey_serial_no)
+        or bool(features.onekey_serial)
+        or bool(features.onekey_version)
+        or bool(features.onekey_firmware_version)
+    )
 
 
 @dataclass(eq=True, frozen=True)

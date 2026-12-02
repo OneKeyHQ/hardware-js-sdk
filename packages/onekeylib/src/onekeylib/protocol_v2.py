@@ -611,8 +611,17 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         # Only the exchange this Cancel interrupts is released; a new one started
         # after the Cancel was sent keeps its reservation.
         token = self._workflow_token
-        with self._get_any_session() as session:
-            session.cancel()
+        if self.transport.is_open():
+            # Another thread may hold the link open for a request. Write straight
+            # to the open link: entering the session context here would update the
+            # transport's open count concurrently with that thread and could close
+            # the link under it.
+            self.transport.write_message(
+                *(self._mapping or mapping_mod.DEFAULT_MAPPING).encode(messages.Cancel())
+            )
+        else:
+            with self._get_any_session() as session:
+                session.cancel()
         if token is not None:
             self._end_workflow(token)
 
