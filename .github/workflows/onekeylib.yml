@@ -130,9 +130,43 @@ jobs:
           name: onekeylib-dist
           path: dist/
 
+      # Record this build's wheel and sdist before uploading: the publish action
+      # later writes attestation files into dist/, and those are not packages.
+      # A file the index already has for this version must be one of these, with
+      # the same SHA-256, or nothing is uploaded: a re-run may only complete the
+      # same build, never mix two builds under one version.
+      - name: Check the index before uploading
+        env:
+          VERSION: ${{ needs.test-and-build.outputs.version }}
+          INDEX: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org' || 'https://pypi.org' }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys, urllib.error, urllib.request
+
+          files = [p for p in pathlib.Path("dist").iterdir()
+                   if p.is_file() and p.name.endswith((".whl", ".tar.gz"))]
+          if not files:
+              sys.exit("❌ No wheel or sdist in dist/")
+          manifest = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+          pathlib.Path(os.environ["RUNNER_TEMP"], "dist-manifest.json").write_text(json.dumps(manifest))
+          print(f"📦 This build: {sorted(manifest)}")
+
+          url = f"{os.environ['INDEX']}/pypi/onekeylib/{os.environ['VERSION']}/json"
+          try:
+              with urllib.request.urlopen(url, timeout=20) as response:
+                  remote = {f["filename"]: f["digests"]["sha256"] for f in json.load(response)["urls"]}
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  sys.exit(f"❌ Could not read {url}: {e}")
+              remote = {}
+          foreign = sorted(n for n, digest in remote.items() if manifest.get(n) != digest)
+          if foreign:
+              sys.exit(f"❌ The index already has other files for this version: {foreign}")
+          print(f"✅ Already on the index from this build: {sorted(remote) or 'none'}")
+          PY
+
       # skip-existing lets "Re-run failed jobs" finish an upload that stopped
-      # part-way: files PyPI already has are skipped, missing ones are sent.
-      # The next step checks that what PyPI holds is exactly this build.
+      # part-way: files the index already has from this build are skipped.
       - name: Publish to PyPI
         if: inputs.repository == 'pypi'
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -156,11 +190,11 @@ jobs:
           INDEX: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org' || 'https://pypi.org' }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, sys, time, urllib.request
+          import json, os, pathlib, sys, time, urllib.request
 
           url = f"{os.environ['INDEX']}/pypi/onekeylib/{os.environ['VERSION']}/json"
-          local = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                   for p in pathlib.Path("dist").iterdir() if p.is_file()}
+          # The wheel and sdist recorded before the upload, without attestations.
+          local = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "dist-manifest.json").read_text())
           for attempt in range(18):
               try:
                   with urllib.request.urlopen(url, timeout=20) as response:
