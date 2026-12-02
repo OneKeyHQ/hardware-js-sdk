@@ -1,18 +1,31 @@
 name: onekeylib
 
 # Tests and builds the onekeylib Python package on pull requests that touch it.
-# A tag `onekeylib-v<version>` publishes that version to PyPI; a manual run
-# publishes to TestPyPI, for a rehearsal before the real release.
+#
+# Releases follow the npm flow (package-publish.yml): run this workflow by hand
+# from the branch to release. It reads the version from pyproject.toml, checks
+# it against onekeylib.__version__, tests, builds and publishes. A stable
+# version published to PyPI then gets the tag `onekeylib-v<version>` and a
+# GitHub release with the distributions attached. A prerelease (for example
+# 0.2.0rc1) is published to PyPI without a tag or release; pip installs it only
+# with --pre. Choosing `testpypi` publishes to TestPyPI as a rehearsal.
+#
 # Publishing uses PyPI Trusted Publishing (OIDC): no API token is stored.
 on:
   pull_request:
     paths:
       - 'packages/onekeylib/**'
       - '.github/workflows/onekeylib.yml'
-  push:
-    tags:
-      - 'onekeylib-v*'
   workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Package index to publish to'
+        required: true
+        default: 'pypi'
+        type: choice
+        options:
+          - pypi
+          - testpypi
 
 permissions:
   contents: read
@@ -24,6 +37,9 @@ defaults:
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version-info.outputs.version }}
+      is_prerelease: ${{ steps.version-info.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v5
 
@@ -35,21 +51,27 @@ jobs:
       - name: Install package and dev tools
         run: python -m pip install -e '.[dev]' build twine
 
+      - name: Get version information
+        id: version-info
+        run: |
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          MODULE=$(python -c "import onekeylib; print(onekeylib.__version__)")
+          echo "📦 pyproject.toml: $VERSION, onekeylib.__version__: $MODULE"
+          if [ "$VERSION" != "$MODULE" ]; then
+            echo "❌ Set the same version in pyproject.toml and src/onekeylib/__init__.py"
+            exit 1
+          fi
+          # PEP 440 prereleases: a, b, rc and dev versions.
+          IS_PRERELEASE=$(python -c "from packaging.version import Version; print(str(Version('$VERSION').is_prerelease).lower())")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "📦 Version $VERSION, prerelease: $IS_PRERELEASE"
+
       - name: Lint
         run: flake8 src tests --select=E9,F63,F7,F82
 
       - name: Run tests
         run: python -m pytest -q
-
-      - name: Check the tag matches the package version
-        if: startsWith(github.ref, 'refs/tags/onekeylib-v')
-        run: |
-          tag="${GITHUB_REF_NAME#onekeylib-v}"
-          project=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          module=$(python -c "import onekeylib; print(onekeylib.__version__)")
-          echo "tag=$tag pyproject=$project module=$module"
-          test "$tag" = "$project"
-          test "$tag" = "$module"
 
       - name: Build sdist and wheel
         run: |
@@ -63,13 +85,14 @@ jobs:
           path: packages/onekeylib/dist/
           if-no-files-found: error
 
-  publish-pypi:
-    if: startsWith(github.ref, 'refs/tags/onekeylib-v')
+  publish:
+    if: github.event_name == 'workflow_dispatch'
     needs: test-and-build
     runs-on: ubuntu-latest
+    name: 'Publish onekeylib ${{ needs.test-and-build.outputs.version }} to ${{ inputs.repository }}'
     environment:
-      name: pypi
-      url: https://pypi.org/project/onekeylib/
+      name: ${{ inputs.repository }}
+      url: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org/project/onekeylib/' || 'https://pypi.org/project/onekeylib/' }}
     permissions:
       id-token: write
     steps:
@@ -78,28 +101,85 @@ jobs:
         with:
           name: onekeylib-dist
           path: dist/
+
       - name: Publish to PyPI
+        if: inputs.repository == 'pypi'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
 
-  publish-testpypi:
-    if: github.event_name == 'workflow_dispatch'
-    needs: test-and-build
+      - name: Publish to TestPyPI
+        if: inputs.repository == 'testpypi'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+
+  create-github-release:
+    if: inputs.repository == 'pypi' && needs.test-and-build.outputs.is_prerelease == 'false'
+    needs: [test-and-build, publish]
     runs-on: ubuntu-latest
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/project/onekeylib/
     permissions:
-      id-token: write
+      contents: write
+    env:
+      VERSION: ${{ needs.test-and-build.outputs.version }}
+      TAG_NAME: onekeylib-v${{ needs.test-and-build.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    defaults:
+      run:
+        working-directory: .
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
       - name: Download distributions
         uses: actions/download-artifact@v7
         with:
           name: onekeylib-dist
           path: dist/
-      - name: Publish to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          packages-dir: dist/
+
+      # Tag the commit this run built and published.
+      - name: Create Git tag
+        run: |
+          if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+            echo "⚠️ Tag $TAG_NAME already exists"
+          else
+            git config --local user.email "${{ github.actor }}@users.noreply.github.com"
+            git config --local user.name "${{ github.actor }}"
+            git tag -a "$TAG_NAME" -m "onekeylib $VERSION" "$GITHUB_SHA"
+            git push origin "$TAG_NAME"
+            echo "✅ Tag $TAG_NAME created"
+          fi
+
+      - name: Generate release notes
+        run: |
+          # Previous stable onekeylib release; the SDK's own vX.Y.Z tags are ignored.
+          PREVIOUS=$(git tag -l 'onekeylib-v*' --sort=-v:refname | grep -vx "$TAG_NAME" | head -n 1 || true)
+          RANGE=${PREVIOUS:+$PREVIOUS..}$TAG_NAME
+          REPO="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo "onekeylib $VERSION on PyPI: https://pypi.org/project/onekeylib/$VERSION/"
+            echo
+            echo "## What's Changed"
+            echo
+            git log --reverse --no-merges --format="* %s ([%h]($REPO/commit/%H))" "$RANGE" -- packages/onekeylib
+            if [ -n "$PREVIOUS" ]; then
+              echo
+              echo "**Full Changelog**: $REPO/compare/$PREVIOUS...$TAG_NAME"
+            fi
+          } > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      # --latest=false keeps the SDK release marked as the repository's latest.
+      - name: Create GitHub release
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "⚠️ Release $TAG_NAME already exists; uploading the distributions"
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            gh release create "$TAG_NAME" dist/* --title "onekeylib $VERSION" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag --latest=false
+          fi
+          echo "🔗 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG_NAME"
