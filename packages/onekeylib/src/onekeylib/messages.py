@@ -1926,6 +1926,7 @@ class V2Failure(protobuf.MessageType):
 class DeviceInfoTargets(protobuf.MessageType):
     FIELDS = {
         100: protobuf.Field("hw", "bool"),
+        300: protobuf.Field("coprocessor", "bool"),
     }
 
 
@@ -1942,6 +1943,12 @@ class DeviceHardwareInfo(protobuf.MessageType):
     }
 
 
+class DeviceCoprocessorInfo(protobuf.MessageType):
+    FIELDS = {
+        100: protobuf.Field("bt_adv_name", "string"),
+    }
+
+
 class DeviceInfoGet(protobuf.MessageType):
     MESSAGE_WIRE_TYPE = 60600
     FIELDS = {
@@ -1955,6 +1962,7 @@ class DeviceInfo(protobuf.MessageType):
     FIELDS = {
         1: protobuf.Field("protocol_version", "uint32", required=True),
         100: protobuf.Field("hw", "DeviceHardwareInfo"),
+        300: protobuf.Field("coprocessor", "DeviceCoprocessorInfo"),
     }
 
 
@@ -1970,6 +1978,7 @@ class DeviceStatus(protobuf.MessageType):
         2: protobuf.Field("unlocked", "bool"),
         3: protobuf.Field("init_states", "bool"),
         10: protobuf.Field("passphrase_enabled", "bool"),
+        11: protobuf.Field("attach_to_pin_enabled", "bool"),
         12: protobuf.Field("unlocked_by_attach_to_pin", "bool"),
     }
 

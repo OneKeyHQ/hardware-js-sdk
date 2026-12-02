@@ -596,3 +596,79 @@ class TestDeviceIdentityAndCancelRegressions(unittest.TestCase):
         decoded = DEFAULT_MAPPING.decode(wire_type, payload)
         self.assertEqual("4.3.0", decoded.onekey_version)
         self.assertEqual("TC01WBD2022", decoded.onekey_serial)
+
+
+class TestHostWalletControlApi(unittest.TestCase):
+    """Public calls a host such as Electrum uses to choose and check a wallet."""
+
+    make_client = TestProtocolV2.make_client
+
+    def info(self, bt_name=None):
+        return messages.DeviceInfo(
+            protocol_version=1,
+            hw=messages.DeviceHardwareInfo(device_type=7, serial_no="P2D34J0018B"),
+            coprocessor=None if bt_name is None else messages.DeviceCoprocessorInfo(bt_adv_name=bt_name),
+        )
+
+    def test_device_status_and_ble_name(self):
+        c, transport = self.make_client(extra_responses=[
+            make_status(attach_to_pin_enabled=True),
+        ])
+        transport.responses[2] = self.info("Pro 2 36B1")
+        self.assertEqual("Pro 2 36B1", c.features and c.ble_name)
+        info_get = next(r for r in transport.requests if isinstance(r, messages.DeviceInfoGet))
+        self.assertTrue(info_get.targets.coprocessor)
+        self.assertTrue(c.device_status().attach_to_pin_enabled)
+        self.assertIsInstance(transport.requests[-1], messages.DeviceStatusGet)
+
+    def test_ask_main_pin_returns_the_new_state(self):
+        c, transport = self.make_client(extra_responses=[
+            messages.V2Success(),
+            self.info(),
+            make_status(unlocked=True, unlocked_by_attach_to_pin=False),
+        ])
+        c.features
+        status = c.ask_pin(messages.OneKeyPinType.MAIN)
+        pins = [r for r in transport.requests if isinstance(r, messages.DeviceSessionAskPin)]
+        self.assertEqual([int(messages.OneKeyPinType.MAIN)], [p.type for p in pins])
+        self.assertTrue(status.unlocked)
+        self.assertFalse(status.unlocked_by_attach_to_pin)
+
+    def test_current_session_exposes_wallet_identity_without_prompts(self):
+        c, transport = self.make_client(extra_responses=[
+            make_status(unlocked=True, passphrase_enabled=True, unlocked_by_attach_to_pin=True),
+            make_session_msg(btc_test_address="1HiddenWalletIdentity"),
+        ])
+        sess = c.get_current_session()
+        self.assertEqual("1HiddenWalletIdentity", sess.btc_test_address)
+        self.assertTrue(sess.attach_pin)
+        self.assertFalse(any(isinstance(r, (messages.DeviceSessionAskPin, messages.DeviceSessionAskPassphrase))
+                             for r in transport.requests))
+        get = [r for r in transport.requests if isinstance(r, messages.DeviceSessionGet)]
+        self.assertEqual(1, len(get))
+        self.assertIsNone(get[0].session_id)
+        self.assertIsNone(get[0].btc_test_address)
+
+    def test_current_session_refuses_a_locked_device(self):
+        c, transport = self.make_client(extra_responses=[make_status(unlocked=False)])
+        with self.assertRaises(exceptions.DeviceLockedError):
+            c.get_current_session()
+        self.assertFalse(any(isinstance(r, messages.DeviceSessionGet) for r in transport.requests))
+
+    def test_lock_ends_every_wallet_session(self):
+        c, transport = self.make_client(extra_responses=[
+            make_status(), make_session_msg(),
+            messages.V2Success(),
+            self.info(),
+            make_status(unlocked=False),
+        ])
+        sess = c.get_session(passphrase=client.PassphraseSetting.STANDARD_WALLET)
+        c.lock()
+        self.assertIsInstance(
+            next(r for r in transport.requests if isinstance(r, messages.LockDevice)), messages.LockDevice
+        )
+        self.assertTrue(sess.is_invalid)
+        self.assertFalse(c.features.unlocked)
+        # A retired session never resumes, even after the device is unlocked again.
+        with self.assertRaises(exceptions.InvalidSessionError):
+            sess.call(messages.GetAddress(address_n=[0], coin_name="Bitcoin"))

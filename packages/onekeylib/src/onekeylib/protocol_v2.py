@@ -115,6 +115,15 @@ class SessionV2(client.Session["OneKeyClientV2", t.Optional[str]]):
     def seedless(self) -> bool:
         return self._firmware_session_id is None
 
+    @property
+    def btc_test_address(self) -> str | None:
+        """Public identity of the wallet this session opened.
+
+        Firmware derives it from the wallet seed, so two sessions with the same
+        value are the same wallet. It is not an address the wallet uses.
+        """
+        return self._btc_test_address
+
     def close(self) -> None:
         self.client._retire_session(self)
 
@@ -330,7 +339,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             self._ensure_handshake()
             info = self._v2_call(
                 messages.DeviceInfoGet(
-                    targets=messages.DeviceInfoTargets(hw=True),
+                    targets=messages.DeviceInfoTargets(hw=True, coprocessor=True),
                     types=messages.DeviceInfoTypes(specific=True),
                 ),
                 expect=messages.DeviceInfo,
@@ -377,6 +386,78 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         if self._device_info is None or self._device_info.hw is None:
             return None
         return self._device_info.hw.serial_no
+
+    @property
+    def ble_name(self) -> str | None:
+        """Bluetooth advertising name reported by the device, if any."""
+        if self._device_info is None or self._device_info.coprocessor is None:
+            return None
+        return self._device_info.coprocessor.bt_adv_name or None
+
+    @enter_context
+    def device_status(self) -> messages.DeviceStatus:
+        """Read the lock and wallet state. Never prompts on the device."""
+        with self._lock:
+            self._check_no_workflow()
+            self._ensure_handshake()
+            status = self._v2_call(
+                messages.DeviceStatusGet(),
+                expect=messages.DeviceStatus,
+                timeout=5.0,
+            )
+            self._device_status = status
+            return status
+
+    @enter_context
+    def ask_pin(
+        self, pin_type: messages.OneKeyPinType = messages.OneKeyPinType.ANY
+    ) -> messages.DeviceStatus:
+        """Ask for a PIN on the device and return the resulting state.
+
+        `ANY` accepts the Main PIN or an Attach PIN. `MAIN` asks for the Main
+        PIN; on a device unlocked by an Attach PIN, firmware locks first.
+        """
+        with self._lock:
+            self._check_no_workflow()
+            self._ensure_handshake()
+            self._v2_call(
+                messages.DeviceSessionAskPin(type=int(pin_type)),
+                expect=messages.V2Success,
+                timeout=120.0,
+            )
+            self.refresh_features()
+            assert self._device_status is not None
+            return self._device_status
+
+    @enter_context
+    def lock(self, *, _use_session: SessionV2 | None = None) -> None:
+        """Lock the device. This ends every wallet session it holds."""
+        del _use_session
+        with self._lock:
+            self._check_no_workflow()
+            self._ensure_handshake()
+            self._v2_call(messages.LockDevice(), expect=messages.V2Success, timeout=10.0)
+            for session in list(self._sessions.values()):
+                self._retire_session(session)
+            self._active_session = None
+            self.refresh_features()
+
+    @enter_context
+    def get_current_session(self) -> SessionV2:
+        """Open the wallet the unlocked device has active, without any prompt.
+
+        After an Attach PIN unlock this is that PIN's hidden wallet. Compare
+        `session.btc_test_address` with the wallet you expect before using it.
+        """
+        with self._lock:
+            self._check_no_workflow()
+            self._ensure_handshake()
+            if self._features is None:
+                self.refresh_features()
+            status = self.device_status()
+            if status.unlocked is not True:
+                raise exceptions.DeviceLockedError("OneKey device is locked")
+            return self._open_session(attach_pin=status.unlocked_by_attach_to_pin is True)
 
     @enter_context
     def ensure_unlocked(self, *, _use_session: SessionV2 | None = None) -> None:
@@ -502,24 +583,27 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                         timeout=120.0,
                     )
 
-            opened = self._v2_call(
-                messages.DeviceSessionGet(),
-                expect=messages.DeviceSession,
-                timeout=10.0,
-            )
-            if not opened.session_id or not opened.btc_test_address or 1 not in opened.seed_domains:
-                raise exceptions.OneKeyException("Incomplete OneKey V2 wallet session")
+            return self._open_session(attach_pin=attach_pin)
 
-            sess = SessionV2(
-                self,
-                firmware_session_id=opened.session_id,
-                btc_test_address=opened.btc_test_address,
-                attach_pin=attach_pin,
-            )
-            assert sess.id is not None
-            self._sessions[sess.id] = sess
-            self._active_session = sess
-            return sess
+    def _open_session(self, *, attach_pin: bool) -> SessionV2:
+        opened = self._v2_call(
+            messages.DeviceSessionGet(),
+            expect=messages.DeviceSession,
+            timeout=10.0,
+        )
+        if not opened.session_id or not opened.btc_test_address or 1 not in opened.seed_domains:
+            raise exceptions.OneKeyException("Incomplete OneKey V2 wallet session")
+
+        sess = SessionV2(
+            self,
+            firmware_session_id=opened.session_id,
+            btc_test_address=opened.btc_test_address,
+            attach_pin=attach_pin,
+        )
+        assert sess.id is not None
+        self._sessions[sess.id] = sess
+        self._active_session = sess
+        return sess
 
     def _resume_firmware_session(self, session: SessionV2, status: messages.DeviceStatus) -> None:
         if status.unlocked is not True:
