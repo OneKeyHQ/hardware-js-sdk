@@ -41,6 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version-info.outputs.version }}
+      normalized_version: ${{ steps.version-info.outputs.normalized_version }}
       is_prerelease: ${{ steps.version-info.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v5
@@ -63,11 +64,13 @@ jobs:
             echo "❌ Set the same version in pyproject.toml and src/onekeylib/__init__.py"
             exit 1
           fi
-          # PEP 440 prereleases: a, b, rc and dev versions.
-          IS_PRERELEASE=$(python -c "from packaging.version import Version; print(str(Version('$VERSION').is_prerelease).lower())")
+          # PEP 440 canonical version and prerelease flag (a, b, rc, dev).
+          NORMALIZED_VERSION=$(python -c "import sys; from packaging.version import Version; print(Version(sys.argv[1]))" "$VERSION")
+          IS_PRERELEASE=$(python -c "import sys; from packaging.version import Version; print(str(Version(sys.argv[1]).is_prerelease).lower())" "$VERSION")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "normalized_version=$NORMALIZED_VERSION" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "📦 Version $VERSION, prerelease: $IS_PRERELEASE"
+          echo "📦 Version $VERSION (normalized: $NORMALIZED_VERSION), prerelease: $IS_PRERELEASE"
 
       # Production releases come from the reviewed release branch only, and a
       # stable version's tag, if it already exists, must name this commit.
@@ -119,13 +122,14 @@ jobs:
       name: ${{ inputs.repository }}
       url: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org/project/onekeylib/' || 'https://pypi.org/project/onekeylib/' }}
     permissions:
+      contents: write
       id-token: write
-    # One publish per index at a time: a second run waits, and its preflight
-    # then sees every file the first run uploaded, so two builds of one
-    # version cannot both pass the check and mix their files.
+    # One publish per index at a time, queuing additional runs (up to 100) so
+    # multiple queued releases to the same index do not cancel each other.
     concurrency:
       group: onekeylib-publish-${{ inputs.repository }}
       cancel-in-progress: false
+      queue: max
     defaults:
       run:
         working-directory: .
@@ -138,37 +142,138 @@ jobs:
 
       # Record this build's wheel and sdist before uploading: the publish action
       # later writes attestation files into dist/, and those are not packages.
-      # A file the index already has for this version must be one of these, with
-      # the same SHA-256, or nothing is uploaded: a re-run may only complete the
-      # same build, never mix two builds under one version.
-      - name: Check the index before uploading
+      # Atomically reserve a durable manifest ref per (index, normalized version)
+      # before uploading either file so a failed partial upload cannot be mixed
+      # with a different build even if the index JSON API is stale. Retries of
+      # the exact same reserved build match the manifest and may proceed.
+      - name: Check index and reserve build manifest
         env:
           VERSION: ${{ needs.test-and-build.outputs.version }}
+          NORMALIZED_VERSION: ${{ needs.test-and-build.outputs.normalized_version }}
+          REPOSITORY: ${{ inputs.repository }}
           INDEX: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org' || 'https://pypi.org' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, sys, urllib.error, urllib.request
+          import hashlib, json, os, pathlib, sys, urllib.error, urllib.parse, urllib.request
 
-          files = [p for p in pathlib.Path("dist").iterdir()
-                   if p.is_file() and p.name.endswith((".whl", ".tar.gz"))]
+          all_entries = sorted(p for p in pathlib.Path("dist").iterdir() if p.is_file())
+          unexpected = [p.name for p in all_entries if not p.name.endswith((".whl", ".tar.gz"))]
+          if unexpected:
+              sys.exit(f"❌ Unexpected files in dist/: {unexpected}")
+          files = all_entries
           if not files:
               sys.exit("❌ No wheel or sdist in dist/")
           manifest = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
-          pathlib.Path(os.environ["RUNNER_TEMP"], "dist-manifest.json").write_text(json.dumps(manifest))
+          canonical_manifest = json.dumps(manifest, sort_keys=True)
+          pathlib.Path(os.environ["RUNNER_TEMP"], "dist-manifest.json").write_text(canonical_manifest)
           print(f"📦 This build: {sorted(manifest)}")
 
-          url = f"{os.environ['INDEX']}/pypi/onekeylib/{os.environ['VERSION']}/json"
+          # 1. Fail early if the index already serves any file from another build.
+          index_url = f"{os.environ['INDEX']}/pypi/onekeylib/{urllib.parse.quote(os.environ['NORMALIZED_VERSION'], safe='')}/json"
           try:
-              with urllib.request.urlopen(url, timeout=20) as response:
+              with urllib.request.urlopen(index_url, timeout=20) as response:
                   remote = {f["filename"]: f["digests"]["sha256"] for f in json.load(response)["urls"]}
           except urllib.error.HTTPError as e:
               if e.code != 404:
-                  sys.exit(f"❌ Could not read {url}: {e}")
+                  sys.exit(f"❌ Could not read {index_url}: {e}")
               remote = {}
           foreign = sorted(n for n, digest in remote.items() if manifest.get(n) != digest)
           if foreign:
               sys.exit(f"❌ The index already has other files for this version: {foreign}")
           print(f"✅ Already on the index from this build: {sorted(remote) or 'none'}")
+
+          # 2. Atomically reserve (index, normalized_version) -> {filename: sha256}
+          #    in a hidden Git ref that persists across failed jobs.
+          api_base = os.environ["GITHUB_API_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          sha = os.environ["GITHUB_SHA"]
+          index_name = os.environ["REPOSITORY"]
+          norm_version = os.environ["NORMALIZED_VERSION"]
+          sub_ref = f"onekeylib-manifests/{index_name}/{norm_version}"
+          full_ref = f"refs/{sub_ref}"
+
+          def gh_request(method, path, payload=None):
+              body = None if payload is None else json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(
+                  f"{api_base}/repos/{repo}{path}",
+                  data=body,
+                  method=method,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="replace")
+                  return e.code, err_body
+
+          status, tag_obj = gh_request(
+              "POST",
+              "/git/tags",
+              {
+                  "tag": sub_ref,
+                  "message": canonical_manifest,
+                  "object": sha,
+                  "type": "commit",
+                  "tagger": {
+                      "name": "github-actions[bot]",
+                      "email": "41898282+github-actions[bot]@users.noreply.github.com",
+                  },
+              },
+          )
+          if status != 201 or not isinstance(tag_obj, dict) or not tag_obj.get("sha"):
+              sys.exit(f"❌ Could not create manifest tag object ({status}): {tag_obj}")
+
+          status, ref_resp = gh_request(
+              "POST",
+              "/git/refs",
+              {"ref": full_ref, "sha": tag_obj["sha"]},
+          )
+          if status == 201:
+              print(f"🔒 Atomically reserved {full_ref} for {sorted(manifest)}")
+          elif status == 422:
+              get_status, existing = gh_request(
+                  "GET",
+                  f"/git/ref/{urllib.parse.quote(sub_ref, safe='/')}",
+              )
+              if get_status != 200:
+                  sys.exit(f"❌ Failed to reserve {full_ref} ({status}: {ref_resp}) and could not read existing ref ({get_status})")
+              if isinstance(existing, list):
+                  matches = [item for item in existing if item.get("ref") == full_ref]
+                  if len(matches) != 1:
+                      sys.exit(f"❌ Expected exact ref {full_ref}, found {[m.get('ref') for m in matches]}")
+                  existing = matches[0]
+              elif not isinstance(existing, dict) or existing.get("ref") != full_ref:
+                  sys.exit(f"❌ Unexpected ref response for {full_ref}: {existing}")
+              obj = existing.get("object") or {}
+              if obj.get("type") != "tag" or not obj.get("sha"):
+                  sys.exit(f"❌ Reserved ref {full_ref} has unexpected object: {obj}")
+              tag_status, reserved_tag = gh_request(
+                  "GET",
+                  f"/git/tags/{urllib.parse.quote(obj['sha'], safe='')}",
+              )
+              if tag_status != 200 or not isinstance(reserved_tag, dict):
+                  sys.exit(f"❌ Could not read reserved manifest tag {obj['sha']} ({tag_status})")
+              try:
+                  reserved = json.loads(reserved_tag.get("message", ""))
+              except Exception as e:
+                  sys.exit(f"❌ Reserved manifest for {full_ref} is not valid JSON: {e}")
+              if not isinstance(reserved, dict) or reserved != manifest:
+                  sys.exit(
+                      f"❌ {index_name} {norm_version} is already reserved for a different build: "
+                      f"reserved={sorted(reserved.items()) if isinstance(reserved, dict) else reserved} "
+                      f"vs local={sorted(manifest.items())}"
+                  )
+              print(f"✅ Build matches existing atomic reservation {full_ref}")
+          else:
+              sys.exit(f"❌ Failed to reserve {full_ref} ({status}): {ref_resp}")
           PY
 
       # skip-existing lets "Re-run failed jobs" finish an upload that stopped
@@ -192,13 +297,13 @@ jobs:
       # file of this build with the same SHA-256.
       - name: Verify the files on the index
         env:
-          VERSION: ${{ needs.test-and-build.outputs.version }}
+          NORMALIZED_VERSION: ${{ needs.test-and-build.outputs.normalized_version }}
           INDEX: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org' || 'https://pypi.org' }}
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, sys, time, urllib.request
+          import json, os, pathlib, sys, time, urllib.parse, urllib.request
 
-          url = f"{os.environ['INDEX']}/pypi/onekeylib/{os.environ['VERSION']}/json"
+          url = f"{os.environ['INDEX']}/pypi/onekeylib/{urllib.parse.quote(os.environ['NORMALIZED_VERSION'], safe='')}/json"
           # The wheel and sdist recorded before the upload, without attestations.
           local = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "dist-manifest.json").read_text())
           for attempt in range(18):
