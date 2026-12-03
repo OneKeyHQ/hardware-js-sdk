@@ -178,6 +178,7 @@ NODE
 npx pbjs -t json -p "$PARENT_PATH" -o "$PACKAGE_ROOT/messages-protocol-v2.json" --keep-case "$V2_TMP_PROTO"
 node "$PARENT_PATH/protobuf-zcash.js" "$PACKAGE_ROOT/messages-protocol-v2.json"
 node "$PARENT_PATH/protobuf-v2-additions.js" "$PACKAGE_ROOT/messages-protocol-v2.json"
+node "$PARENT_PATH/protobuf-totp.js" "$PACKAGE_ROOT/messages-protocol-v2.json"
 cp "$PACKAGE_ROOT/messages-protocol-v2.json" "$CORE_MESSAGES_DIR/messages-protocol-v2.json"
 
 echo "generating type definitions for: $LANG"

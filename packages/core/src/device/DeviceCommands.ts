@@ -4,6 +4,7 @@ import {
   DeviceSessionErrorCode,
   type FailureType,
   type Messages,
+  TotpErrorCode,
   type Transport,
   type TransportCallOptions,
   getSafeTransportLogPayload,
@@ -64,6 +65,15 @@ const DEVICE_CONTROL_CALLS = new Set([
   'DeviceCertificateRead',
   'DeviceCertificateSign',
   'DeviceMiscUsbMscControl',
+  'DeviceTimeSync',
+  'DeviceTimeGet',
+]);
+const DEVICE_TOTP_CALLS = new Set([
+  'DeviceTotpStatusGet',
+  'DeviceTotpImport',
+  'DeviceTotpExportAuthorize',
+  'DeviceTotpExportSecrets',
+  'DeviceTotpExportClose',
 ]);
 
 // Paths the firmware can never derive, whatever the safety checks say. Lowercase: matched
@@ -578,7 +588,57 @@ export class DeviceCommands {
           );
         const isLegacyProtocolV2LockedFailure =
           this.device.isProtocolV2() && /^device (?:is )?locked$/i.test(normalizedMessage);
-        if (
+        if (DEVICE_TOTP_CALLS.has(callType) && typeof subcode === 'number') {
+          if (subcode === TotpErrorCode.TotpError_ActionCancelled) {
+            error = ERRORS.TypedError(HardwareErrorCode.ActionCancelled, message, {
+              failureCode: code,
+              subcode,
+              firmwareMessage: message,
+            });
+          } else if (subcode === TotpErrorCode.TotpError_MainPinRequired) {
+            error = ERRORS.TypedError(HardwareErrorCode.DeviceCheckUnlockTypeError, message, {
+              failureCode: code,
+              subcode,
+              firmwareMessage: message,
+            });
+          } else if (subcode === TotpErrorCode.TotpError_PinInvalid) {
+            error = ERRORS.TypedError(HardwareErrorCode.PinInvalid, message, {
+              failureCode: code,
+              subcode,
+              firmwareMessage: message,
+            });
+          } else if (subcode === TotpErrorCode.TotpError_Busy) {
+            error = ERRORS.TypedError(HardwareErrorCode.DeviceBusy, message, {
+              failureCode: code,
+              subcode,
+              firmwareMessage: message,
+            });
+          } else if (subcode === TotpErrorCode.TotpError_DeviceLocked) {
+            error = ERRORS.TypedError(HardwareErrorCode.DeviceLocked, message, {
+              failureCode: code,
+              subcode,
+              firmwareMessage: message,
+            });
+          } else if (subcode === TotpErrorCode.TotpError_Timeout) {
+            error = ERRORS.TypedError(HardwareErrorCode.PollingTimeout, message, {
+              failureCode: code,
+              subcode,
+              firmwareMessage: message,
+            });
+          } else if (subcode === TotpErrorCode.TotpError_InvalidAccountData) {
+            error = ERRORS.TypedError(HardwareErrorCode.CallMethodInvalidParameter, message, {
+              failureCode: code,
+              subcode,
+              firmwareMessage: message,
+            });
+          } else {
+            error = ERRORS.TypedError(HardwareErrorCode.RuntimeError, message, {
+              failureCode: code,
+              subcode,
+              firmwareMessage: message,
+            });
+          }
+        } else if (
           DEVICE_SESSION_CALLS.has(callType) &&
           subcode === DeviceSessionErrorCode.DeviceSessionError_InvalidSession
         ) {
