@@ -6,21 +6,23 @@
 # it under the terms of the GNU Lesser General Public License version 3
 # as published by the Free Software Foundation.
 
-"""OneKey Protocol V2 client and session for Pro 2 and Neo."""
+"""The Protocol V2 client: request dispatch, device state and wallet sessions."""
 
 from __future__ import annotations
 
 import logging
-import re
 import threading
 import typing as t
-import unicodedata
-import uuid
 from contextlib import suppress
 
 from .. import client, exceptions, mapping as mapping_mod, messages, models
 from ..tools import enter_context
 from ..transport.protolink import ReadCancelled
+from . import link, sessions
+from .failures import failure_error
+from .requests import INTERACTIVE_REQUESTS, MID_WORKFLOW_MESSAGES, SEEDLESS_MESSAGES
+from .sessions import SessionV2
+from .workflow import WorkflowReservation
 
 if t.TYPE_CHECKING:
     from ..mapping import ProtobufMapping
@@ -30,117 +32,6 @@ if t.TYPE_CHECKING:
 LOG = logging.getLogger(__name__)
 
 MT = t.TypeVar("MT", bound="MessageType")
-
-REQUIRED_V2_MESSAGES = frozenset({
-    messages.DeviceInfoGet.MESSAGE_WIRE_TYPE,
-    messages.DeviceStatusGet.MESSAGE_WIRE_TYPE,
-    messages.DeviceSessionGet.MESSAGE_WIRE_TYPE,
-    messages.DeviceSessionAskPin.MESSAGE_WIRE_TYPE,
-    messages.DeviceSessionAskPassphrase.MESSAGE_WIRE_TYPE,
-})
-
-# Messages sent mid-workflow (e.g. during SignTx) that must not be interrupted
-# by management status/session queries.
-_MID_WORKFLOW_MESSAGES = (messages.TxAck, messages.PaymentRequest, messages.ButtonAck)
-
-# Management requests. Their Failure subcodes are not wallet-session subcodes,
-# so subcode 1 does not mean cancellation for them.
-_MANAGEMENT_REQUESTS = (
-    messages.V2Ping,
-    messages.ProtocolInfoRequest,
-    messages.DeviceInfoGet,
-    messages.DeviceStatusGet,
-)
-_SESSION_REQUESTS = (
-    messages.DeviceSessionGet,
-    messages.DeviceSessionAskPin,
-    messages.DeviceSessionAskPassphrase,
-)
-# Messages a seedless session may send: nothing here reaches a wallet seed.
-# VerifyMessage checks a public address and signature only.
-_SEEDLESS_MESSAGES = (
-    messages.Cancel,
-    messages.LockDevice,
-    messages.VerifyMessage,
-    *_MANAGEMENT_REQUESTS,
-)
-
-# Requests that can wait for the user on the device. A host cancel during one
-# of them sends Cancel so the device leaves its prompt.
-_INTERACTIVE_REQUESTS = (
-    messages.DeviceSessionAskPin,
-    messages.DeviceSessionAskPassphrase,
-    messages.GetPublicKey,
-    messages.GetAddress,
-    messages.SignMessage,
-    messages.VerifyMessage,
-    messages.SignTx,
-    messages.TxAck,
-    messages.ButtonAck,
-)
-
-_FAILURE_PROCESS_ERROR = 5
-# firmware-pro2: DeviceSessionErrorCode (session requests) and
-# app/utils/protocol.py SUBCODE_USER_CANCELLED (wallet requests) both use 1.
-_SUBCODE_USER_CANCELLED = 1
-_SUBCODE_INVALID_SESSION = 2
-
-# Older Protocol V2 firmware may omit the cancellation subcode. Keep the same
-# narrow message fallback as packages/core DeviceCommands.ts.
-_LEGACY_CANCEL_MESSAGE = re.compile(
-    r"^(?:cancel(?:led|ed)(?: on device)?|confirm dismissed|update cancel(?:led|ed)"
-    r"|user cancel(?:led|ed)(?:\s+.*)?)$",
-    re.IGNORECASE,
-)
-
-
-def _is_cancel_failure(request: MessageType, failure: messages.V2Failure) -> bool:
-    if failure.code != _FAILURE_PROCESS_ERROR:
-        return False
-    if failure.subcode is None:
-        return bool(_LEGACY_CANCEL_MESSAGE.match((failure.message or "").strip()))
-    if failure.subcode == _SUBCODE_USER_CANCELLED:
-        return not isinstance(request, _MANAGEMENT_REQUESTS)
-    return False
-
-
-class SessionV2(client.Session["OneKeyClientV2", t.Optional[str]]):
-    """Protocol V2 wallet session compatible with `onekeylib.btc` workflows.
-
-    Exposes an opaque local correlation ID (`session.id`); raw firmware
-    session identifiers stay internal to the client.
-    """
-
-    def __init__(
-        self,
-        client: "OneKeyClientV2",
-        *,
-        firmware_session_id: bytes | None,
-        btc_test_address: str | None = None,
-        attach_pin: bool = False,
-        root_fingerprint: bytes | None = None,
-    ) -> None:
-        opaque_id = uuid.uuid4().hex if firmware_session_id is not None else None
-        super().__init__(client, opaque_id, root_fingerprint=root_fingerprint)
-        self._firmware_session_id = firmware_session_id
-        self._btc_test_address = btc_test_address
-        self.attach_pin = attach_pin
-
-    @property
-    def seedless(self) -> bool:
-        return self._firmware_session_id is None
-
-    @property
-    def btc_test_address(self) -> str | None:
-        """Public identity of the wallet this session opened.
-
-        Firmware derives it from the wallet seed, so two sessions with the same
-        value are the same wallet. It is not an address the wallet uses.
-        """
-        return self._btc_test_address
-
-    def close(self) -> None:
-        self.client._retire_session(self)
 
 
 class OneKeyClientV2(client.OneKeyClient[SessionV2]):
@@ -163,19 +54,11 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             mapping=mapping,
         )
         self._lock = threading.RLock()
-        self._handshaked = False
-        self._eventless = False
-        # Transport generation the handshake/eventless negotiation belongs to.
-        self._negotiated_generation: int | None = None
+        self._link = link.LinkState()
         self._device_status: messages.DeviceStatus | None = None
         self._device_info: messages.DeviceInfo | None = None
         self._active_session: SessionV2 | None = None
-        # Session whose multi-message workflow (e.g. SignTx/TxAck) is in progress.
-        self._workflow_session: SessionV2 | None = None
-        self._workflow_generation: int | None = None
-        # Identifies one signing exchange, so cleanup for an old exchange never
-        # clears a newer one started by the same session.
-        self._workflow_token: object | None = None
+        self._workflow = WorkflowReservation()
         self._sessions: dict[str, SessionV2] = {}
         # Optional host cancel check, polled while waiting for a reply. When it
         # returns True the request is abandoned: Cancel is sent if the device
@@ -186,15 +69,13 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         self._last_raw_request: MessageType | None = None
 
     def _reset_link_state(self) -> None:
-        self._handshaked = False
-        self._eventless = False
-        self._negotiated_generation = None
+        self._link.reset()
         self._active_session = None
         self._last_raw_request = None
         self._end_workflow()
 
     def _link_generation(self) -> int:
-        return getattr(self.transport, "generation", 0)
+        return link.generation_of(self.transport)
 
     def _retire_session(self, session: SessionV2) -> None:
         session.is_invalid = True
@@ -203,22 +84,18 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 del self._sessions[session.id]
             if self._active_session is session:
                 self._active_session = None
-            if self._workflow_session is session:
+            if self._workflow.session is session:
                 self._end_workflow()
 
     def _end_workflow(self, token: object | None = None) -> None:
-        if token is not None and token is not self._workflow_token:
-            return
-        self._workflow_session = None
-        self._workflow_generation = None
-        self._workflow_token = None
+        self._workflow.end(token)
 
     def _check_no_workflow(self) -> None:
         """Refuse a new top-level request while a signing exchange is reserved."""
-        if self._workflow_session is None:
+        if self._workflow.session is None:
             return
         if (
-            self._workflow_generation != self._link_generation()
+            self._workflow.generation != self._link_generation()
             or not self.transport.is_open()
         ):
             # The link the exchange ran on is gone, and the device dropped it.
@@ -239,14 +116,14 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         failed call was refused, it did not start that exchange.
         """
         with self._lock:
-            if self._workflow_session is not session:
+            if self._workflow.session is not session:
                 return
-            if keep is not None and self._workflow_token is keep:
+            if keep is not None and self._workflow.token is keep:
                 return
-            token = self._workflow_token
+            token = self._workflow.token
             try:
                 if (
-                    self._workflow_generation == self._link_generation()
+                    self._workflow.generation == self._link_generation()
                     and self.transport.is_open()
                 ):
                     seq = self._raw_write(messages.Cancel())
@@ -260,12 +137,13 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
 
     def workflow_token(self) -> object | None:
         """Identity of the signing exchange reserved now, or None."""
-        return self._workflow_token
+        return self._workflow.token
+
+    def _active_mapping(self) -> ProtobufMapping:
+        return self._mapping or mapping_mod.DEFAULT_MAPPING
 
     def _raw_write(self, msg: MessageType) -> int:
-        active_mapping = self._mapping or mapping_mod.DEFAULT_MAPPING
-        wire_type, payload = active_mapping.encode(msg)
-        return self.transport.write_message(wire_type, payload)
+        return link.write(self.transport, self._active_mapping(), msg)
 
     def _raw_read(
         self,
@@ -273,24 +151,18 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         *,
         expected_ack_seq: int | None = None,
     ) -> MessageType:
-        active_mapping = self._mapping or mapping_mod.DEFAULT_MAPPING
-        wire_type, payload = self.transport.read_message(
+        return link.read(
+            self.transport,
+            self._active_mapping(),
             timeout=timeout,
             cancelled=self.cancel_check,
             expected_ack_seq=expected_ack_seq,
         )
-        try:
-            return active_mapping.decode(wire_type, payload)
-        except (ValueError, OSError, KeyError, EOFError) as e:
-            # A reply that does not decode leaves the exchange in an unknown state.
-            raise exceptions.ProtocolError(f"Malformed OneKey V2 reply (wire type {wire_type})") from e
 
     def _abandon_for_host_cancel(self, request: MessageType | None) -> t.NoReturn:
-        if isinstance(request, _INTERACTIVE_REQUESTS):
+        if isinstance(request, INTERACTIVE_REQUESTS):
             with suppress(Exception):
-                self.transport.write_message(
-                    *(self._mapping or mapping_mod.DEFAULT_MAPPING).encode(messages.Cancel())
-                )
+                self._raw_write(messages.Cancel())
         with suppress(Exception):
             self.transport.close()
         self._reset_link_state()
@@ -311,27 +183,9 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                     resp = self._raw_read(timeout=timeout, expected_ack_seq=seq)
                 except ReadCancelled:
                     self._abandon_for_host_cancel(pending)
-                if isinstance(resp, messages.V2Failure):
-                    # Decode against the originating request: a ButtonAck relay
-                    # still answers the request that started this exchange.
-                    if _is_cancel_failure(msg, resp):
-                        raise exceptions.Cancelled(resp.message or "Cancelled on device")
-                    if (
-                        isinstance(msg, _SESSION_REQUESTS)
-                        and resp.code == _FAILURE_PROCESS_ERROR
-                        and resp.subcode == _SUBCODE_INVALID_SESSION
-                    ):
-                        raise exceptions.InvalidSessionError(None)
-                    raise exceptions.OneKeyFailure(
-                        messages.Failure(
-                            code=messages.FailureType.ProcessError,
-                            message=resp.message or f"OneKey V2 failure ({resp.code}:{resp.subcode})",
-                        )
-                    )
-                if isinstance(resp, messages.Failure):
-                    if resp.code == messages.FailureType.ActionCancelled:
-                        raise exceptions.Cancelled(resp.message or "Cancelled on device")
-                    raise exceptions.OneKeyFailure(resp)
+                error = failure_error(msg, resp)
+                if error is not None:
+                    raise error
                 if isinstance(resp, messages.ButtonRequest):
                     self.app._callback_button(resp)
                     if self.cancel_check is not None and self.cancel_check():
@@ -349,24 +203,21 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
 
     def _ensure_handshake(self) -> None:
         generation = self._link_generation()
-        if not self.transport.is_open() or self._negotiated_generation != generation:
+        if not self.transport.is_open() or self._link.generation != generation:
             # A replaced link must renegotiate; state from the old link is void.
             self._reset_link_state()
-        if not self._handshaked:
+        if not self._link.handshaked:
             self._v2_call(messages.V2Ping(message="handshake"), expect=messages.V2Success, timeout=5.0)
-            self._handshaked = True
-        if not self._eventless:
+            self._link.handshaked = True
+        if not self._link.eventless:
             proto = self._v2_call(
                 messages.ProtocolInfoRequest(eventless_wallet_session=True),
                 expect=messages.ProtocolInfo,
                 timeout=5.0,
             )
-            if proto.version != 1 or not REQUIRED_V2_MESSAGES.issubset(proto.supported_messages):
-                raise exceptions.OneKeyException(
-                    "Unsupported OneKey Protocol V2 firmware"
-                )
-            self._eventless = True
-        self._negotiated_generation = generation
+            link.check_protocol_info(proto)
+            self._link.eventless = True
+        self._link.generation = generation
 
     def _get_features(self) -> messages.Features:
         return self.refresh_features()
@@ -590,64 +441,10 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 return existing
 
             attach_pin = status.unlocked_by_attach_to_pin is True
-            if passphrase is client.PassphraseSetting.STANDARD_WALLET:
-                if attach_pin:
-                    raise exceptions.OneKeyException(
-                        "Device is unlocked with Attach PIN; lock and unlock with Main PIN for the standard wallet."
-                    )
-                if status.passphrase_enabled:
-                    self._v2_call(
-                        messages.DeviceSessionAskPassphrase(
-                            passphrase="",
-                            on_device=False,
-                            seed_domains=[1],
-                        ),
-                        expect=messages.V2Success,
-                        timeout=30.0,
-                    )
-            elif passphrase is client.PassphraseSetting.ON_DEVICE:
-                if attach_pin or not status.passphrase_enabled:
-                    raise exceptions.OneKeyException(
-                        "On-device passphrase entry requires Main PIN unlock with passphrase protection enabled."
-                    )
-                self._v2_call(
-                    messages.DeviceSessionAskPassphrase(
-                        on_device=True,
-                        seed_domains=[1],
-                    ),
-                    expect=messages.V2Success,
-                    timeout=120.0,
-                )
-            elif isinstance(passphrase, str):
-                normalized = unicodedata.normalize("NFKD", passphrase)
-                if attach_pin:
-                    raise exceptions.OneKeyException(
-                        "Cannot supply a passphrase while unlocked with Attach PIN."
-                    )
-                if normalized and not status.passphrase_enabled:
-                    raise exceptions.OneKeyException(
-                        "Passphrase protection is disabled on this device."
-                    )
-                if status.passphrase_enabled:
-                    self._v2_call(
-                        messages.DeviceSessionAskPassphrase(
-                            passphrase=normalized,
-                            on_device=False,
-                            seed_domains=[1],
-                        ),
-                        expect=messages.V2Success,
-                        timeout=30.0,
-                    )
-            elif passphrase is client.PassphraseSetting.AUTO:
-                if not attach_pin and status.passphrase_enabled:
-                    self._v2_call(
-                        messages.DeviceSessionAskPassphrase(
-                            on_device=True,
-                            seed_domains=[1],
-                        ),
-                        expect=messages.V2Success,
-                        timeout=120.0,
-                    )
+            request = sessions.passphrase_request(passphrase, status)
+            if request is not None:
+                ask, timeout = request
+                self._v2_call(ask, expect=messages.V2Success, timeout=timeout)
 
             return self._open_session(attach_pin=attach_pin)
 
@@ -657,7 +454,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             expect=messages.DeviceSession,
             timeout=10.0,
         )
-        if not opened.session_id or not opened.btc_test_address or 1 not in opened.seed_domains:
+        if not sessions.is_complete(opened):
             raise exceptions.OneKeyException("Incomplete OneKey V2 wallet session")
 
         sess = SessionV2(
@@ -689,12 +486,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         except exceptions.InvalidSessionError:
             self._retire_session(session)
             raise
-        if (
-            not resumed.session_id
-            or resumed.session_id != session._firmware_session_id
-            or resumed.btc_test_address != session._btc_test_address
-            or 1 not in resumed.seed_domains
-        ):
+        if not sessions.resumes(session, resumed):
             self._retire_session(session)
             raise exceptions.InvalidSessionError(None)
 
@@ -722,7 +514,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         return self.get_session(passphrase=setting, derive_cardano=derive_cardano)
 
     def _check_seedless(self, session: SessionV2, msg: MessageType) -> None:
-        if session.seedless and not isinstance(msg, _SEEDLESS_MESSAGES):
+        if session.seedless and not isinstance(msg, SEEDLESS_MESSAGES):
             raise exceptions.OneKeyException(
                 "Wallet operations are not available on a seedless session"
             )
@@ -738,14 +530,14 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         self._check_seedless(session, msg)
         if session.is_invalid:
             raise exceptions.InvalidSessionError(None)
-        if isinstance(msg, _MID_WORKFLOW_MESSAGES):
-            if self._workflow_session is not None or not raw:
+        if isinstance(msg, MID_WORKFLOW_MESSAGES):
+            if self._workflow.session is not None or not raw:
                 # Continuations must stay on the wallet and link that started the
                 # workflow; another session or a reconnect voids it.
                 if (
-                    self._workflow_session is not session
+                    self._workflow.session is not session
                     or self._active_session is not session
-                    or self._workflow_generation != self._link_generation()
+                    or self._workflow.generation != self._link_generation()
                     or not self.transport.is_open()
                 ):
                     raise exceptions.InvalidSessionError(None)
@@ -776,10 +568,8 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             # thread holds the request lock waiting for user confirmation. The
             # transport serializes the USB write and tracks the extra ACK.
             # As with cancel(), only the exchange this Cancel interrupts is released.
-            token = self._workflow_token
-            self.transport.write_message(
-                *(self._mapping or mapping_mod.DEFAULT_MAPPING).encode(msg)
-            )
+            token = self._workflow.token
+            self._raw_write(msg)
             if token is not None:
                 self._end_workflow(token)
             return
@@ -815,15 +605,13 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         """Send a host Cancel, interrupting the current device workflow."""
         # Only the exchange this Cancel interrupts is released; a new one started
         # after the Cancel was sent keeps its reservation.
-        token = self._workflow_token
+        token = self._workflow.token
         if self.transport.is_open():
             # Another thread may hold the link open for a request. Write straight
             # to the open link: entering the session context here would update the
             # transport's open count concurrently with that thread and could close
             # the link under it.
-            self.transport.write_message(
-                *(self._mapping or mapping_mod.DEFAULT_MAPPING).encode(messages.Cancel())
-            )
+            self._raw_write(messages.Cancel())
         else:
             with self._get_any_session() as session:
                 session.cancel()
@@ -840,7 +628,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
     ) -> MT:
         with self._lock:
             mid_workflow = self._prepare_request(session, msg)
-            token = self._workflow_token
+            token = self._workflow.token
             try:
                 resp = self._v2_call(msg, expect=expect, timeout=timeout or 120.0)
             except (exceptions.Cancelled, exceptions.OneKeyFailure):
@@ -861,10 +649,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 and not session.seedless
             ):
                 # Keep this wallet reserved until the signing exchange finishes.
-                if not mid_workflow:
-                    self._workflow_token = object()
-                self._workflow_session = session
-                self._workflow_generation = self._link_generation()
+                self._workflow.reserve(session, self._link_generation(), continuing=mid_workflow)
             else:
                 self._end_workflow(token)
             return resp

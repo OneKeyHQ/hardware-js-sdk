@@ -315,7 +315,7 @@ class TestProtocolV2ReviewRegressions(TestProtocolV2):
                 expect=messages.TxRequest,
             )
             self.assertEqual(messages.RequestType.TXINPUT, res.request_type)
-            self.assertIs(sess, c._workflow_session)
+            self.assertIs(sess, c._workflow.session)
             # Another wallet cannot be opened while the signing exchange is active.
             with self.assertRaises(exceptions.OneKeyException):
                 c.get_session(passphrase=client.PassphraseSetting.STANDARD_WALLET)
@@ -393,7 +393,7 @@ class TestProtocolV2ReviewRegressions(TestProtocolV2):
             messages.SignTx(coin_name="Bitcoin", inputs_count=1, outputs_count=1),
             expect=messages.TxRequest,
         )
-        self.assertIs(sess, c._workflow_session)
+        self.assertIs(sess, c._workflow.session)
         return c, transport, sess
 
     def test_same_session_top_level_request_waits_for_signing(self):
@@ -403,7 +403,7 @@ class TestProtocolV2ReviewRegressions(TestProtocolV2):
             self.get_address(sess)
         # Refused before any device I/O, and the signing exchange stays reserved.
         self.assertEqual(sent, len(transport.requests))
-        self.assertIs(sess, c._workflow_session)
+        self.assertIs(sess, c._workflow.session)
 
     def test_reservation_from_a_replaced_link_does_not_block_new_sessions(self):
         c, transport, sess = self.start_signing([
@@ -414,7 +414,7 @@ class TestProtocolV2ReviewRegressions(TestProtocolV2):
         ])
         transport.generation = getattr(transport, "generation", 0) + 1
         reopened = c.get_session(passphrase=client.PassphraseSetting.STANDARD_WALLET)
-        self.assertIsNone(c._workflow_session)
+        self.assertIsNone(c._workflow.session)
         self.assertIsNot(sess, reopened)
 
     def test_host_side_signing_error_cancels_and_releases_the_wallet(self):
@@ -444,7 +444,7 @@ class TestProtocolV2ReviewRegressions(TestProtocolV2):
             with self.assertRaises(ValueError):
                 btc.sign_tx(sess, "Bitcoin", [tx_input], [tx_output], prev_txes={})
             self.assertIsInstance(transport.requests[-1], messages.Cancel)
-            self.assertIsNone(c._workflow_session)
+            self.assertIsNone(c._workflow.session)
             # Cancel's reply was read, so the link stays open and in sync.
             self.assertFalse(transport.closed)
         self.assertEqual([], transport.responses)
@@ -457,14 +457,14 @@ class TestProtocolV2ReviewRegressions(TestProtocolV2):
         def write_and_start_newer(wire_type, payload):
             seq = write(wire_type, payload)
             # The request thread finishes the cancelled exchange and starts another.
-            c._workflow_token = newer
+            c._workflow.token = newer
             return seq
 
         transport.write_message = write_and_start_newer
         c.cancel()
         self.assertIsInstance(transport.requests[-1], messages.Cancel)
-        self.assertIs(newer, c._workflow_token)
-        self.assertIs(sess, c._workflow_session)
+        self.assertIs(newer, c._workflow.token)
+        self.assertIs(sess, c._workflow.session)
 
     def test_seedless_session_may_verify_messages(self):
         c, transport = self.make_client([messages.Success(message="Message verified")])
@@ -839,14 +839,14 @@ class TestReviewFollowups(unittest.TestCase):
             with self.assertRaises(exceptions.OneKeyException):
                 btc.sign_tx(sess, "Bitcoin", [tx_input], [tx_output], prev_txes={})
         self.assertEqual(sent, len(transport.requests))
-        self.assertIs(sess, c._workflow_session)
+        self.assertIs(sess, c._workflow.session)
         self.assertIs(running, c.workflow_token())
 
     def test_session_cancel_releases_the_exchange(self):
         c, transport, sess = self.start_signing()
         sess.cancel()
         self.assertIsInstance(transport.requests[-1], messages.Cancel)
-        self.assertIsNone(c._workflow_session)
+        self.assertIsNone(c._workflow.session)
 
     def test_lock_leaves_no_unlocked_state_when_its_refresh_is_cancelled(self):
         c, transport, sess = self.open_standard_session([messages.V2Success()])
