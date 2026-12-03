@@ -18,14 +18,14 @@ import unicodedata
 import uuid
 from contextlib import suppress
 
-from . import client, exceptions, mapping as mapping_mod, messages, models
-from .tools import enter_context
-from .transport.protolink import ReadCancelled
+from .. import client, exceptions, mapping as mapping_mod, messages, models
+from ..tools import enter_context
+from ..transport.protolink import ReadCancelled
 
 if t.TYPE_CHECKING:
-    from .mapping import ProtobufMapping
-    from .protobuf import MessageType
-    from .transport.protolink import ProtoLinkTransport
+    from ..mapping import ProtobufMapping
+    from ..protobuf import MessageType
+    from ..transport.protolink import ProtoLinkTransport
 
 LOG = logging.getLogger(__name__)
 
