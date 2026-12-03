@@ -561,6 +561,13 @@ export class DeviceCommands {
         if (UNSUPPORTED_PATH_FAILURES.some(text => lowerMessage.includes(text))) {
           error = ERRORS.TypedError(HardwareErrorCode.DeviceNotSupportPath, message);
         }
+        if (callType === 'DeviceTimeSync' && lowerMessage === 'invalid time') {
+          error = ERRORS.TypedError(HardwareErrorCode.CallMethodInvalidParameter, message, {
+            failureCode: code,
+            subcode,
+            firmwareMessage: message,
+          });
+        }
       }
 
       if (isProtocolV2LinkDisabledFailure(code, message)) {
@@ -575,7 +582,9 @@ export class DeviceCommands {
         const isProtocolV2DeviceBusyFailure =
           this.device.isProtocolV2() &&
           DEVICE_CONTROL_CALLS.has(callType) &&
-          subcode === DeviceErrorCode.DeviceError_Busy;
+          (subcode === DeviceErrorCode.DeviceError_Busy ||
+            ((callType === 'DeviceTimeSync' || callType === 'DeviceTimeGet') &&
+              /^time (?:request|sync) unavailable$/i.test(normalizedMessage)));
         const isProtocolV2PinCancelledBusyFailure =
           this.device.isProtocolV2() &&
           !DEVICE_SESSION_CALLS.has(callType) &&
@@ -709,6 +718,15 @@ export class DeviceCommands {
           isProtocolV2ActionCancelledFailure
         ) {
           error = ERRORS.TypedError(HardwareErrorCode.ActionCancelled, message, {
+            failureCode: code,
+            subcode,
+            firmwareMessage: message,
+          });
+        } else if (
+          DEVICE_CONTROL_CALLS.has(callType) &&
+          subcode === DeviceErrorCode.DeviceError_NotInitialized
+        ) {
+          error = ERRORS.TypedError(HardwareErrorCode.NotInitialized, message, {
             failureCode: code,
             subcode,
             firmwareMessage: message,

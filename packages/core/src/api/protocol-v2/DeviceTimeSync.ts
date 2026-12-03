@@ -29,32 +29,26 @@ export default class DeviceTimeSync extends BaseMethod<DeviceTimeSyncParams> {
     this.unlockPolicy = 'none';
     this.useDevicePassphraseState = false;
     this.skipForceUpdateCheck = true;
+    // Real firmware-pro2 (feat/utc_sync) + bluetooth-firmware-pro2 (813d46155) apply
+    // DeviceTimeSync immediately on the BLE coprocessor RTC and reply with Success
+    // without prompting for on-device button confirmation.
+    this.protocolV2UiMode = 'none';
 
     this.syncModeName = normalizeDeviceTimeSyncMode(this.payload?.mode);
 
-    if (this.syncModeName === 'background_silent') {
-      this.protocolV2UiMode = 'none';
-    } else {
-      this.protocolV2UiInteraction = {
-        request: 'button',
-        source: 'method-lifecycle',
-        reason: 'device-management',
-        completion: 'operation-completed',
-        deviceOnly: true,
-        operation: this.name,
-      };
-    }
-
     const rawTimestamp =
       this.payload?.unixSecond ?? this.payload?.unixTimestamp ?? Math.floor(Date.now() / 1000);
+    // Reject non-integers, non-positive values, and accidental millisecond timestamps
+    // (13 digits, >= 1e11) which would pass BLE's UINT64_MAX/1000 bound and corrupt RTC year.
     if (
       typeof rawTimestamp !== 'number' ||
       !Number.isSafeInteger(rawTimestamp) ||
-      rawTimestamp <= 0
+      rawTimestamp <= 0 ||
+      rawTimestamp >= 1e11
     ) {
       throw ERRORS.TypedError(
         HardwareErrorCode.CallMethodInvalidParameter,
-        'Parameter [unixSecond] must be a positive Unix timestamp in seconds.'
+        'Parameter [unixSecond] must be a positive Unix timestamp in seconds (not milliseconds).'
       );
     }
     this.unixSecond = rawTimestamp;

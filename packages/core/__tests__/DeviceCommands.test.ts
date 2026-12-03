@@ -1,5 +1,5 @@
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
-import { DeviceSessionErrorCode } from '@onekeyfe/hd-transport';
+import { DeviceErrorCode, DeviceSessionErrorCode } from '@onekeyfe/hd-transport';
 
 import { DataManager } from '../src/data-manager';
 import TransportManager from '../src/data-manager/TransportManager';
@@ -1165,5 +1165,77 @@ describe('DeviceCommands cancellation', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe('DeviceCommands Protocol V2 DeviceTimeSync / DeviceTimeGet failures', () => {
+  it('maps BLE coprocessor time unavailable failures to DeviceBusy', async () => {
+    const commands = createCommands();
+    await expect(
+      commands._filterCommonTypes(
+        {
+          type: 'Failure',
+          message: {
+            code: 'Failure_ProcessError',
+            subcode: 0,
+            message: 'Time request unavailable',
+          },
+        } as any,
+        'DeviceTimeSync'
+      )
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceBusy,
+    });
+
+    await expect(
+      commands._filterCommonTypes(
+        {
+          type: 'Failure',
+          message: {
+            code: 'Failure_ProcessError',
+            subcode: 0,
+            message: 'Time sync unavailable',
+          },
+        } as any,
+        'DeviceTimeGet'
+      )
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceBusy,
+    });
+  });
+
+  it('maps DeviceError_NotInitialized to NotInitialized and Invalid time to CallMethodInvalidParameter', async () => {
+    const commands = createCommands();
+    await expect(
+      commands._filterCommonTypes(
+        {
+          type: 'Failure',
+          message: {
+            code: 'Failure_ProcessError',
+            subcode: DeviceErrorCode.DeviceError_NotInitialized,
+            message: 'Wallet not initialized',
+          },
+        } as any,
+        'DeviceTimeSync'
+      )
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.NotInitialized,
+    });
+
+    await expect(
+      commands._filterCommonTypes(
+        {
+          type: 'Failure',
+          message: {
+            code: 'Failure_DataError',
+            subcode: 0,
+            message: 'Invalid time',
+          },
+        } as any,
+        'DeviceTimeSync'
+      )
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.CallMethodInvalidParameter,
+    });
   });
 });

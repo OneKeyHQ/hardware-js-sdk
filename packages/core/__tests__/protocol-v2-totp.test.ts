@@ -607,7 +607,10 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       });
       manualMethod.device = device as any;
       manualMethod.init();
-      expect(manualMethod.protocolV2UiInteraction?.reason).toBe('device-management');
+      // Real firmware-pro2 + bluetooth-firmware-pro2 applies DeviceTimeSync immediately
+      // on the BLE coprocessor RTC without a hardware confirmation dialog.
+      expect(manualMethod.protocolV2UiMode).toBe('none');
+      expect(manualMethod.protocolV2UiInteraction).toBeUndefined();
       const manualRes = await manualMethod.run();
       expect(manualRes).toEqual({
         syncedTimestamp: 1796200123,
@@ -657,6 +660,23 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         lastSyncSecond: 1796200123,
         hasSynced: true,
       });
+    });
+
+    it('rejects accidental millisecond timestamps on DeviceTimeSync before sending to BLE RTC', () => {
+      const { device } = createMockPro2Device();
+      const msMethod = new DeviceTimeSync({
+        id: 14,
+        type: 'call',
+        payload: {
+          method: 'deviceTimeSync',
+          connectId: 'pro2-connect-id',
+          unixSecond: 1796200123000,
+        },
+      });
+      msMethod.device = device as any;
+      expect(() => msMethod.init()).toThrow(
+        'Parameter [unixSecond] must be a positive Unix timestamp in seconds (not milliseconds).'
+      );
     });
   });
 });
