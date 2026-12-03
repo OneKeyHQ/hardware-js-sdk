@@ -206,3 +206,37 @@ class TestV1LogRecords(unittest.TestCase):
             self.assertFalse(any(isinstance(a, client.Session) for a in (record.args or ())))
         for record in tagged:
             self.assertIsInstance(record.session, str)
+
+    def test_close_failure_log_carries_no_exception(self):
+        from onekeylib import exceptions
+
+        transport = FakeV1Transport([
+            classic1s_features(),
+            classic1s_features(),
+            messages.PublicKey(
+                node=messages.HDNodeType(
+                    depth=1,
+                    fingerprint=0x11223344,
+                    child_num=0x80000000,
+                    chain_code=b"\x00" * 32,
+                    public_key=b"\x02" + b"\x01" * 32,
+                ),
+                xpub="xpub6test",
+            ),
+            classic1s_features(),
+        ])
+        c = client.get_client(client.AppManifest(app_name="test"), transport)
+        c.features
+        sess = c.get_session(passphrase=client.PassphraseSetting.STANDARD_WALLET)
+        error = exceptions.InvalidSessionError(
+            b"\x02" * 32, from_message=classic1s_features()
+        )
+        with mock.patch.object(client.Session, "call", side_effect=error), \
+                self.assertLogs("onekeylib", level="WARNING") as logs:
+            sess.close()
+
+        self.assertTrue(sess.is_invalid)
+        [record] = [r for r in logs.records if r.msg.startswith("Failed to end session")]
+        # The exception keeps the Features reply, so the record must not hold it.
+        self.assertEqual(("InvalidSessionError",), record.args)
+        self.assertIsNone(record.exc_info)

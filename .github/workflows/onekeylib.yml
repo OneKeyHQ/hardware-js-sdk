@@ -120,6 +120,12 @@ jobs:
       url: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org/project/onekeylib/' || 'https://pypi.org/project/onekeylib/' }}
     permissions:
       id-token: write
+    # One publish per index at a time: a second run waits, and its preflight
+    # then sees every file the first run uploaded, so two builds of one
+    # version cannot both pass the check and mix their files.
+    concurrency:
+      group: onekeylib-publish-${{ inputs.repository }}
+      cancel-in-progress: false
     defaults:
       run:
         working-directory: .

@@ -138,7 +138,9 @@ class Session(t.Generic[ClientType, SessionIdType]):
         try:
             self.call(messages.EndSession())
         except Exception as e:
-            LOG.warning("Failed to end session: %s", e)
+            # Only the type: exceptions such as InvalidSessionError keep the
+            # reply that may carry the firmware session ID.
+            LOG.warning("Failed to end session: %s", type(e).__name__)
         finally:
             self.is_invalid = True
 
