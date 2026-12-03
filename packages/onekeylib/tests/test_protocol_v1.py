@@ -171,13 +171,33 @@ class TestV1LogRecords(unittest.TestCase):
         logger.addHandler(handler)
         logger.setLevel(1)
         try:
-            transport = FakeV1Transport([classic1s_features()])
+            root_pubkey = messages.PublicKey(
+                node=messages.HDNodeType(
+                    depth=1,
+                    fingerprint=0x11223344,
+                    child_num=0x80000000,
+                    chain_code=b"\x00" * 32,
+                    public_key=b"\x02" + b"\x01" * 32,
+                ),
+                xpub="xpub6test",
+            )
+            transport = FakeV1Transport([
+                classic1s_features(),
+                classic1s_features(),
+                root_pubkey,
+                classic1s_features(),
+                messages.Success(),
+            ])
             c = client.get_client(client.AppManifest(app_name="test"), transport)
             c.features
+            sess = c.get_session(passphrase=client.PassphraseSetting.STANDARD_WALLET)
+            sess.close()
         finally:
             logger.removeHandler(handler)
             logger.setLevel(old_level)
 
+        self.assertTrue(sess.is_invalid)
+        self.assertTrue(any(r.msg.startswith("Closing session") for r in records))
         tagged = [r for r in records if hasattr(r, "session")]
         self.assertTrue(tagged)
         for record in records:

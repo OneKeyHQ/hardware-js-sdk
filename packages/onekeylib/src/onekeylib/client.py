@@ -134,7 +134,7 @@ class Session(t.Generic[ClientType, SessionIdType]):
 
     def close(self) -> None:
         """End and invalidate this session."""
-        LOG.info("Closing session %s", self)
+        LOG.info("Closing session %s", self._log_short_id())
         try:
             self.call(messages.EndSession())
         except Exception as e:
