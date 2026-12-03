@@ -734,14 +734,13 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       ) &&
       this.hasProOversizedValue(this.params.data);
 
+    const hasLegacyBlindRoute =
+      this.hasNestedArrays(this.params.data) || this.hasBiggerData(this.params.data);
+
     // Touch Pro Sign NestedArrays
-    if (
-      proHasOversizedValue ||
-      this.hasNestedArrays(this.params.data) ||
-      this.hasBiggerData(this.params.data)
-    ) {
+    if (proHasOversizedValue || hasLegacyBlindRoute) {
       let { domainHash, messageHash } = this.params;
-      if (proHasOversizedValue && !domainHash) {
+      if (proHasOversizedValue && !(hasLegacyBlindRoute && domainHash)) {
         const hashes = getEIP712Hashes(this.params.data, this.params.metamaskV4Compat);
         domainHash = formatAnyHex(hashes.domainHash);
         messageHash =

@@ -2397,9 +2397,9 @@ describe('ElectronBleTransport Windows write-loop protocol detection integration
       });
 
       const firstAcquireFirstBytes = writeCharacteristic.write.mock.calls.map(([buf]) => buf[0]);
-      expect(firstAcquireFirstBytes.slice(0, 15).every(b => b === 0x3f)).toBe(true);
-      expect(firstAcquireFirstBytes[15]).toBe(0x5a);
-      expect(firstAcquireFirstBytes).toHaveLength(16);
+      expect(firstAcquireFirstBytes[0]).toBe(0x3f);
+      expect(firstAcquireFirstBytes[1]).toBe(0x5a);
+      expect(firstAcquireFirstBytes).toHaveLength(2);
       // Cold setup force-reconnects once. V1 silence must not abort the GATT link
       // before the V2 probe runs.
       expect(peripheral.disconnect).toHaveBeenCalledTimes(1);
@@ -2422,9 +2422,9 @@ describe('ElectronBleTransport Windows write-loop protocol detection integration
       });
 
       const secondAcquireFirstBytes = writeCharacteristic.write.mock.calls.map(([buf]) => buf[0]);
-      expect(secondAcquireFirstBytes.slice(0, 15).every(b => b === 0x3f)).toBe(true);
-      expect(secondAcquireFirstBytes[15]).toBe(0x5a);
-      expect(secondAcquireFirstBytes).toHaveLength(16);
+      expect(secondAcquireFirstBytes[0]).toBe(0x3f);
+      expect(secondAcquireFirstBytes[1]).toBe(0x5a);
+      expect(secondAcquireFirstBytes).toHaveLength(2);
       // After mockClear, only the next cold-setup force-reconnect should run.
       expect(peripheral.disconnect).toHaveBeenCalledTimes(1);
 

@@ -3,13 +3,13 @@ import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils';
 import BigNumber from 'bignumber.js';
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
-const utf8Bytes = (value: string): Uint8Array => Uint8Array.from(Buffer.from(value, 'utf8'));
-
 import type {
   EthereumSignTypedDataMessage,
   EthereumSignTypedDataTypeProperty,
   EthereumSignTypedDataTypes,
 } from '../../types';
+
+const utf8Bytes = (value: string): Uint8Array => Uint8Array.from(Buffer.from(value, 'utf8'));
 
 const ARRAY_TYPE_PATTERN = /^(.*)\[([0-9]*)\]$/;
 const INT_TYPE_PATTERN = /^(u?int)([0-9]*)$/;

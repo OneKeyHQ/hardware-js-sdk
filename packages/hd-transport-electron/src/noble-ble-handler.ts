@@ -1657,20 +1657,14 @@ async function transmitHexDataToDevice(
       try {
         await writeCharacteristicWithoutResponse(deviceId, target, chunk);
       } catch (e) {
-        if (IS_WINDOWS && !pairedDevices.has(deviceId)) {
-          const errorMessage = e instanceof Error ? e.message : String(e);
-          if (ABORTABLE_WRITE_ERROR_PATTERNS.some(p => p.test(errorMessage))) {
-            await unsubscribeNotifications(deviceId).catch(() => {});
-            await disconnectDevice(deviceId).catch(() => {});
-            discoveredDevices.delete(deviceId);
-            subscriptionOperations.set(deviceId, 'idle');
-            logger?.info('[NobleBLE] Deep cleanup to reset device state to initial', { deviceId });
-            throw ERRORS.TypedError(
-              HardwareErrorCode.BleConnectedError,
-              `Write failed with abortable error for device ${deviceId}: ${errorMessage}`,
-              { writeRejected: true }
-            );
-          }
+        if (isWindowsPairingFailure(e, { pairingContext: !pairedDevices.has(deviceId) })) {
+          const pairingError = createWindowsPairingError(deviceId, e, 'write');
+          await abortWindowsPairing(deviceId);
+          logger?.info('[NobleBLE] Windows one-shot write pairing failed, reset link state', {
+            deviceId,
+            code: pairingError.errorCode,
+          });
+          throw pairingError;
         }
         throw e;
       }
