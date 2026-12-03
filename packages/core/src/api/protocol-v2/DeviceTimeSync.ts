@@ -17,7 +17,7 @@ import type {
 } from './totpHelpers';
 
 export default class DeviceTimeSync extends BaseMethod<DeviceTimeSyncParams> {
-  private unixSecond = 0;
+  private explicitUnixSecond?: number;
 
   private syncModeName!: DeviceTimeSyncModeName;
 
@@ -36,22 +36,25 @@ export default class DeviceTimeSync extends BaseMethod<DeviceTimeSyncParams> {
 
     this.syncModeName = normalizeDeviceTimeSyncMode(this.payload?.mode);
 
-    const rawTimestamp =
-      this.payload?.unixSecond ?? this.payload?.unixTimestamp ?? Math.floor(Date.now() / 1000);
-    // Reject non-integers, non-positive values, and accidental millisecond timestamps
-    // (13 digits, >= 1e11) which would pass BLE's UINT64_MAX/1000 bound and corrupt RTC year.
-    if (
-      typeof rawTimestamp !== 'number' ||
-      !Number.isSafeInteger(rawTimestamp) ||
-      rawTimestamp <= 0 ||
-      rawTimestamp >= 1e11
-    ) {
-      throw ERRORS.TypedError(
-        HardwareErrorCode.CallMethodInvalidParameter,
-        'Parameter [unixSecond] must be a positive Unix timestamp in seconds (not milliseconds).'
-      );
+    const rawTimestamp = this.payload?.unixSecond ?? this.payload?.unixTimestamp;
+    if (rawTimestamp !== undefined) {
+      // Reject non-integers, non-positive values, and accidental millisecond timestamps
+      // (13 digits, >= 1e11) which would pass BLE's UINT64_MAX/1000 bound and corrupt RTC year.
+      if (
+        typeof rawTimestamp !== 'number' ||
+        !Number.isSafeInteger(rawTimestamp) ||
+        rawTimestamp <= 0 ||
+        rawTimestamp >= 1e11
+      ) {
+        throw ERRORS.TypedError(
+          HardwareErrorCode.CallMethodInvalidParameter,
+          'Parameter [unixSecond] must be a positive Unix timestamp in seconds (not milliseconds).'
+        );
+      }
+      this.explicitUnixSecond = rawTimestamp;
+    } else {
+      this.explicitUnixSecond = undefined;
     }
-    this.unixSecond = rawTimestamp;
 
     const defaultTimeout =
       this.syncModeName === 'background_silent'
@@ -59,8 +62,8 @@ export default class DeviceTimeSync extends BaseMethod<DeviceTimeSyncParams> {
         : TOTP_DEFAULT_CONFIRM_TIMEOUT_MS;
 
     this.params = {
-      unixSecond: this.unixSecond,
-      unixTimestamp: this.unixSecond,
+      unixSecond: this.explicitUnixSecond,
+      unixTimestamp: this.explicitUnixSecond,
       mode: this.syncModeName,
       timeoutMs: normalizeTimeoutMs(this.payload?.timeoutMs, defaultTimeout),
     };
@@ -71,18 +74,22 @@ export default class DeviceTimeSync extends BaseMethod<DeviceTimeSyncParams> {
       TOTP_WIRE_IDS.DeviceTimeSync,
     ]);
 
+    // Capture current UTC seconds immediately before transmission so BLE pairing or
+    // connection setup delays do not program a stale clock.
+    const effectiveUnixSecond = this.explicitUnixSecond ?? Math.floor(Date.now() / 1000);
+
     // Real firmware-pro2 (origin/feat/utc_sync) replies with Success on DeviceTimeSync (60470).
     await this.device.commands.typedCall(
       'DeviceTimeSync',
       'Success',
       {
-        unix_second: this.unixSecond,
+        unix_second: effectiveUnixSecond,
       },
       { timeoutMs: this.params.timeoutMs }
     );
 
     return {
-      syncedTimestamp: this.unixSecond,
+      syncedTimestamp: effectiveUnixSecond,
       applied: true,
       mode: this.syncModeName,
     };

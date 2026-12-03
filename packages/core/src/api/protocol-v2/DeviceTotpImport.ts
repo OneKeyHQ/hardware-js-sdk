@@ -1,9 +1,10 @@
 import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
 
+import { UI_REQUEST } from '../../constants/ui-request';
+import { createUiMessage } from '../../events';
 import { BaseMethod } from '../BaseMethod';
 import {
   TOTP_DEFAULT_CONFIRM_TIMEOUT_MS,
-  TOTP_MAX_ACCOUNTS_DEFAULT,
   TOTP_SILENT_SYNC_TIMEOUT_MS,
   TOTP_WIRE_IDS,
   createTotpCapacityError,
@@ -13,9 +14,10 @@ import {
   isRecoverableLostAckError,
   normalizeImportAccounts,
   normalizeTimeoutMs,
-  wipeBytes,
+  normalizeTotpMaxCount,
 } from './totpHelpers';
 
+import type { KnownDevice } from '../../types';
 import type { DeviceTotpImportParams, DeviceTotpImportResult } from './totpHelpers';
 import type { TotpAccountSecret } from '@onekeyfe/hd-transport';
 
@@ -24,14 +26,12 @@ export default class DeviceTotpImport extends BaseMethod<DeviceTotpImportParams>
 
   private requestId = '';
 
-  private rawSecretBuffers: Uint8Array[] = [];
-
   getSupportedProtocols() {
     return ['V2'] as const;
   }
 
   init() {
-    this.unlockPolicy = 'none';
+    this.unlockPolicy = 'unlock-before-run';
     this.useDevicePassphraseState = false;
     this.skipForceUpdateCheck = true;
     this.protocolV2PreUnlockPinType = DeviceSessionPinType.Main;
@@ -45,12 +45,7 @@ export default class DeviceTotpImport extends BaseMethod<DeviceTotpImportParams>
     };
 
     const rawAccounts = this.payload?.accounts;
-    if (Array.isArray(rawAccounts)) {
-      this.rawSecretBuffers = rawAccounts
-        .map(item => (item?.secret instanceof Uint8Array ? item.secret : undefined))
-        .filter((buf): buf is Uint8Array => buf !== undefined);
-    }
-
+    // Normalize into SDK-owned payloads without mutating or retaining caller-owned Uint8Array buffers.
     this.normalizedAccounts = normalizeImportAccounts(rawAccounts);
     this.requestId =
       typeof this.payload?.requestId === 'string' && this.payload.requestId.trim().length > 0
@@ -61,7 +56,6 @@ export default class DeviceTotpImport extends BaseMethod<DeviceTotpImportParams>
       requestId: this.requestId,
       accounts: rawAccounts,
       timeoutMs: normalizeTimeoutMs(this.payload?.timeoutMs, TOTP_DEFAULT_CONFIRM_TIMEOUT_MS),
-      skipCapacityPreflight: this.payload?.skipCapacityPreflight === true,
     };
   }
 
@@ -72,39 +66,56 @@ export default class DeviceTotpImport extends BaseMethod<DeviceTotpImportParams>
         TOTP_WIRE_IDS.DeviceTotpImport,
       ]);
 
-      // Preflight capacity check before requesting main PIN or on-device confirmation.
-      if (!this.params.skipCapacityPreflight) {
-        const { message: status } = await this.device.commands.typedCall(
-          'DeviceTotpStatusGet',
-          'DeviceTotpStatus',
-          {},
-          { timeoutMs: TOTP_SILENT_SYNC_TIMEOUT_MS }
-        );
-        const maxCount =
-          typeof status.max_count === 'number' && status.max_count > 0
-            ? status.max_count
-            : TOTP_MAX_ACCOUNTS_DEFAULT;
-        const usedCount = Math.max(0, status.used_count ?? 0);
-        const remainingCount = Math.max(0, maxCount - usedCount);
+      // Preflight status query: reconcile already-committed requestId first (so retrying
+      // after a lost ACK succeeds even if that write filled the remaining slots), then
+      // validate capacity before requesting main PIN or on-device confirmation.
+      const { message: status } = await this.device.commands.typedCall(
+        'DeviceTotpStatusGet',
+        'DeviceTotpStatus',
+        {},
+        { timeoutMs: TOTP_SILENT_SYNC_TIMEOUT_MS }
+      );
+      const maxCount = normalizeTotpMaxCount(status.max_count);
+      const usedCount = Math.max(0, status.used_count ?? 0);
 
-        if (remainingCount === 0) {
-          throw createTotpCapacityError('full', {
-            usedCount,
-            maxCount,
-            requestedCount: this.normalizedAccounts.length,
-          });
-        }
-        if (this.normalizedAccounts.length > remainingCount) {
-          throw createTotpCapacityError('insufficient', {
-            usedCount,
-            maxCount,
-            requestedCount: this.normalizedAccounts.length,
-          });
-        }
+      if (status.last_import_request_id && status.last_import_request_id === this.requestId) {
+        return {
+          importedCount: this.normalizedAccounts.length,
+          usedCount,
+          maxCount,
+          requestId: this.requestId,
+          verifiedByStatusFallback: true,
+        };
+      }
+
+      const remainingCount = Math.max(0, maxCount - usedCount);
+
+      if (remainingCount === 0) {
+        throw createTotpCapacityError('full', {
+          usedCount,
+          maxCount,
+          requestedCount: this.normalizedAccounts.length,
+        });
+      }
+      if (this.normalizedAccounts.length > remainingCount) {
+        throw createTotpCapacityError('insufficient', {
+          usedCount,
+          maxCount,
+          requestedCount: this.normalizedAccounts.length,
+        });
       }
 
       // Enforce main PIN (attach-to-PIN sessions are only allowed to view TOTP codes on device).
-      await ensureMainPinUnlockedForTotp(this.device, this.name);
+      const didUpgradePin = await ensureMainPinUnlockedForTotp(this.device, this.name);
+      if (didUpgradePin && this.postMessage && this.protocolV2UiInteraction) {
+        const { request: _req, ...metadata } = this.protocolV2UiInteraction;
+        this.postMessage(
+          createUiMessage(UI_REQUEST.REQUEST_BUTTON, {
+            device: this.device.toMessageObject() as KnownDevice,
+            ...metadata,
+          })
+        );
+      }
 
       try {
         const { message } = await this.device.commands.typedCall(
@@ -118,14 +129,11 @@ export default class DeviceTotpImport extends BaseMethod<DeviceTotpImportParams>
           { timeoutMs: this.params.timeoutMs }
         );
 
-        const maxCount =
-          typeof message.max_count === 'number' && message.max_count > 0
-            ? message.max_count
-            : TOTP_MAX_ACCOUNTS_DEFAULT;
+        const ackMaxCount = normalizeTotpMaxCount(message.max_count);
         return {
           importedCount: message.imported_count,
           usedCount: message.used_count,
-          maxCount,
+          maxCount: ackMaxCount,
           requestId: message.request_id || this.requestId,
         };
       } catch (error) {
@@ -133,21 +141,18 @@ export default class DeviceTotpImport extends BaseMethod<DeviceTotpImportParams>
         // Instead, query DeviceTotpStatus once to check whether firmware already committed this requestId.
         if (isRecoverableLostAckError(error)) {
           try {
-            const { message: status } = await this.device.commands.typedCall(
+            const { message: probeStatus } = await this.device.commands.typedCall(
               'DeviceTotpStatusGet',
               'DeviceTotpStatus',
               {},
               { timeoutMs: TOTP_SILENT_SYNC_TIMEOUT_MS }
             );
-            if (status.last_import_request_id === this.requestId) {
-              const maxCount =
-                typeof status.max_count === 'number' && status.max_count > 0
-                  ? status.max_count
-                  : TOTP_MAX_ACCOUNTS_DEFAULT;
+            if (probeStatus.last_import_request_id === this.requestId) {
+              const probeMaxCount = normalizeTotpMaxCount(probeStatus.max_count);
               return {
                 importedCount: this.normalizedAccounts.length,
-                usedCount: status.used_count,
-                maxCount,
+                usedCount: probeStatus.used_count,
+                maxCount: probeMaxCount,
                 requestId: this.requestId,
                 verifiedByStatusFallback: true,
               };
@@ -164,10 +169,6 @@ export default class DeviceTotpImport extends BaseMethod<DeviceTotpImportParams>
   }
 
   private cleanupSensitiveMemory(): void {
-    for (const buf of this.rawSecretBuffers) {
-      wipeBytes(buf);
-    }
-    this.rawSecretBuffers = [];
     for (const item of this.normalizedAccounts) {
       item.secret = '';
     }

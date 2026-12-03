@@ -4951,26 +4951,11 @@
         }
       },
       "reserved": [
-        [
-          5,
-          5
-        ],
-        [
-          6,
-          6
-        ],
-        [
-          7,
-          7
-        ],
-        [
-          8,
-          8
-        ],
-        [
-          9,
-          9
-        ]
+        [5, 5],
+        [6, 6],
+        [7, 7],
+        [8, 8],
+        [9, 9]
       ]
     },
     "EthereumTxAckOneKey": {
@@ -11703,22 +11688,10 @@
         "MessageType_DeviceTotpExportClose": 61708
       },
       "reserved": [
-        [
-          90,
-          92
-        ],
-        [
-          114,
-          122
-        ],
-        [
-          300,
-          304
-        ],
-        [
-          309,
-          312
-        ]
+        [90, 92],
+        [114, 122],
+        [300, 304],
+        [309, 312]
       ]
     },
     "ProtocolInfoRequest": {
@@ -12996,13 +12969,7 @@
           "id": 2
         }
       },
-      "reserved": [
-        [
-          3,
-          3
-        ],
-        "symbol"
-      ]
+      "reserved": [[3, 3], "symbol"]
     },
     "ViewDetail": {
       "fields": {
@@ -13080,13 +13047,7 @@
           "id": 1
         }
       },
-      "reserved": [
-        [
-          2,
-          2
-        ],
-        "placeholder"
-      ]
+      "reserved": [[2, 2], "placeholder"]
     },
     "ViewContentPreview": {
       "fields": {
@@ -13666,18 +13627,8 @@
                   "id": 999
                 }
               },
-              "extensions": [
-                [
-                  1000,
-                  536870911
-                ]
-              ],
-              "reserved": [
-                [
-                  38,
-                  38
-                ]
-              ],
+              "extensions": [[1000, 536870911]],
+              "reserved": [[38, 38]],
               "nested": {
                 "OptimizeMode": {
                   "values": {
@@ -13712,18 +13663,8 @@
                   "id": 999
                 }
               },
-              "extensions": [
-                [
-                  1000,
-                  536870911
-                ]
-              ],
-              "reserved": [
-                [
-                  8,
-                  8
-                ]
-              ]
+              "extensions": [[1000, 536870911]],
+              "reserved": [[8, 8]]
             },
             "FieldOptions": {
               "fields": {
@@ -13763,18 +13704,8 @@
                   "id": 999
                 }
               },
-              "extensions": [
-                [
-                  1000,
-                  536870911
-                ]
-              ],
-              "reserved": [
-                [
-                  4,
-                  4
-                ]
-              ],
+              "extensions": [[1000, 536870911]],
+              "reserved": [[4, 4]],
               "nested": {
                 "CType": {
                   "values": {
@@ -13800,12 +13731,7 @@
                   "id": 999
                 }
               },
-              "extensions": [
-                [
-                  1000,
-                  536870911
-                ]
-              ]
+              "extensions": [[1000, 536870911]]
             },
             "EnumOptions": {
               "fields": {
@@ -13823,12 +13749,7 @@
                   "id": 999
                 }
               },
-              "extensions": [
-                [
-                  1000,
-                  536870911
-                ]
-              ]
+              "extensions": [[1000, 536870911]]
             },
             "EnumValueOptions": {
               "fields": {
@@ -13842,12 +13763,7 @@
                   "id": 999
                 }
               },
-              "extensions": [
-                [
-                  1000,
-                  536870911
-                ]
-              ]
+              "extensions": [[1000, 536870911]]
             },
             "ServiceOptions": {
               "fields": {
@@ -13861,12 +13777,7 @@
                   "id": 999
                 }
               },
-              "extensions": [
-                [
-                  1000,
-                  536870911
-                ]
-              ]
+              "extensions": [[1000, 536870911]]
             },
             "MethodOptions": {
               "fields": {
@@ -13880,12 +13791,7 @@
                   "id": 999
                 }
               },
-              "extensions": [
-                [
-                  1000,
-                  536870911
-                ]
-              ]
+              "extensions": [[1000, 536870911]]
             },
             "UninterpretedOption": {
               "fields": {

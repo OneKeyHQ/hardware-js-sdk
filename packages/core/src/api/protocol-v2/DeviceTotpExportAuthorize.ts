@@ -1,5 +1,7 @@
 import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
 
+import { UI_REQUEST } from '../../constants/ui-request';
+import { createUiMessage } from '../../events';
 import { BaseMethod } from '../BaseMethod';
 import {
   TOTP_DEFAULT_CONFIRM_TIMEOUT_MS,
@@ -10,6 +12,7 @@ import {
   normalizeTimeoutMs,
 } from './totpHelpers';
 
+import type { KnownDevice } from '../../types';
 import type {
   DeviceTotpExportAuthorizeParams,
   DeviceTotpExportAuthorizeResult,
@@ -21,7 +24,7 @@ export default class DeviceTotpExportAuthorize extends BaseMethod<DeviceTotpExpo
   }
 
   init() {
-    this.unlockPolicy = 'none';
+    this.unlockPolicy = 'unlock-before-run';
     this.useDevicePassphraseState = false;
     this.skipForceUpdateCheck = true;
     this.protocolV2PreUnlockPinType = DeviceSessionPinType.Main;
@@ -45,7 +48,16 @@ export default class DeviceTotpExportAuthorize extends BaseMethod<DeviceTotpExpo
     ]);
 
     // Enforce main PIN before firmware opens the Allow Export confirmation prompt.
-    await ensureMainPinUnlockedForTotp(this.device, this.name);
+    const didUpgradePin = await ensureMainPinUnlockedForTotp(this.device, this.name);
+    if (didUpgradePin && this.postMessage && this.protocolV2UiInteraction) {
+      const { request: _req, ...metadata } = this.protocolV2UiInteraction;
+      this.postMessage(
+        createUiMessage(UI_REQUEST.REQUEST_BUTTON, {
+          device: this.device.toMessageObject() as KnownDevice,
+          ...metadata,
+        })
+      );
+    }
 
     const { message } = await this.device.commands.typedCall(
       'DeviceTotpExportAuthorize',

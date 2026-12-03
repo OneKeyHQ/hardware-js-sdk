@@ -19,6 +19,7 @@ const LogPayloadBlockMethod: Set<string> = new Set([
   'deviceTotpImport',
   'deviceTotpExportAuthorize',
   'deviceTotpExportSecrets',
+  'deviceTotpExportClose',
   'fileWrite',
   'fileRead',
   'zcashGetAddress',

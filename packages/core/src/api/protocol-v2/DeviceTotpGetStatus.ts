@@ -1,10 +1,10 @@
 import { BaseMethod } from '../BaseMethod';
 import {
-  TOTP_MAX_ACCOUNTS_DEFAULT,
   TOTP_SILENT_SYNC_TIMEOUT_MS,
   TOTP_WIRE_IDS,
   ensureProtocolV2TotpMessagesSupported,
   normalizeTimeoutMs,
+  normalizeTotpMaxCount,
 } from './totpHelpers';
 
 import type { DeviceTotpGetStatusParams, DeviceTotpStatusResult } from './totpHelpers';
@@ -36,10 +36,7 @@ export default class DeviceTotpGetStatus extends BaseMethod<DeviceTotpGetStatusP
       { timeoutMs: this.params.timeoutMs }
     );
 
-    const maxCount =
-      typeof message.max_count === 'number' && message.max_count > 0
-        ? message.max_count
-        : TOTP_MAX_ACCOUNTS_DEFAULT;
+    const maxCount = normalizeTotpMaxCount(message.max_count);
     const usedCount = Math.max(0, message.used_count ?? 0);
     const remainingCount = Math.max(0, maxCount - usedCount);
 

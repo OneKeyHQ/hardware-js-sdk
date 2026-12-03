@@ -6,7 +6,10 @@ import {
   TotpErrorCode,
 } from '@onekeyfe/hd-transport';
 
-import { supportsProtocolV2Message } from '../../protocols/protocol-v2/features';
+import {
+  requestProtocolV2DeviceStatus,
+  supportsProtocolV2Message,
+} from '../../protocols/protocol-v2/features';
 
 import type { Device } from '../../device/Device';
 import type { DeviceStatus, TotpAccountMetadata, TotpAccountSecret } from '@onekeyfe/hd-transport';
@@ -71,8 +74,6 @@ export type DeviceTotpImportParams = {
   requestId?: string;
   accounts: TotpAccountImportInput[];
   timeoutMs?: number;
-  /** Only for diagnostics/testing; production callers should always keep preflight enabled. */
-  skipCapacityPreflight?: boolean;
 };
 
 export type DeviceTotpImportResult = {
@@ -242,9 +243,27 @@ export function normalizeTotpAlgorithm(value?: TotpAlgorithmInput): TotpAlgorith
   );
 }
 
-export function formatTotpAlgorithm(value?: TotpAlgorithm): TotpAlgorithmName {
-  if (value === TotpAlgorithm.TotpAlgorithm_Sha256) return 'SHA256';
-  if (value === TotpAlgorithm.TotpAlgorithm_Sha512) return 'SHA512';
+export function normalizeTotpMaxCount(value?: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : TOTP_MAX_ACCOUNTS_DEFAULT;
+}
+
+export function formatTotpAlgorithm(value?: TotpAlgorithm | string): TotpAlgorithmName {
+  if (
+    value === TotpAlgorithm.TotpAlgorithm_Sha256 ||
+    value === 'TotpAlgorithm_Sha256' ||
+    value === 'SHA256'
+  ) {
+    return 'SHA256';
+  }
+  if (
+    value === TotpAlgorithm.TotpAlgorithm_Sha512 ||
+    value === 'TotpAlgorithm_Sha512' ||
+    value === 'SHA512'
+  ) {
+    return 'SHA512';
+  }
   return 'SHA1';
 }
 
@@ -261,8 +280,8 @@ export function normalizeTotpDigits(value?: TotpDigitsInput): TotpDigits {
   );
 }
 
-export function formatTotpDigits(value?: TotpDigits): TotpDigitsValue {
-  if (value === TotpDigits.TotpDigits_Eight) return 8;
+export function formatTotpDigits(value?: TotpDigits | string): TotpDigitsValue {
+  if (value === TotpDigits.TotpDigits_Eight || value === 'TotpDigits_Eight') return 8;
   return 6;
 }
 
@@ -380,7 +399,7 @@ export async function ensureProtocolV2TotpMessagesSupported(
 }
 
 async function fetchProtocolV2DeviceStatus(device: Device): Promise<DeviceStatus> {
-  const { message } = await device.commands.typedCall('DeviceStatusGet', 'DeviceStatus', {});
+  const message = await requestProtocolV2DeviceStatus({ commands: device.commands });
   device.updateProtocolV2Status(message);
   return message;
 }
@@ -388,15 +407,16 @@ async function fetchProtocolV2DeviceStatus(device: Device): Promise<DeviceStatus
 /**
  * Import and export require the main PIN — an attach-to-PIN session can only view TOTP codes
  * on the device and must re-authenticate with the main PIN before modifying or exporting accounts.
+ * Returns true if an unlock/upgrade was performed during this call.
  */
 export async function ensureMainPinUnlockedForTotp(
   device: Device,
   methodName: string
-): Promise<void> {
+): Promise<boolean> {
   const status = await fetchProtocolV2DeviceStatus(device);
   const needsMainPin = status?.unlocked !== true || status?.unlocked_by_attach_to_pin === true;
   if (!needsMainPin) {
-    return;
+    return false;
   }
 
   await device.unlockDevice(DeviceSessionPinType.Main, {
@@ -416,6 +436,7 @@ export async function ensureMainPinUnlockedForTotp(
       }
     );
   }
+  return true;
 }
 
 export function createTotpCapacityError(
