@@ -2,7 +2,6 @@
 #
 # Copyright (C) SatoshiLabs and contributors
 # Modifications Copyright (C) OneKey
-# Modifications Copyright (C) OneKey
 #
 # Licensed under the GNU Lesser General Public License version 3 (LGPL-3.0).
 
@@ -1926,13 +1925,23 @@ class V2Failure(protobuf.MessageType):
 class DeviceInfoTargets(protobuf.MessageType):
     FIELDS = {
         100: protobuf.Field("hw", "bool"),
+        200: protobuf.Field("main_mcu", "bool"),
         300: protobuf.Field("coprocessor", "bool"),
     }
 
 
 class DeviceInfoTypes(protobuf.MessageType):
     FIELDS = {
+        10: protobuf.Field("version", "bool"),
         40: protobuf.Field("specific", "bool"),
+    }
+
+
+class DeviceFirmwareImageInfo(protobuf.MessageType):
+    FIELDS = {
+        10: protobuf.Field("version", "string"),
+        20: protobuf.Field("build_id", "string"),
+        30: protobuf.Field("hash", "bytes"),
     }
 
 
@@ -1940,6 +1949,12 @@ class DeviceHardwareInfo(protobuf.MessageType):
     FIELDS = {
         10: protobuf.Field("device_type", "uint32"),
         20: protobuf.Field("serial_no", "string"),
+    }
+
+
+class DeviceMainMcuInfo(protobuf.MessageType):
+    FIELDS = {
+        30: protobuf.Field("application", "DeviceFirmwareImageInfo"),
     }
 
 
@@ -1962,6 +1977,7 @@ class DeviceInfo(protobuf.MessageType):
     FIELDS = {
         1: protobuf.Field("protocol_version", "uint32", required=True),
         100: protobuf.Field("hw", "DeviceHardwareInfo"),
+        200: protobuf.Field("main_mcu", "DeviceMainMcuInfo"),
         300: protobuf.Field("coprocessor", "DeviceCoprocessorInfo"),
     }
 

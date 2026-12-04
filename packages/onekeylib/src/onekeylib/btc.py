@@ -399,6 +399,8 @@ def sign_tx(
             if res.serialized.signature_index is not None:
                 idx = res.serialized.signature_index
                 sig = res.serialized.signature
+                if not 0 <= idx < len(signatures):
+                    raise ValueError(f"Signature index {idx} out of range")
                 if signatures[idx] is not None:
                     raise ValueError(f"Signature for index {idx} already filled")
                 signatures[idx] = sig

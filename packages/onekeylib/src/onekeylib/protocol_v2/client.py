@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import typing as t
 from contextlib import suppress
 
 from .. import client, exceptions, mapping as mapping_mod, messages, models
 from ..tools import enter_context
+from ..transport import TransportException
 from ..transport.protolink import ReadCancelled
 from . import link, sessions
 from .failures import failure_error
@@ -32,6 +34,17 @@ if t.TYPE_CHECKING:
 LOG = logging.getLogger(__name__)
 
 MT = t.TypeVar("MT", bound="MessageType")
+
+_FW_VERSION_RE = re.compile(r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?(?:$|[^0-9])")
+
+
+def _parse_fw_version(version: str | None) -> tuple[int, int, int] | None:
+    if not version:
+        return None
+    match = _FW_VERSION_RE.match(version)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
 
 
 class OneKeyClientV2(client.OneKeyClient[SessionV2]):
@@ -234,6 +247,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 "Protocol V2 ping cannot request on-device confirmation"
             )
         with self._lock:
+            self._check_no_workflow()
             self._ensure_handshake()
             resp = self._v2_call(
                 messages.V2Ping(message=message),
@@ -245,11 +259,14 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
     @enter_context
     def refresh_features(self) -> messages.Features:
         with self._lock:
+            self._check_no_workflow()
             self._ensure_handshake()
             info = self._v2_call(
                 messages.DeviceInfoGet(
-                    targets=messages.DeviceInfoTargets(hw=True, coprocessor=True),
-                    types=messages.DeviceInfoTypes(specific=True),
+                    targets=messages.DeviceInfoTargets(
+                        hw=True, main_mcu=True, coprocessor=True
+                    ),
+                    types=messages.DeviceInfoTypes(version=True, specific=True),
                 ),
                 expect=messages.DeviceInfo,
                 timeout=5.0,
@@ -274,11 +291,19 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
             if status.passphrase_enabled:
                 capabilities.append(messages.Capability.PassphraseEntry)
 
+            fw_str = (
+                info.main_mcu.application.version
+                if info.main_mcu is not None and info.main_mcu.application is not None
+                else None
+            )
+            # Fall back to (protocol_version, 0, 0) when firmware omits main_mcu version.
+            major, minor, patch = _parse_fw_version(fw_str) or (info.protocol_version, 0, 0)
+
             self._features = messages.Features(
                 vendor="onekey.so",
-                major_version=info.protocol_version,
-                minor_version=0,
-                patch_version=0,
+                major_version=major,
+                minor_version=minor,
+                patch_version=patch,
                 device_id=status.device_id or "",
                 initialized=bool(status.init_states),
                 unlocked=status.unlocked,
@@ -380,6 +405,7 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
     def ensure_unlocked(self, *, _use_session: SessionV2 | None = None) -> None:
         del _use_session
         with self._lock:
+            self._check_no_workflow()
             self._ensure_handshake()
             status = self._v2_call(
                 messages.DeviceStatusGet(),
@@ -606,17 +632,29 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
         # Only the exchange this Cancel interrupts is released; a new one started
         # after the Cancel was sent keeps its reservation.
         token = self._workflow.token
-        if self.transport.is_open():
-            # Another thread may hold the link open for a request. Write straight
-            # to the open link: entering the session context here would update the
-            # transport's open count concurrently with that thread and could close
-            # the link under it.
-            self._raw_write(messages.Cancel())
-        else:
-            with self._get_any_session() as session:
-                session.cancel()
-        if token is not None:
-            self._end_workflow(token)
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            if self.transport.is_open():
+                # Another thread may hold the link open for a request. Write straight
+                # to the open link: entering the session context here would update the
+                # transport's open count concurrently with that thread and could close
+                # the link under it.
+                try:
+                    self._raw_write(messages.Cancel())
+                except TransportException:
+                    # If the active thread closed the link concurrently between
+                    # is_open() and _raw_write(), the device already dropped the
+                    # exchange; treat that as cleanly cancelled.
+                    if self.transport.is_open():
+                        raise
+            else:
+                with self._get_any_session() as session:
+                    session.cancel()
+            if token is not None:
+                self._end_workflow(token)
+        finally:
+            if acquired:
+                self._lock.release()
 
     def _call(
         self,

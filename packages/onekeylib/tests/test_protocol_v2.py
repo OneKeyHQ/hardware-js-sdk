@@ -880,3 +880,91 @@ class TestBleNameFirstAccess(unittest.TestCase):
         transport.responses[2] = self.info("Neo 36B1")
         self.assertIsNone(c._device_info)
         self.assertEqual("Neo 36B1", c.ble_name)
+
+
+class TestReviewHardeningFixes(unittest.TestCase):
+    make_client = TestProtocolV2.make_client
+    open_standard_session = TestProtocolV2ReviewRegressions.open_standard_session
+    start_signing = TestProtocolV2ReviewRegressions.start_signing
+
+    def test_management_helpers_blocked_during_active_workflow(self):
+        c, transport, sess = self.start_signing()
+        sent = len(transport.requests)
+        for name, action in (
+            ("ping", lambda: c.ping("hello")),
+            ("refresh_features", c.refresh_features),
+            ("ensure_unlocked", c.ensure_unlocked),
+        ):
+            with self.subTest(helper=name):
+                with self.assertRaises(exceptions.OneKeyException):
+                    action()
+        # Clearing _device_info forces ble_name to call refresh_features(), which must also be blocked.
+        c._device_info = None
+        with self.assertRaises(exceptions.OneKeyException):
+            _ = c.ble_name
+        self.assertEqual(sent, len(transport.requests))
+        self.assertIs(sess, c._workflow.session)
+
+    def test_v2_client_version_uses_main_mcu_firmware_version(self):
+        c, transport = self.make_client()
+        transport.responses[2] = messages.DeviceInfo(
+            protocol_version=1,
+            hw=messages.DeviceHardwareInfo(device_type=7, serial_no="P2D34J0018B"),
+            main_mcu=messages.DeviceMainMcuInfo(
+                application=messages.DeviceFirmwareImageInfo(version="5.2.1")
+            ),
+        )
+        self.assertEqual((5, 2, 1), c.version)
+        info_get = next(r for r in transport.requests if isinstance(r, messages.DeviceInfoGet))
+        self.assertTrue(info_get.targets.main_mcu)
+        self.assertTrue(info_get.types.version)
+
+    def test_v2_client_version_falls_back_when_main_mcu_omitted(self):
+        c, _transport = self.make_client()
+        self.assertEqual((1, 0, 0), c.version)
+
+    def test_cancel_handles_concurrent_transport_close_cleanly(self):
+        c, transport, sess = self.start_signing()
+        original_write = transport.write_message
+
+        def close_and_fail(wire_type, payload):
+            transport.close()
+            raise TransportException("OneKey USB transport is not open")
+
+        transport.open()
+        transport.write_message = close_and_fail
+        try:
+            self.assertTrue(transport.is_open())
+            c.cancel()
+        finally:
+            transport.write_message = original_write
+        self.assertFalse(transport.is_open())
+        self.assertIsNone(c._workflow.session)
+
+    def test_sign_tx_rejects_out_of_range_signature_index(self):
+        tx_input = messages.TxInputType(
+            address_n=[0x80000054, 0x80000000, 0x80000000, 0, 0],
+            prev_hash=b"\x11" * 32,
+            prev_index=0,
+            amount=100_000,
+            script_type=messages.InputScriptType.SPENDWITNESS,
+        )
+        tx_output = messages.TxOutputType(
+            address="bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            amount=90_000,
+            script_type=messages.OutputScriptType.PAYTOADDRESS,
+        )
+        for bad_idx in (-1, 1):
+            with self.subTest(signature_index=bad_idx):
+                c, _transport, sess = self.open_standard_session()
+                bad_reply = messages.TxRequest(
+                    request_type=messages.RequestType.TXFINISHED,
+                    serialized=messages.TxRequestSerializedType(
+                        signature_index=bad_idx,
+                        signature=b"\x30\x06\x02\x01\x01\x02\x01\x01",
+                    ),
+                )
+                sess.call = lambda *_args, _reply=bad_reply, **_kwargs: _reply
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    btc.sign_tx(sess, "Bitcoin", [tx_input], [tx_output], prev_txes={})
+

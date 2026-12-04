@@ -25,9 +25,7 @@ if t.TYPE_CHECKING:
 
 
 OUTDATED_FIRMWARE_ERROR = """
-Your OneKey firmware is out of date. Update it with the following command:
-  onekeyctl firmware update
-Or visit https://suite.onekey.io/
+Your OneKey firmware is out of date. Update it with the OneKey App or visit https://onekey.so/
 """.strip()
 
 

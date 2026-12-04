@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import threading
 import typing as t
 
 if t.TYPE_CHECKING:
@@ -26,6 +27,7 @@ class WorkflowReservation:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.session: SessionV2 | None = None
         self.generation: int | None = None
         self.token: object | None = None
@@ -35,15 +37,17 @@ class WorkflowReservation:
 
         A new exchange gets a new token; a continuation keeps the running one's.
         """
-        if not continuing:
-            self.token = object()
-        self.session = session
-        self.generation = generation
+        with self._lock:
+            if not continuing:
+                self.token = object()
+            self.session = session
+            self.generation = generation
 
     def end(self, token: object | None = None) -> None:
         """Release the reservation. With `token`, only if that exchange still holds it."""
-        if token is not None and token is not self.token:
-            return
-        self.session = None
-        self.generation = None
-        self.token = None
+        with self._lock:
+            if token is not None and token is not self.token:
+                return
+            self.session = None
+            self.generation = None
+            self.token = None
