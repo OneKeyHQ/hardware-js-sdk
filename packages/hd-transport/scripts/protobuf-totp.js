@@ -8,16 +8,13 @@ const TOTP_WIRE_IDS = {
   MessageType_DeviceTimeSync: 60470,
   MessageType_DeviceTimeGet: 60471,
   MessageType_DeviceTime: 60472,
-  // Draft Authenticator TOTP Protocol V2 wire IDs:
-  MessageType_DeviceTotpStatusGet: 61700,
-  MessageType_DeviceTotpStatus: 61701,
-  MessageType_DeviceTotpImport: 61702,
-  MessageType_DeviceTotpImportAck: 61703,
-  MessageType_DeviceTotpExportAuthorize: 61704,
-  MessageType_DeviceTotpExportMetadata: 61705,
-  MessageType_DeviceTotpExportSecrets: 61706,
-  MessageType_DeviceTotpExportSecretsAck: 61707,
-  MessageType_DeviceTotpExportClose: 61708,
+  // Real firmware-pro2 (guowei0105/feat/pro2-totp-authenticator 761480ea9) TOTP wire IDs:
+  MessageType_TotpCountGet: 61800,
+  MessageType_TotpCount: 61801,
+  MessageType_TotpImport: 61802,
+  MessageType_TotpImportResult: 61803,
+  MessageType_TotpExport: 61804,
+  MessageType_TotpExportResult: 61805,
 };
 
 function applyProtocolV2Totp(schema) {

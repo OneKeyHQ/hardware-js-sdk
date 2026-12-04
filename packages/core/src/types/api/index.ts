@@ -3,9 +3,7 @@ import type {
   deviceReboot,
   deviceTimeGet,
   deviceTimeSync,
-  deviceTotpExportAuthorize,
-  deviceTotpExportClose,
-  deviceTotpExportSecrets,
+  deviceTotpExport,
   deviceTotpGetStatus,
   deviceTotpImport,
   deviceUploadNft,
@@ -284,9 +282,7 @@ export type CoreApi = {
   uploadPortfolio: typeof uploadPortfolio;
   deviceTotpGetStatus: typeof deviceTotpGetStatus;
   deviceTotpImport: typeof deviceTotpImport;
-  deviceTotpExportAuthorize: typeof deviceTotpExportAuthorize;
-  deviceTotpExportSecrets: typeof deviceTotpExportSecrets;
-  deviceTotpExportClose: typeof deviceTotpExportClose;
+  deviceTotpExport: typeof deviceTotpExport;
   deviceTimeSync: typeof deviceTimeSync;
   deviceTimeGet: typeof deviceTimeGet;
 

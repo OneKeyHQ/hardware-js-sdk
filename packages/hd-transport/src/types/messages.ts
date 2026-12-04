@@ -5581,108 +5581,55 @@ export type DeviceTime = {
 };
 
 export enum TotpAlgorithm {
+  TotpAlgorithm_Unknown = 0,
   TotpAlgorithm_Sha1 = 1,
   TotpAlgorithm_Sha256 = 2,
   TotpAlgorithm_Sha512 = 3,
 }
 
-export enum TotpDigits {
-  TotpDigits_Six = 1,
-  TotpDigits_Eight = 2,
-}
-
-export enum TotpErrorCode {
-  TotpError_None = 0,
-  TotpError_CapacityFull = 1,
-  TotpError_InsufficientCapacity = 2,
-  TotpError_ActionCancelled = 3,
-  TotpError_MainPinRequired = 4,
-  TotpError_PinInvalid = 5,
-  TotpError_SessionExpired = 6,
-  TotpError_SessionInvalid = 7,
-  TotpError_InvalidAccountData = 8,
-  TotpError_Busy = 9,
-  TotpError_DeviceLocked = 10,
-  TotpError_Timeout = 11,
-  TotpError_PersistFailed = 12,
-}
-
-// TotpAccountMetadata
-export type TotpAccountMetadata = {
-  record_id: number;
-  issuer: string;
-  account: string;
-  algorithm?: TotpAlgorithm;
-  digits?: TotpDigits;
-  period?: number;
-};
-
-// TotpAccountSecret
-export type TotpAccountSecret = {
-  record_id?: number;
-  issuer: string;
-  account: string;
+// TotpRecord
+export type TotpRecord = {
   secret: string;
-  algorithm?: TotpAlgorithm;
-  digits?: TotpDigits;
-  period?: number;
+  issuer?: string;
+  account: string;
+  algorithm: TotpAlgorithm;
+  digits: number;
+  period_seconds: number;
 };
 
-// DeviceTotpStatusGet
-export type DeviceTotpStatusGet = {};
+// TotpCountGet
+export type TotpCountGet = {};
 
-// DeviceTotpStatus
-export type DeviceTotpStatus = {
-  used_count: number;
-  max_count: number;
-  time_synced?: boolean;
-  device_timestamp?: number;
-  last_import_request_id?: string;
-  requires_main_pin?: boolean;
+// TotpCount
+export type TotpCount = {
+  total: number;
+  capacity: number;
 };
 
-// DeviceTotpImport
-export type DeviceTotpImport = {
-  request_id: string;
-  accounts: TotpAccountSecret[];
-  require_main_pin?: boolean;
+// TotpImport
+export type TotpImport = {
+  batch_id: number;
+  offset: number;
+  total: number;
+  records: TotpRecord[];
 };
 
-// DeviceTotpImportAck
-export type DeviceTotpImportAck = {
-  imported_count: number;
-  used_count: number;
-  max_count: number;
-  request_id?: string;
+// TotpImportResult
+export type TotpImportResult = {
+  imported_count?: number;
+  next_unknown?: boolean;
 };
 
-// DeviceTotpExportAuthorize
-export type DeviceTotpExportAuthorize = {
-  require_main_pin?: boolean;
+// TotpExport
+export type TotpExport = {
+  batch_id: number;
+  offset: number;
 };
 
-// DeviceTotpExportMetadata
-export type DeviceTotpExportMetadata = {
-  session_id: string;
-  expires_in_ms: number;
-  accounts: TotpAccountMetadata[];
-};
-
-// DeviceTotpExportSecrets
-export type DeviceTotpExportSecrets = {
-  session_id: string;
-  record_ids: number[];
-};
-
-// DeviceTotpExportSecretsAck
-export type DeviceTotpExportSecretsAck = {
-  session_id: string;
-  accounts: TotpAccountSecret[];
-};
-
-// DeviceTotpExportClose
-export type DeviceTotpExportClose = {
-  session_id: string;
+// TotpExportResult
+export type TotpExportResult = {
+  total: number;
+  records: TotpRecord[];
 };
 
 export enum ProtocolV2FailureType {
@@ -6401,17 +6348,13 @@ export type MessageType = {
   DeviceTimeSync: DeviceTimeSync;
   DeviceTimeGet: DeviceTimeGet;
   DeviceTime: DeviceTime;
-  TotpAccountMetadata: TotpAccountMetadata;
-  TotpAccountSecret: TotpAccountSecret;
-  DeviceTotpStatusGet: DeviceTotpStatusGet;
-  DeviceTotpStatus: DeviceTotpStatus;
-  DeviceTotpImport: DeviceTotpImport;
-  DeviceTotpImportAck: DeviceTotpImportAck;
-  DeviceTotpExportAuthorize: DeviceTotpExportAuthorize;
-  DeviceTotpExportMetadata: DeviceTotpExportMetadata;
-  DeviceTotpExportSecrets: DeviceTotpExportSecrets;
-  DeviceTotpExportSecretsAck: DeviceTotpExportSecretsAck;
-  DeviceTotpExportClose: DeviceTotpExportClose;
+  TotpRecord: TotpRecord;
+  TotpCountGet: TotpCountGet;
+  TotpCount: TotpCount;
+  TotpImport: TotpImport;
+  TotpImportResult: TotpImportResult;
+  TotpExport: TotpExport;
+  TotpExportResult: TotpExportResult;
 };
 
 export type MessageKey = keyof MessageType;

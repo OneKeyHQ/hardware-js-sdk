@@ -4,13 +4,13 @@ import {
   DeviceSessionErrorCode,
   type FailureType,
   type Messages,
-  TotpErrorCode,
   type Transport,
   type TransportCallOptions,
   getSafeTransportLogPayload,
   isProtocolV2LinkDisabledFailure,
 } from '@onekeyfe/hd-transport';
 
+import { TOTP_ERROR_SUBCODE } from '../api/protocol-v2/totpHelpers';
 import TransportManager from '../data-manager/TransportManager';
 import { LoggerNames, getLogger, patchFeatures, wait } from '../utils';
 import { DEVICE, type PassphraseRequestPayload } from '../events';
@@ -68,13 +68,7 @@ const DEVICE_CONTROL_CALLS = new Set([
   'DeviceTimeSync',
   'DeviceTimeGet',
 ]);
-const DEVICE_TOTP_CALLS = new Set([
-  'DeviceTotpStatusGet',
-  'DeviceTotpImport',
-  'DeviceTotpExportAuthorize',
-  'DeviceTotpExportSecrets',
-  'DeviceTotpExportClose',
-]);
+const DEVICE_TOTP_CALLS = new Set(['TotpCountGet', 'TotpImport', 'TotpExport']);
 
 // Paths the firmware can never derive, whatever the safety checks say. Lowercase: matched
 // case-insensitively, as firmware wording varies.
@@ -568,6 +562,21 @@ export class DeviceCommands {
             firmwareMessage: message,
           });
         }
+        if (DEVICE_TOTP_CALLS.has(callType)) {
+          if (lowerMessage === 'not enough totp slots') {
+            error = ERRORS.TypedError(HardwareErrorCode.RuntimeError, message, {
+              failureCode: code,
+              subcode: TOTP_ERROR_SUBCODE.InsufficientCapacity,
+              firmwareMessage: message,
+            });
+          } else if (lowerMessage === 'invalid totp request') {
+            error = ERRORS.TypedError(HardwareErrorCode.CallMethodInvalidParameter, message, {
+              failureCode: code,
+              subcode: TOTP_ERROR_SUBCODE.InvalidAccountData,
+              firmwareMessage: message,
+            });
+          }
+        }
       }
 
       if (isProtocolV2LinkDisabledFailure(code, message)) {
@@ -597,50 +606,66 @@ export class DeviceCommands {
           );
         const isLegacyProtocolV2LockedFailure =
           this.device.isProtocolV2() && /^device (?:is )?locked$/i.test(normalizedMessage);
-        if (DEVICE_TOTP_CALLS.has(callType) && typeof subcode === 'number') {
-          if (subcode === TotpErrorCode.TotpError_ActionCancelled) {
-            error = ERRORS.TypedError(HardwareErrorCode.ActionCancelled, message, {
+        if (DEVICE_TOTP_CALLS.has(callType)) {
+          const lowerTotpMessage = normalizedMessage.toLowerCase();
+          if (lowerTotpMessage === 'totp import not supported') {
+            error = ERRORS.TypedError(HardwareErrorCode.DeviceNotSupportMethod, message, {
               failureCode: code,
               subcode,
               firmwareMessage: message,
             });
-          } else if (subcode === TotpErrorCode.TotpError_MainPinRequired) {
+          } else if (
+            subcode === TOTP_ERROR_SUBCODE.ActionCancelled ||
+            isProtocolV2ActionCancelledFailure
+          ) {
+            error = ERRORS.TypedError(HardwareErrorCode.ActionCancelled, message, {
+              failureCode: code,
+              subcode: subcode ?? TOTP_ERROR_SUBCODE.ActionCancelled,
+              firmwareMessage: message,
+            });
+          } else if (subcode === TOTP_ERROR_SUBCODE.MainPinRequired) {
             error = ERRORS.TypedError(HardwareErrorCode.DeviceCheckUnlockTypeError, message, {
               failureCode: code,
               subcode,
               firmwareMessage: message,
             });
-          } else if (subcode === TotpErrorCode.TotpError_PinInvalid) {
+          } else if (subcode === TOTP_ERROR_SUBCODE.PinInvalid) {
             error = ERRORS.TypedError(HardwareErrorCode.PinInvalid, message, {
               failureCode: code,
               subcode,
               firmwareMessage: message,
             });
-          } else if (subcode === TotpErrorCode.TotpError_Busy) {
+          } else if (subcode === TOTP_ERROR_SUBCODE.Busy || lowerTotpMessage === 'device busy') {
             error = ERRORS.TypedError(HardwareErrorCode.DeviceBusy, message, {
               failureCode: code,
-              subcode,
+              subcode: subcode ?? TOTP_ERROR_SUBCODE.Busy,
               firmwareMessage: message,
             });
-          } else if (subcode === TotpErrorCode.TotpError_DeviceLocked) {
+          } else if (
+            subcode === TOTP_ERROR_SUBCODE.DeviceLocked ||
+            isLegacyProtocolV2LockedFailure
+          ) {
             error = ERRORS.TypedError(HardwareErrorCode.DeviceLocked, message, {
               failureCode: code,
-              subcode,
+              subcode: subcode ?? TOTP_ERROR_SUBCODE.DeviceLocked,
               firmwareMessage: message,
             });
-          } else if (subcode === TotpErrorCode.TotpError_Timeout) {
+          } else if (
+            subcode === TOTP_ERROR_SUBCODE.Timeout ||
+            lowerTotpMessage === 'se request timed out'
+          ) {
             error = ERRORS.TypedError(HardwareErrorCode.PollingTimeout, message, {
               failureCode: code,
-              subcode,
+              subcode: subcode ?? TOTP_ERROR_SUBCODE.Timeout,
               firmwareMessage: message,
             });
-          } else if (subcode === TotpErrorCode.TotpError_InvalidAccountData) {
+          } else if (subcode === TOTP_ERROR_SUBCODE.InvalidAccountData) {
             error = ERRORS.TypedError(HardwareErrorCode.CallMethodInvalidParameter, message, {
               failureCode: code,
               subcode,
               firmwareMessage: message,
             });
-          } else {
+          } else if (typeof subcode === 'number') {
             error = ERRORS.TypedError(HardwareErrorCode.RuntimeError, message, {
               failureCode: code,
               subcode,

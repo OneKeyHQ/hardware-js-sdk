@@ -1,20 +1,12 @@
-import { EFirmwareType, ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
-import {
-  DeviceSessionPinType,
-  LogBlockCommand,
-  TotpAlgorithm,
-  TotpDigits,
-  TotpErrorCode,
-} from '@onekeyfe/hd-transport';
+import { EFirmwareType, HardwareErrorCode } from '@onekeyfe/hd-shared';
+import { DeviceSessionPinType, LogBlockCommand, TotpAlgorithm } from '@onekeyfe/hd-transport';
 
 import DeviceTimeGet from '../src/api/protocol-v2/DeviceTimeGet';
 import DeviceTimeSync from '../src/api/protocol-v2/DeviceTimeSync';
-import DeviceTotpExportAuthorize from '../src/api/protocol-v2/DeviceTotpExportAuthorize';
-import DeviceTotpExportClose from '../src/api/protocol-v2/DeviceTotpExportClose';
-import DeviceTotpExportSecrets from '../src/api/protocol-v2/DeviceTotpExportSecrets';
+import DeviceTotpExport from '../src/api/protocol-v2/DeviceTotpExport';
 import DeviceTotpGetStatus from '../src/api/protocol-v2/DeviceTotpGetStatus';
 import DeviceTotpImport from '../src/api/protocol-v2/DeviceTotpImport';
-import { TOTP_WIRE_IDS } from '../src/api/protocol-v2/totpHelpers';
+import { TOTP_ERROR_SUBCODE, TOTP_WIRE_IDS } from '../src/api/protocol-v2/totpHelpers';
 import { getLogBlockLabel, getSafeLogPayload } from '../src/events/logBlockEvent';
 import { inject } from '../src/inject';
 
@@ -24,6 +16,10 @@ jest.mock('../src/data/config', () => ({
 }));
 
 const ALL_TOTP_WIRE_IDS = Object.values(TOTP_WIRE_IDS);
+const SECRET_10_A = new Uint8Array([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa]);
+const SECRET_10_B = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01, 0x02, 0x03, 0x04, 0x05]);
+const SECRET_HEX_10 = '112233445566778899aa';
+const SECRET_HEX_10_ALT = 'aabbccddeeff00112233';
 
 function createMockPro2Device(options?: {
   supportedMessages?: number[];
@@ -107,29 +103,17 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
 
       expect(api.deviceTotpGetStatus).toBeInstanceOf(Function);
       expect(api.deviceTotpImport).toBeInstanceOf(Function);
-      expect(api.deviceTotpExportAuthorize).toBeInstanceOf(Function);
-      expect(api.deviceTotpExportSecrets).toBeInstanceOf(Function);
-      expect(api.deviceTotpExportClose).toBeInstanceOf(Function);
+      expect(api.deviceTotpExport).toBeInstanceOf(Function);
       expect(api.deviceTimeSync).toBeInstanceOf(Function);
       expect(api.deviceTimeGet).toBeInstanceOf(Function);
     });
 
     it('redacts sensitive TOTP payloads in both transport LogBlockCommand and core LogBlockEvent', () => {
-      for (const cmd of [
-        'DeviceTotpImport',
-        'DeviceTotpExportAuthorize',
-        'DeviceTotpExportMetadata',
-        'DeviceTotpExportSecrets',
-        'DeviceTotpExportSecretsAck',
-      ]) {
+      for (const cmd of ['TotpImport', 'TotpExport', 'TotpExportResult']) {
         expect(LogBlockCommand.has(cmd)).toBe(true);
       }
 
-      for (const method of [
-        'deviceTotpImport',
-        'deviceTotpExportAuthorize',
-        'deviceTotpExportSecrets',
-      ]) {
+      for (const method of ['deviceTotpImport', 'deviceTotpExport']) {
         const label = getLogBlockLabel({ payload: { method, accounts: [{ secret: 'deadbeef' }] } });
         expect(label).toBe(method);
         expect(getSafeLogPayload({ secret: 'deadbeef' }, label)).toEqual({
@@ -140,20 +124,16 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
     });
   });
 
-  describe('DeviceTotpGetStatus', () => {
-    it('returns capacity snapshot and time sync metadata', async () => {
+  describe('DeviceTotpGetStatus (TotpCountGet 61800 -> TotpCount 61801)', () => {
+    it('returns capacity snapshot from TotpCount', async () => {
       const { device } = createMockPro2Device({
         typedCallImpl: type => {
-          if (type === 'DeviceTotpStatusGet') {
+          if (type === 'TotpCountGet') {
             return {
-              type: 'DeviceTotpStatus',
+              type: 'TotpCount',
               message: {
-                used_count: 47,
-                max_count: 50,
-                time_synced: true,
-                device_timestamp: 1796200000,
-                last_import_request_id: 'totp-prev',
-                requires_main_pin: false,
+                total: 47,
+                capacity: 50,
               },
             };
           }
@@ -175,14 +155,10 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         maxCount: 50,
         remainingCount: 3,
         isFull: false,
-        timeSynced: true,
-        deviceTimestamp: 1796200000,
-        lastImportRequestId: 'totp-prev',
-        requiresMainPin: false,
       });
     });
 
-    it('rejects unsupported firmware missing TOTP wire messages', async () => {
+    it('rejects unsupported firmware missing TotpCountGet (61800)', async () => {
       const { device } = createMockPro2Device({ supportedMessages: [60200, 60201] });
       const method = new DeviceTotpGetStatus({
         id: 2,
@@ -198,32 +174,29 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
     });
   });
 
-  describe('DeviceTotpImport', () => {
-    it('imports 47 + 3 to exact capacity without deduplicating and wipes Uint8Array secret buffers', async () => {
-      const secretA = new Uint8Array([0x11, 0x22, 0x33, 0x44, 0x55]);
-      const secretDup = new Uint8Array([0x11, 0x22, 0x33, 0x44, 0x55]);
-      const secretC = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+  describe('DeviceTotpImport (TotpImport 61802 -> TotpImportResult 61803)', () => {
+    it('chunks 3 accounts into 2-record frames with monotonic batch_id, preserves duplicates, and keeps caller buffers intact', async () => {
+      const secretA = new Uint8Array(SECRET_10_A);
+      const secretDup = new Uint8Array(SECRET_10_A);
+      const secretC = new Uint8Array(SECRET_10_B);
+      const importChunks: any[] = [];
 
-      const { device, typedCall } = createMockPro2Device({
+      const { device } = createMockPro2Device({
         typedCallImpl: (type, _resType, msg) => {
-          if (type === 'DeviceTotpStatusGet') {
-            return { type: 'DeviceTotpStatus', message: { used_count: 47, max_count: 50 } };
+          if (type === 'TotpCountGet') {
+            return { type: 'TotpCount', message: { total: 47, capacity: 50 } };
           }
-          if (type === 'DeviceTotpImport') {
-            expect(msg.require_main_pin).toBe(true);
-            // Duplicates are preserved (no deduplication, aligned with Google Authenticator).
-            expect(msg.accounts).toHaveLength(3);
-            expect(msg.accounts[0]).toEqual(msg.accounts[1]);
-            expect(msg.accounts[0].secret).toBe('1122334455');
-            expect(msg.accounts[2].algorithm).toBe(TotpAlgorithm.TotpAlgorithm_Sha256);
-            expect(msg.accounts[2].digits).toBe(TotpDigits.TotpDigits_Eight);
+          if (type === 'TotpImport') {
+            importChunks.push(JSON.parse(JSON.stringify(msg)));
+            if (msg.offset === 0) {
+              // Non-final staging chunk gets an empty TotpImportResult ACK.
+              return { type: 'TotpImportResult', message: {} };
+            }
             return {
-              type: 'DeviceTotpImportAck',
+              type: 'TotpImportResult',
               message: {
                 imported_count: 3,
-                used_count: 50,
-                max_count: 50,
-                request_id: msg.request_id,
+                next_unknown: false,
               },
             };
           }
@@ -237,7 +210,6 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         payload: {
           method: 'deviceTotpImport',
           connectId: 'pro2-connect-id',
-          requestId: 'req-47-plus-3',
           accounts: [
             { issuer: 'Google', account: 'work@example.com', secret: secretA },
             { issuer: 'Google', account: 'work@example.com', secret: secretDup },
@@ -258,29 +230,73 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       const res = await method.run();
       expect(res).toEqual({
         importedCount: 3,
+        nextUnknown: false,
         usedCount: 50,
         maxCount: 50,
-        requestId: 'req-47-plus-3',
+        batchId: 1,
       });
-      expect(typedCall).toHaveBeenCalledWith(
-        'DeviceTotpImport',
-        'DeviceTotpImportAck',
-        expect.objectContaining({ request_id: 'req-47-plus-3' }),
-        expect.any(Object)
-      );
-      // Caller-owned Uint8Array secret buffers must remain intact (SDK cleans only SDK-owned copies).
-      expect(Array.from(secretA)).toEqual([0x11, 0x22, 0x33, 0x44, 0x55]);
-      expect(Array.from(secretDup)).toEqual([0x11, 0x22, 0x33, 0x44, 0x55]);
-      expect(Array.from(secretC)).toEqual([0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+
+      expect(importChunks).toHaveLength(2);
+      expect(importChunks[0]).toEqual({
+        batch_id: 1,
+        offset: 0,
+        total: 3,
+        records: [
+          {
+            secret: SECRET_HEX_10,
+            issuer: 'Google',
+            account: 'work@example.com',
+            algorithm: TotpAlgorithm.TotpAlgorithm_Sha1,
+            digits: 6,
+            period_seconds: 30,
+          },
+          {
+            secret: SECRET_HEX_10,
+            issuer: 'Google',
+            account: 'work@example.com',
+            algorithm: TotpAlgorithm.TotpAlgorithm_Sha1,
+            digits: 6,
+            period_seconds: 30,
+          },
+        ],
+      });
+      expect(importChunks[1]).toEqual({
+        batch_id: 1,
+        offset: 2,
+        total: 3,
+        records: [
+          {
+            secret: 'aabbccddee0102030405',
+            issuer: 'GitHub',
+            account: 'dev',
+            algorithm: TotpAlgorithm.TotpAlgorithm_Sha256,
+            digits: 8,
+            period_seconds: 30,
+          },
+        ],
+      });
+      // Caller-owned Uint8Array secret buffers remain intact.
+      expect(Array.from(secretA)).toEqual(Array.from(SECRET_10_A));
+      expect(Array.from(secretDup)).toEqual(Array.from(SECRET_10_A));
+      expect(Array.from(secretC)).toEqual(Array.from(SECRET_10_B));
     });
 
-    it('blocks 49 + 3 before main PIN or device confirmation (zero accounts written)', async () => {
-      const { device, typedCall, unlockDevice } = createMockPro2Device({
+    it('surfaces partial commit outcome when firmware sets next_unknown = true', async () => {
+      const { device } = createMockPro2Device({
         typedCallImpl: type => {
-          if (type === 'DeviceTotpStatusGet') {
-            return { type: 'DeviceTotpStatus', message: { used_count: 49, max_count: 50 } };
+          if (type === 'TotpCountGet') {
+            return { type: 'TotpCount', message: { total: 10, capacity: 50 } };
           }
-          throw new Error(`Should not call ${type}`);
+          if (type === 'TotpImport') {
+            return {
+              type: 'TotpImportResult',
+              message: {
+                imported_count: 1,
+                next_unknown: true,
+              },
+            };
+          }
+          throw new Error(`Unexpected: ${type}`);
         },
       });
 
@@ -291,38 +307,29 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
           method: 'deviceTotpImport',
           connectId: 'pro2-connect-id',
           accounts: [
-            { issuer: 'A', account: '1', secret: 'aabbcc' },
-            { issuer: 'B', account: '2', secret: 'ddeeff' },
-            { issuer: 'C', account: '3', secret: '112233' },
+            { issuer: 'A', account: '1@example.com', secret: SECRET_HEX_10 },
+            { issuer: 'B', account: '2@example.com', secret: SECRET_HEX_10_ALT },
           ],
         },
       });
       method.device = device as any;
       method.init();
 
-      await expect(method.run()).rejects.toMatchObject({
-        params: {
-          subcode: TotpErrorCode.TotpError_InsufficientCapacity,
-          usedCount: 49,
-          maxCount: 50,
-          remainingCount: 1,
-          requestedCount: 3,
-        },
+      const res = await method.run();
+      expect(res).toEqual({
+        importedCount: 1,
+        nextUnknown: true,
+        usedCount: 11,
+        maxCount: 50,
+        batchId: 1,
       });
-      expect(unlockDevice).not.toHaveBeenCalled();
-      expect(typedCall).not.toHaveBeenCalledWith(
-        'DeviceTotpImport',
-        expect.anything(),
-        expect.anything(),
-        expect.anything()
-      );
     });
 
-    it('blocks when device is already at 50/50 capacity', async () => {
-      const { device, unlockDevice } = createMockPro2Device({
+    it('blocks 49 + 3 before sending TotpImport (zero accounts staged)', async () => {
+      const { device, typedCall, unlockDevice } = createMockPro2Device({
         typedCallImpl: type => {
-          if (type === 'DeviceTotpStatusGet') {
-            return { type: 'DeviceTotpStatus', message: { used_count: 50, max_count: 50 } };
+          if (type === 'TotpCountGet') {
+            return { type: 'TotpCount', message: { total: 49, capacity: 50 } };
           }
           throw new Error(`Should not call ${type}`);
         },
@@ -334,7 +341,11 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         payload: {
           method: 'deviceTotpImport',
           connectId: 'pro2-connect-id',
-          accounts: [{ issuer: 'A', account: '1', secret: 'aabbcc' }],
+          accounts: [
+            { issuer: 'A', account: '1', secret: SECRET_HEX_10 },
+            { issuer: 'B', account: '2', secret: SECRET_HEX_10 },
+            { issuer: 'C', account: '3', secret: SECRET_HEX_10 },
+          ],
         },
       });
       method.device = device as any;
@@ -342,83 +353,29 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
 
       await expect(method.run()).rejects.toMatchObject({
         params: {
-          subcode: TotpErrorCode.TotpError_CapacityFull,
-          usedCount: 50,
+          subcode: TOTP_ERROR_SUBCODE.InsufficientCapacity,
+          usedCount: 49,
           maxCount: 50,
-          remainingCount: 0,
+          remainingCount: 1,
+          requestedCount: 3,
         },
       });
       expect(unlockDevice).not.toHaveBeenCalled();
-    });
-
-    it('reconciles already-committed requestId before rejecting on full capacity', async () => {
-      const callerSecret = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
-      const { device, typedCall } = createMockPro2Device({
-        typedCallImpl: type => {
-          if (type === 'DeviceTotpStatusGet') {
-            return {
-              type: 'DeviceTotpStatus',
-              message: {
-                used_count: 50,
-                max_count: 50,
-                last_import_request_id: 'req-already-committed',
-              },
-            };
-          }
-          throw new Error(`Should not resend write: ${type}`);
-        },
-      });
-
-      const method = new DeviceTotpImport({
-        id: 51,
-        type: 'call',
-        payload: {
-          method: 'deviceTotpImport',
-          connectId: 'pro2-connect-id',
-          requestId: 'req-already-committed',
-          accounts: [{ issuer: 'A', account: '1', secret: callerSecret }],
-        },
-      });
-      method.device = device as any;
-      method.init();
-
-      const res = await method.run();
-      expect(res).toEqual({
-        importedCount: 1,
-        usedCount: 50,
-        maxCount: 50,
-        requestId: 'req-already-committed',
-        verifiedByStatusFallback: true,
-      });
-      expect(Array.from(callerSecret)).toEqual([0x11, 0x22, 0x33, 0x44]);
       expect(typedCall).not.toHaveBeenCalledWith(
-        'DeviceTotpImport',
+        'TotpImport',
         expect.anything(),
         expect.anything(),
         expect.anything()
       );
     });
 
-    it('enforces main PIN upgrade when device is currently unlocked via attach-to-PIN', async () => {
+    it('blocks when device is already at 50/50 capacity', async () => {
       const { device, unlockDevice } = createMockPro2Device({
-        deviceStatus: { unlocked: true, unlocked_by_attach_to_pin: true },
-        unlockResult: { unlocked: true, unlocked_by_attach_to_pin: false },
-        typedCallImpl: (type, _resType, msg) => {
-          if (type === 'DeviceTotpStatusGet') {
-            return { type: 'DeviceTotpStatus', message: { used_count: 3, max_count: 50 } };
+        typedCallImpl: type => {
+          if (type === 'TotpCountGet') {
+            return { type: 'TotpCount', message: { total: 50, capacity: 50 } };
           }
-          if (type === 'DeviceTotpImport') {
-            return {
-              type: 'DeviceTotpImportAck',
-              message: {
-                imported_count: 1,
-                used_count: 4,
-                max_count: 50,
-                request_id: msg.request_id,
-              },
-            };
-          }
-          throw new Error(`Unexpected: ${type}`);
+          throw new Error(`Should not call ${type}`);
         },
       });
 
@@ -428,7 +385,72 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         payload: {
           method: 'deviceTotpImport',
           connectId: 'pro2-connect-id',
-          accounts: [{ issuer: 'Google', account: 'a@b.com', secret: 'aabbccdd' }],
+          accounts: [{ issuer: 'A', account: '1', secret: SECRET_HEX_10 }],
+        },
+      });
+      method.device = device as any;
+      method.init();
+
+      await expect(method.run()).rejects.toMatchObject({
+        params: {
+          subcode: TOTP_ERROR_SUBCODE.CapacityFull,
+          usedCount: 50,
+          maxCount: 50,
+          remainingCount: 0,
+        },
+      });
+      expect(unlockDevice).not.toHaveBeenCalled();
+    });
+
+    it('rejects secrets shorter than 10 bytes and empty account names at init()', () => {
+      const shortSecretMethod = new DeviceTotpImport({
+        id: 7,
+        type: 'call',
+        payload: {
+          method: 'deviceTotpImport',
+          connectId: 'pro2-connect-id',
+          accounts: [{ issuer: 'A', account: 'alice', secret: '1122334455' }],
+        },
+      });
+      expect(() => shortSecretMethod.init()).toThrow('between 10 and 128 bytes');
+
+      const emptyAccountMethod = new DeviceTotpImport({
+        id: 8,
+        type: 'call',
+        payload: {
+          method: 'deviceTotpImport',
+          connectId: 'pro2-connect-id',
+          accounts: [{ issuer: 'OnlyIssuer', account: '', secret: SECRET_HEX_10 }],
+        },
+      });
+      expect(() => emptyAccountMethod.init()).toThrow('must be a non-empty UTF-8 string');
+    });
+
+    it('enforces main PIN upgrade when device is currently unlocked via attach-to-PIN', async () => {
+      const { device, unlockDevice } = createMockPro2Device({
+        deviceStatus: { unlocked: true, unlocked_by_attach_to_pin: true },
+        unlockResult: { unlocked: true, unlocked_by_attach_to_pin: false },
+        typedCallImpl: type => {
+          if (type === 'TotpCountGet') {
+            return { type: 'TotpCount', message: { total: 3, capacity: 50 } };
+          }
+          if (type === 'TotpImport') {
+            return {
+              type: 'TotpImportResult',
+              message: { imported_count: 1, next_unknown: false },
+            };
+          }
+          throw new Error(`Unexpected: ${type}`);
+        },
+      });
+
+      const method = new DeviceTotpImport({
+        id: 9,
+        type: 'call',
+        payload: {
+          method: 'deviceTotpImport',
+          connectId: 'pro2-connect-id',
+          accounts: [{ issuer: 'Google', account: 'a@b.com', secret: SECRET_HEX_10 }],
         },
       });
       method.device = device as any;
@@ -438,267 +460,172 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       expect(unlockDevice).toHaveBeenCalledWith(DeviceSessionPinType.Main, expect.any(Object));
       expect(res.importedCount).toBe(1);
     });
+  });
 
-    it('verifies idempotent commit via status probe on lost ACK without re-sending DeviceTotpImport', async () => {
-      let statusCalls = 0;
-      let importCalls = 0;
+  describe('DeviceTotpExport (TotpExport 61804 -> TotpExportResult 61805)', () => {
+    it('paginates 3 records across 2 pages, normalizes string/numeric enum names, and increments shared batch_id', async () => {
+      const exportRequests: any[] = [];
       const { device } = createMockPro2Device({
         typedCallImpl: (type, _resType, msg) => {
-          if (type === 'DeviceTotpStatusGet') {
-            statusCalls += 1;
-            if (statusCalls === 1) {
-              return { type: 'DeviceTotpStatus', message: { used_count: 10, max_count: 50 } };
+          if (type === 'TotpExport') {
+            exportRequests.push(msg);
+            if (msg.offset === 0) {
+              return {
+                type: 'TotpExportResult',
+                message: {
+                  total: 3,
+                  records: [
+                    {
+                      secret: SECRET_HEX_10,
+                      issuer: 'GitHub',
+                      account: 'alice@example.com',
+                      algorithm: 'TotpAlgorithm_Sha256',
+                      digits: 8,
+                      period_seconds: 30,
+                    },
+                    {
+                      secret: SECRET_HEX_10_ALT,
+                      issuer: '',
+                      account: 'bob@example.com',
+                      algorithm: TotpAlgorithm.TotpAlgorithm_Sha512,
+                      digits: 6,
+                      period_seconds: 60,
+                    },
+                  ],
+                },
+              };
             }
-            return {
-              type: 'DeviceTotpStatus',
-              message: {
-                used_count: 12,
-                max_count: 50,
-                last_import_request_id: 'req-lost-ack',
-              },
-            };
+            if (msg.offset === 2) {
+              return {
+                type: 'TotpExportResult',
+                message: {
+                  total: 3,
+                  records: [
+                    {
+                      secret: SECRET_HEX_10,
+                      issuer: 'Cloudflare',
+                      account: 'ops@example.com',
+                      algorithm: 'TotpAlgorithm_Sha1',
+                      digits: 6,
+                      period_seconds: 30,
+                    },
+                  ],
+                },
+              };
+            }
           }
-          if (type === 'DeviceTotpImport') {
-            importCalls += 1;
-            expect(msg.request_id).toBe('req-lost-ack');
-            throw ERRORS.TypedError(HardwareErrorCode.PollingTimeout, 'Response timed out');
+          if (type === 'TotpCountGet') {
+            return { type: 'TotpCount', message: { total: 3, capacity: 50 } };
+          }
+          if (type === 'TotpImport') {
+            return {
+              type: 'TotpImportResult',
+              message: { imported_count: 1, next_unknown: false },
+            };
           }
           throw new Error(`Unexpected: ${type}`);
         },
       });
 
-      const method = new DeviceTotpImport({
-        id: 7,
+      const exportMethod = new DeviceTotpExport({
+        id: 10,
+        type: 'call',
+        payload: { method: 'deviceTotpExport', connectId: 'pro2-connect-id' },
+      });
+      exportMethod.device = device as any;
+      exportMethod.init();
+
+      const res = await exportMethod.run();
+      expect(exportRequests).toEqual([
+        { batch_id: 1, offset: 0 },
+        { batch_id: 1, offset: 2 },
+      ]);
+      expect(res).toEqual({
+        total: 3,
+        batchId: 1,
+        accounts: [
+          {
+            recordId: 0,
+            issuer: 'GitHub',
+            account: 'alice@example.com',
+            secretHex: SECRET_HEX_10,
+            algorithm: 'SHA256',
+            digits: 8,
+            period: 30,
+          },
+          {
+            recordId: 1,
+            issuer: '',
+            account: 'bob@example.com',
+            secretHex: SECRET_HEX_10_ALT,
+            algorithm: 'SHA512',
+            digits: 6,
+            period: 60,
+          },
+          {
+            recordId: 2,
+            issuer: 'Cloudflare',
+            account: 'ops@example.com',
+            secretHex: SECRET_HEX_10,
+            algorithm: 'SHA1',
+            digits: 6,
+            period: 30,
+          },
+        ],
+      });
+
+      // Subsequent TotpImport on the same Device instance must allocate batch_id = 2.
+      const importMethod = new DeviceTotpImport({
+        id: 11,
         type: 'call',
         payload: {
           method: 'deviceTotpImport',
           connectId: 'pro2-connect-id',
-          requestId: 'req-lost-ack',
-          accounts: [
-            { issuer: 'Google', account: '1@example.com', secret: '01020304' },
-            { issuer: 'GitHub', account: '2@example.com', secret: '05060708' },
-          ],
+          accounts: [{ issuer: 'Next', account: 'user', secret: SECRET_HEX_10 }],
         },
+      });
+      importMethod.device = device as any;
+      importMethod.init();
+      const importRes = await importMethod.run();
+      expect(importRes.batchId).toBe(2);
+    });
+
+    it('handles empty TOTP store (total = 0) cleanly in a single round-trip', async () => {
+      const { device, typedCall } = createMockPro2Device({
+        typedCallImpl: type => {
+          if (type === 'TotpExport') {
+            return {
+              type: 'TotpExportResult',
+              message: {
+                total: 0,
+                records: [],
+              },
+            };
+          }
+          throw new Error(`Unexpected: ${type}`);
+        },
+      });
+
+      const method = new DeviceTotpExport({
+        id: 12,
+        type: 'call',
+        payload: { method: 'deviceTotpExport', connectId: 'pro2-connect-id' },
       });
       method.device = device as any;
       method.init();
 
       const res = await method.run();
-      expect(importCalls).toBe(1);
-      expect(statusCalls).toBe(2);
       expect(res).toEqual({
-        importedCount: 2,
-        usedCount: 12,
-        maxCount: 50,
-        requestId: 'req-lost-ack',
-        verifiedByStatusFallback: true,
+        total: 0,
+        batchId: 1,
+        accounts: [],
       });
-    });
-  });
-
-  describe('Two-stage Export (Authorize -> Fetch Selected Secrets -> Close)', () => {
-    it('authorizes with main PIN and returns metadata only (no secrets), then fetches strictly selected recordIds', async () => {
-      const { device, typedCall, unlockDevice } = createMockPro2Device({
-        deviceStatus: { unlocked: true, unlocked_by_attach_to_pin: true },
-        unlockResult: { unlocked: true, unlocked_by_attach_to_pin: false },
-        typedCallImpl: (type, _resType, msg) => {
-          if (type === 'DeviceTotpExportAuthorize') {
-            expect(msg).toEqual({ require_main_pin: true });
-            return {
-              type: 'DeviceTotpExportMetadata',
-              message: {
-                session_id: 'deadbeef01020304',
-                expires_in_ms: 120000,
-                accounts: [
-                  {
-                    record_id: 1,
-                    issuer: 'Google',
-                    account: 'work@example.com',
-                    algorithm: TotpAlgorithm.TotpAlgorithm_Sha1,
-                    digits: TotpDigits.TotpDigits_Six,
-                    period: 30,
-                  },
-                  {
-                    record_id: 2,
-                    issuer: 'Google',
-                    account: 'work@example.com',
-                    algorithm: TotpAlgorithm.TotpAlgorithm_Sha1,
-                    digits: TotpDigits.TotpDigits_Six,
-                    period: 30,
-                  },
-                ],
-              },
-            };
-          }
-          if (type === 'DeviceTotpExportSecrets') {
-            expect(msg).toEqual({
-              session_id: 'deadbeef01020304',
-              record_ids: [2],
-            });
-            return {
-              type: 'DeviceTotpExportSecretsAck',
-              message: {
-                session_id: 'deadbeef01020304',
-                accounts: [
-                  {
-                    record_id: 2,
-                    issuer: 'Google',
-                    account: 'work@example.com',
-                    secret: 'a1b2c3d4e5',
-                    algorithm: TotpAlgorithm.TotpAlgorithm_Sha1,
-                    digits: TotpDigits.TotpDigits_Six,
-                    period: 30,
-                  },
-                ],
-              },
-            };
-          }
-          if (type === 'DeviceTotpExportClose') {
-            expect(msg).toEqual({ session_id: 'deadbeef01020304' });
-            return { type: 'Success', message: {} };
-          }
-          throw new Error(`Unexpected: ${type}`);
-        },
-      });
-
-      const authMethod = new DeviceTotpExportAuthorize({
-        id: 8,
-        type: 'call',
-        payload: { method: 'deviceTotpExportAuthorize', connectId: 'pro2-connect-id' },
-      });
-      authMethod.device = device as any;
-      authMethod.init();
-
-      const authRes = await authMethod.run();
-      expect(unlockDevice).toHaveBeenCalledWith(DeviceSessionPinType.Main, expect.any(Object));
-      expect(authRes.sessionId).toBe('deadbeef01020304');
-      expect(authRes.accounts).toHaveLength(2);
-      expect(authRes.accounts[0].recordId).toBe(1);
-      expect(authRes.accounts[1].recordId).toBe(2);
-      expect('secretHex' in authRes.accounts[0]).toBe(false);
-
-      const secretsMethod = new DeviceTotpExportSecrets({
-        id: 9,
-        type: 'call',
-        payload: {
-          method: 'deviceTotpExportSecrets',
-          connectId: 'pro2-connect-id',
-          sessionId: authRes.sessionId,
-          recordIds: [2, 2],
-        },
-      });
-      secretsMethod.device = device as any;
-      secretsMethod.init();
-
-      const secretsRes = await secretsMethod.run();
-      expect(secretsRes.accounts).toHaveLength(1);
-      expect(secretsRes.accounts[0]).toMatchObject({
-        recordId: 2,
-        issuer: 'Google',
-        account: 'work@example.com',
-        secretHex: 'a1b2c3d4e5',
-      });
-
-      const closeMethod = new DeviceTotpExportClose({
-        id: 10,
-        type: 'call',
-        payload: {
-          method: 'deviceTotpExportClose',
-          connectId: 'pro2-connect-id',
-          sessionId: authRes.sessionId,
-        },
-      });
-      closeMethod.device = device as any;
-      closeMethod.init();
-
-      const closeRes = await closeMethod.run();
-      expect(closeRes).toEqual({ closed: true });
       expect(typedCall).toHaveBeenCalledWith(
-        'DeviceTotpExportClose',
-        'Success',
-        { session_id: 'deadbeef01020304' },
+        'TotpExport',
+        'TotpExportResult',
+        { batch_id: 1, offset: 0 },
         expect.any(Object)
       );
-    });
-
-    it('preserves SHA256/SHA512 algorithms and 8 digits when protobuf decoder returns string enum names', async () => {
-      const { device } = createMockPro2Device({
-        typedCallImpl: type => {
-          if (type === 'DeviceTotpExportAuthorize') {
-            return {
-              type: 'DeviceTotpExportMetadata',
-              message: {
-                session_id: 'aa11bb22cc33dd44',
-                expires_in_ms: 60_000,
-                accounts: [
-                  {
-                    record_id: 7,
-                    issuer: 'GitHub',
-                    account: 'sec@example.com',
-                    algorithm: 'TotpAlgorithm_Sha256',
-                    digits: 'TotpDigits_Eight',
-                    period: 30,
-                  },
-                  {
-                    record_id: 8,
-                    issuer: 'AWS',
-                    account: 'root@example.com',
-                    algorithm: 'TotpAlgorithm_Sha512',
-                    digits: 'TotpDigits_Six',
-                    period: 30,
-                  },
-                ],
-              },
-            };
-          }
-          if (type === 'DeviceTotpExportSecrets') {
-            return {
-              type: 'DeviceTotpExportSecretsAck',
-              message: {
-                session_id: 'aa11bb22cc33dd44',
-                accounts: [
-                  {
-                    record_id: 7,
-                    issuer: 'GitHub',
-                    account: 'sec@example.com',
-                    secret: 'a1b2c3d4',
-                    algorithm: 'TotpAlgorithm_Sha256',
-                    digits: 'TotpDigits_Eight',
-                    period: 30,
-                  },
-                ],
-              },
-            };
-          }
-          throw new Error(`Unexpected: ${type}`);
-        },
-      });
-
-      const authMethod = new DeviceTotpExportAuthorize({
-        id: 81,
-        type: 'call',
-        payload: { method: 'deviceTotpExportAuthorize', connectId: 'pro2-connect-id' },
-      });
-      authMethod.device = device as any;
-      authMethod.init();
-      const authRes = await authMethod.run();
-      expect(authRes.accounts[0]).toMatchObject({ algorithm: 'SHA256', digits: 8 });
-      expect(authRes.accounts[1]).toMatchObject({ algorithm: 'SHA512', digits: 6 });
-
-      const secretsMethod = new DeviceTotpExportSecrets({
-        id: 82,
-        type: 'call',
-        payload: {
-          method: 'deviceTotpExportSecrets',
-          connectId: 'pro2-connect-id',
-          sessionId: 'aa11bb22cc33dd44',
-          recordIds: [7],
-        },
-      });
-      secretsMethod.device = device as any;
-      secretsMethod.init();
-      const secretsRes = await secretsMethod.run();
-      expect(secretsRes.accounts[0]).toMatchObject({ algorithm: 'SHA256', digits: 8 });
     });
   });
 
@@ -724,7 +651,7 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       });
 
       const manualMethod = new DeviceTimeSync({
-        id: 11,
+        id: 13,
         type: 'call',
         payload: {
           method: 'deviceTimeSync',
@@ -753,7 +680,7 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       );
 
       const silentMethod = new DeviceTimeSync({
-        id: 12,
+        id: 14,
         type: 'call',
         payload: {
           method: 'deviceTimeSync',
@@ -773,7 +700,7 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       });
 
       const getTimeMethod = new DeviceTimeGet({
-        id: 13,
+        id: 15,
         type: 'call',
         payload: {
           method: 'deviceTimeGet',
@@ -793,7 +720,7 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
     it('rejects accidental millisecond timestamps on DeviceTimeSync before sending to BLE RTC', () => {
       const { device } = createMockPro2Device();
       const msMethod = new DeviceTimeSync({
-        id: 14,
+        id: 16,
         type: 'call',
         payload: {
           method: 'deviceTimeSync',
@@ -821,7 +748,7 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         });
 
         const method = new DeviceTimeSync({
-          id: 15,
+          id: 17,
           type: 'call',
           payload: {
             method: 'deviceTimeSync',

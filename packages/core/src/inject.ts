@@ -243,12 +243,8 @@ export const createCoreApi = (
     call({ ...params, connectId, method: 'deviceTotpGetStatus' }),
   deviceTotpImport: (connectId, params) =>
     call({ ...params, connectId, method: 'deviceTotpImport' }),
-  deviceTotpExportAuthorize: (connectId, params) =>
-    call({ ...params, connectId, method: 'deviceTotpExportAuthorize' }),
-  deviceTotpExportSecrets: (connectId, params) =>
-    call({ ...params, connectId, method: 'deviceTotpExportSecrets' }),
-  deviceTotpExportClose: (connectId, params) =>
-    call({ ...params, connectId, method: 'deviceTotpExportClose' }),
+  deviceTotpExport: (connectId, params) =>
+    call({ ...params, connectId, method: 'deviceTotpExport' }),
   deviceTimeSync: (connectId, params) => call({ ...params, connectId, method: 'deviceTimeSync' }),
   deviceTimeGet: (connectId, params) => call({ ...params, connectId, method: 'deviceTimeGet' }),
   deviceRecovery: (connectId, params) => call({ ...params, connectId, method: 'deviceRecovery' }),

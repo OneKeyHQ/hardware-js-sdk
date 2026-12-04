@@ -17,12 +17,8 @@ import type {
   DeviceTimeSyncModeName,
   DeviceTimeSyncParams,
   DeviceTimeSyncResult,
-  DeviceTotpExportAuthorizeParams,
-  DeviceTotpExportAuthorizeResult,
-  DeviceTotpExportCloseParams,
-  DeviceTotpExportCloseResult,
-  DeviceTotpExportSecretsParams,
-  DeviceTotpExportSecretsResult,
+  DeviceTotpExportParams,
+  DeviceTotpExportResult,
   DeviceTotpGetStatusParams,
   DeviceTotpImportParams,
   DeviceTotpImportResult,
@@ -30,9 +26,7 @@ import type {
   TotpAccountImportInput,
   TotpAlgorithmInput,
   TotpAlgorithmName,
-  TotpDigitsInput,
   TotpDigitsValue,
-  TotpExportMetadataItem,
   TotpExportSecretItem,
 } from '../../api/protocol-v2/totpHelpers';
 
@@ -54,12 +48,8 @@ export type {
   DeviceTimeSyncModeName,
   DeviceTimeSyncParams,
   DeviceTimeSyncResult,
-  DeviceTotpExportAuthorizeParams,
-  DeviceTotpExportAuthorizeResult,
-  DeviceTotpExportCloseParams,
-  DeviceTotpExportCloseResult,
-  DeviceTotpExportSecretsParams,
-  DeviceTotpExportSecretsResult,
+  DeviceTotpExportParams,
+  DeviceTotpExportResult,
   DeviceTotpGetStatusParams,
   DeviceTotpImportParams,
   DeviceTotpImportResult,
@@ -67,9 +57,7 @@ export type {
   TotpAccountImportInput,
   TotpAlgorithmInput,
   TotpAlgorithmName,
-  TotpDigitsInput,
   TotpDigitsValue,
-  TotpExportMetadataItem,
   TotpExportSecretItem,
 };
 
@@ -132,20 +120,10 @@ export declare function deviceTotpImport(
   params: CommonParams & DeviceTotpImportParams
 ): Response<DeviceTotpImportResult>;
 
-export declare function deviceTotpExportAuthorize(
+export declare function deviceTotpExport(
   connectId: string,
-  params?: CommonParams & DeviceTotpExportAuthorizeParams
-): Response<DeviceTotpExportAuthorizeResult>;
-
-export declare function deviceTotpExportSecrets(
-  connectId: string,
-  params: CommonParams & DeviceTotpExportSecretsParams
-): Response<DeviceTotpExportSecretsResult>;
-
-export declare function deviceTotpExportClose(
-  connectId: string,
-  params: CommonParams & DeviceTotpExportCloseParams
-): Response<DeviceTotpExportCloseResult>;
+  params?: CommonParams & DeviceTotpExportParams
+): Response<DeviceTotpExportResult>;
 
 export declare function deviceTimeSync(
   connectId: string,

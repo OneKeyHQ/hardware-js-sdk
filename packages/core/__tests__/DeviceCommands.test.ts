@@ -1239,3 +1239,53 @@ describe('DeviceCommands Protocol V2 DeviceTimeSync / DeviceTimeGet failures', (
     });
   });
 });
+
+describe('DeviceCommands Protocol V2 TOTP failures (aligned with firmware-pro2 totp_host_flow.c)', () => {
+  it.each([
+    ['TotpImport', 'Failure_DataError', 'Not enough TOTP slots', HardwareErrorCode.RuntimeError, 2],
+    [
+      'TotpImport',
+      'Failure_DataError',
+      'Invalid TOTP request',
+      HardwareErrorCode.CallMethodInvalidParameter,
+      8,
+    ],
+    [
+      'TotpImport',
+      'Failure_ProcessError',
+      'TOTP import not supported',
+      HardwareErrorCode.DeviceNotSupportMethod,
+      undefined,
+    ],
+    ['TotpExport', 'Failure_ProcessError', 'Cancelled', HardwareErrorCode.ActionCancelled, 3],
+    ['TotpImport', 'Failure_ProcessError', 'Device busy', HardwareErrorCode.DeviceBusy, 9],
+    ['TotpExport', 'Failure_ProcessError', 'Device locked', HardwareErrorCode.DeviceLocked, 10],
+    [
+      'TotpImport',
+      'Failure_ProcessError',
+      'SE request timed out',
+      HardwareErrorCode.PollingTimeout,
+      11,
+    ],
+  ])(
+    'maps %s %s "%s" to expected HardwareErrorCode',
+    async (callType, code, message, expectedCode, expectedSubcode) => {
+      const commands = createCommands();
+      await expect(
+        commands._filterCommonTypes(
+          {
+            type: 'Failure',
+            message: {
+              code,
+              message,
+            },
+          } as any,
+          callType as any
+        )
+      ).rejects.toMatchObject({
+        errorCode: expectedCode,
+        ...(expectedSubcode !== undefined ? { params: { subcode: expectedSubcode } } : {}),
+      });
+    }
+  );
+});

@@ -1,3 +1,5 @@
+import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
+
 import { BaseMethod } from '../BaseMethod';
 import {
   TOTP_SILENT_SYNC_TIMEOUT_MS,
@@ -15,9 +17,11 @@ export default class DeviceTotpGetStatus extends BaseMethod<DeviceTotpGetStatusP
   }
 
   init() {
-    this.unlockPolicy = 'none';
+    // Real firmware-pro2 host_firewall requires HOST_CAPABILITY_TOTP (STATES_UNLOCKED).
+    this.unlockPolicy = 'unlock-before-run';
     this.useDevicePassphraseState = false;
     this.skipForceUpdateCheck = true;
+    this.protocolV2PreUnlockPinType = DeviceSessionPinType.Main;
     this.protocolV2UiMode = 'none';
     this.params = {
       timeoutMs: normalizeTimeoutMs(this.payload?.timeoutMs, TOTP_SILENT_SYNC_TIMEOUT_MS),
@@ -26,18 +30,18 @@ export default class DeviceTotpGetStatus extends BaseMethod<DeviceTotpGetStatusP
 
   async run(): Promise<DeviceTotpStatusResult> {
     await ensureProtocolV2TotpMessagesSupported(this.device, this.name, [
-      TOTP_WIRE_IDS.DeviceTotpStatusGet,
+      TOTP_WIRE_IDS.TotpCountGet,
     ]);
 
     const { message } = await this.device.commands.typedCall(
-      'DeviceTotpStatusGet',
-      'DeviceTotpStatus',
+      'TotpCountGet',
+      'TotpCount',
       {},
       { timeoutMs: this.params.timeoutMs }
     );
 
-    const maxCount = normalizeTotpMaxCount(message.max_count);
-    const usedCount = Math.max(0, message.used_count ?? 0);
+    const maxCount = normalizeTotpMaxCount(message.capacity);
+    const usedCount = Math.max(0, message.total ?? 0);
     const remainingCount = Math.max(0, maxCount - usedCount);
 
     return {
@@ -45,10 +49,6 @@ export default class DeviceTotpGetStatus extends BaseMethod<DeviceTotpGetStatusP
       maxCount,
       remainingCount,
       isFull: remainingCount === 0,
-      timeSynced: message.time_synced,
-      deviceTimestamp: message.device_timestamp,
-      lastImportRequestId: message.last_import_request_id,
-      requiresMainPin: message.requires_main_pin,
     };
   }
 }
