@@ -10,7 +10,11 @@ import { LoggerNames, getLogger } from '../utils';
 
 import type { DeviceDescriptorDiff } from './DevicePool';
 import type { HardwareConnectProtocol } from '@onekeyfe/hd-shared';
-import type { OneKeyDeviceInfo as DeviceDescriptor, Transport } from '@onekeyfe/hd-transport';
+import type {
+  OneKeyDeviceInfo as DeviceDescriptor,
+  Transport,
+  TransportReleaseOptions,
+} from '@onekeyfe/hd-transport';
 
 const Log = getLogger(LoggerNames.DeviceConnector);
 
@@ -97,7 +101,11 @@ export default class DeviceConnector {
     expectedProtocol?: HardwareConnectProtocol,
     protocolHint?: HardwareConnectProtocol,
     forceProtocolDetection?: boolean,
-    skipProtocolProbe?: boolean
+    skipProtocolProbe?: boolean,
+    bleOptions?: {
+      onlyConnectBleDevice?: boolean;
+      abortSignal?: AbortSignal;
+    }
   ) {
     Log.debug('acquire', path, session, expectedProtocol, protocolHint);
     const env = DataManager.getSettings('env');
@@ -112,6 +120,8 @@ export default class DeviceConnector {
           protocolHint,
           forceProtocolDetection,
           skipProtocolProbe,
+          onlyConnectBleDevice: bleOptions?.onlyConnectBleDevice,
+          abortSignal: bleOptions?.abortSignal,
         };
         res = await transport.acquire(acquireInput);
       } else {
@@ -152,9 +162,18 @@ export default class DeviceConnector {
     }
   }
 
-  async release(session: string, onclose: boolean, keepSession?: boolean) {
+  async release(
+    session: string,
+    onclose: boolean,
+    keepSession?: boolean,
+    options?: TransportReleaseOptions
+  ) {
     try {
-      const res = await this.getActiveTransport().release(session, onclose, keepSession);
+      const transport = this.getActiveTransport();
+      const res =
+        options !== undefined
+          ? await transport.release(session, onclose, keepSession, options)
+          : await transport.release(session, onclose, keepSession);
       return res;
     } catch (error) {
       safeThrowError(error);

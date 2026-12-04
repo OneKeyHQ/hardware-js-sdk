@@ -67,6 +67,10 @@ export type AcquireInput = {
   forceProtocolDetection?: boolean;
   /** Reuse expectedProtocol only when this transport previously confirmed it for the same endpoint. */
   skipProtocolProbe?: boolean;
+  /** Connection-only acquire: never send a session-resetting Initialize wake during probing. */
+  onlyConnectBleDevice?: boolean;
+  /** Optional cancellation signal checked before sending a session-resetting wake. */
+  abortSignal?: AbortSignal;
 };
 
 export type MessageFromOneKey = { type: string; message: Record<string, any> };
@@ -116,6 +120,14 @@ type ITransportInitFn = (
   plugin?: LowlevelTransportSharedPlugin
 ) => Promise<string>;
 
+export type TransportReleaseOptions = {
+  /**
+   * Keep a reusable Protocol V2 subscription/link during the transport's normal
+   * idle window without requesting a long busy keep-alive session.
+   */
+  retainLink?: boolean;
+};
+
 export type Transport = {
   enumerate(): Promise<Array<OneKeyDeviceInfo>>;
   listen(old?: Array<OneKeyDeviceInfo>): Promise<Array<OneKeyDeviceInfo>>;
@@ -124,8 +136,15 @@ export type Transport = {
    * `keepSession` tells a transport that the caller intends to keep using this
    * device across calls (firmware update, batched signing). Transports that
    * hold the link open may use it to pick a longer idle window; the rest ignore it.
+   * `options.retainLink` allows BLE transports to reuse a Protocol V2 link during
+   * their normal idle window without extending busy keep-alive timers.
    */
-  release(session: string, onclose: boolean, keepSession?: boolean): Promise<void>;
+  release(
+    session: string,
+    onclose: boolean,
+    keepSession?: boolean,
+    options?: TransportReleaseOptions
+  ): Promise<void>;
   configure(signedData: JSON | string): Promise<void>;
   configureProtocolV2?: (signedData: JSON | string) => Promise<void> | void;
   call(

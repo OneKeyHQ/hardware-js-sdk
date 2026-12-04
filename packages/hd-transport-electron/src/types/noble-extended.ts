@@ -32,11 +32,16 @@ export interface NobleModule {
   ): void;
   stopScanning(callback?: () => void): void;
   stop(): void;
+  connectAsync?(id: string): Promise<Peripheral | undefined>;
   cancelConnect?(id: string): void;
+  disconnect?(id: string): void;
+  _peripherals?: Map<string, Peripheral>;
   on(event: 'stateChange', listener: (state: string) => void): void;
   on(event: 'discover', listener: (peripheral: Peripheral) => void): void;
+  on(event: `connect:${string}`, listener: (error?: Error | null) => void): void;
   removeListener(event: 'stateChange', listener: (state: string) => void): void;
   removeListener(event: 'discover', listener: (peripheral: Peripheral) => void): void;
+  removeListener(event: `connect:${string}`, listener: (error?: Error | null) => void): void;
 }
 
 // Logger interface

@@ -81,6 +81,8 @@ const desktopApi = {
         uuid
       ),
     connect: (uuid: string) => invokeNobleBle<void>(EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT, uuid),
+    release: (uuid: string, keepSession?: boolean) =>
+      invokeNobleBle<void>(EOneKeyBleMessageKeys.NOBLE_BLE_RELEASE, uuid, keepSession),
     disconnect: (uuid: string) =>
       invokeNobleBle<void>(EOneKeyBleMessageKeys.NOBLE_BLE_DISCONNECT, uuid),
     subscribe: (uuid: string) =>
