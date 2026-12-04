@@ -607,7 +607,9 @@ export class Device extends EventEmitter {
       }
 
       if (this.commands) {
-        this.commands.dispose(false);
+        // A call still in flight must be cancelled on this session, or the
+        // await below waits for the device to answer it.
+        this.commands.dispose(Boolean(this.commands.callPromise));
         if (this.commands.callPromise) {
           try {
             await this.commands.callPromise;
@@ -1120,15 +1122,21 @@ export class Device extends EventEmitter {
     }
   }
 
-  async getFeatures() {
+  async getFeatures(options?: { timeoutMs?: number }) {
     if (this.isProtocolV2()) {
       const deviceInfo = await requestProtocolV2DeviceInfo({
         commands: this.commands,
+        timeoutMs: options?.timeoutMs,
       });
-      return this.probeProtocolV2RuntimeState(deviceInfo);
+      return this.probeProtocolV2RuntimeState(deviceInfo, options?.timeoutMs);
     }
 
-    const { message } = await this.commands.typedCall('GetFeatures', 'Features', {});
+    const { message } = await this.commands.typedCall(
+      'GetFeatures',
+      'Features',
+      {},
+      options?.timeoutMs ? { timeoutMs: options.timeoutMs } : undefined
+    );
     this._updateFeatures(message);
     return this.features;
   }
@@ -1654,7 +1662,7 @@ export class Device extends EventEmitter {
 
   async interruptionFromOutside() {
     if (this.commands) {
-      await this.commands.dispose(false);
+      await this.commands.dispose(true);
     }
     if (this.runPromise) {
       this.runPromise.reject(ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromOutside));
