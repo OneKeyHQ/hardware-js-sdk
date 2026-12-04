@@ -1,0 +1,136 @@
+// Pro 2 Device Time Sync (aligned with firmware-pro2 @ feat/utc_sync df93eb5b6)
+// and Authenticator (TOTP) Protocol V2 draft contract (OK-68373).
+//
+// Wire IDs:
+// - Device Time Control (real firmware-pro2 feat/utc_sync):
+//     60470: DeviceTimeSync -> Success
+//     60471: DeviceTimeGet  -> DeviceTime (60472)
+// - Authenticator TOTP (draft contract for firmware alignment):
+//     61700-61708
+syntax = "proto2";
+package hw.onekey.messages.totp;
+
+// ==================== Device Time Sync (60470~60472) ====================
+// Exact contract from firmware-pro2/sys/protobuf/onekey_protocol/latest/messages_device_control.proto
+// on branch origin/feat/utc_sync (df93eb5b6).
+
+message DeviceTimeSync {
+  required uint64 unix_second = 1;
+}
+
+message DeviceTimeGet {
+  // empty
+}
+
+message DeviceTime {
+  required uint64 unix_second = 1;
+  required uint64 last_sync_second = 2; // Zero if no previous setting was retained.
+}
+
+// ==================== Authenticator TOTP (61700~61708) ====================
+
+enum TotpAlgorithm {
+  TotpAlgorithm_Sha1 = 1;
+  TotpAlgorithm_Sha256 = 2;
+  TotpAlgorithm_Sha512 = 3;
+}
+
+enum TotpDigits {
+  TotpDigits_Six = 1;
+  TotpDigits_Eight = 2;
+}
+
+// Business reason carried in Failure.subcode for TOTP requests.
+enum TotpErrorCode {
+  TotpError_None = 0;
+  TotpError_CapacityFull = 1; // Device already reached max_count (50)
+  TotpError_InsufficientCapacity = 2; // Batch exceeds remaining slots; zero accounts written
+  TotpError_ActionCancelled = 3; // Cancelled on device or via host Cancel
+  TotpError_MainPinRequired = 4; // Attach-to-PIN or locked session; main PIN verification required
+  TotpError_PinInvalid = 5; // Main PIN verification failed
+  TotpError_SessionExpired = 6; // Export authorization session expired
+  TotpError_SessionInvalid = 7; // Unknown or closed export authorization session
+  TotpError_InvalidAccountData = 8; // Unsupported TOTP parameters or malformed entry
+  TotpError_Busy = 9; // Another protected device flow is in progress
+  TotpError_DeviceLocked = 10; // Device locked during operation
+  TotpError_Timeout = 11; // On-device confirmation timed out
+  TotpError_PersistFailed = 12; // Storage write failed
+}
+
+message TotpAccountMetadata {
+  required uint32 record_id = 1; // Stable per-record ID distinguishing duplicate names/issuers
+  required string issuer = 2;
+  required string account = 3;
+  optional TotpAlgorithm algorithm = 4;
+  optional TotpDigits digits = 5;
+  optional uint32 period = 6;
+}
+
+message TotpAccountSecret {
+  optional uint32 record_id = 1;
+  required string issuer = 2;
+  required string account = 3;
+  required bytes secret = 4; // Raw secret bytes (decoded from Base32 / Google MigrationPayload)
+  optional TotpAlgorithm algorithm = 5;
+  optional TotpDigits digits = 6;
+  optional uint32 period = 7;
+}
+
+// 61700: Query current TOTP capacity, time sync status, and last idempotent import request_id
+message DeviceTotpStatusGet {
+  // empty
+}
+
+// 61701: TOTP capacity and status snapshot
+message DeviceTotpStatus {
+  required uint32 used_count = 1;
+  required uint32 max_count = 2; // Hardware capacity limit (50 on Pro 2)
+  optional bool time_synced = 3;
+  optional uint64 device_timestamp = 4;
+  optional string last_import_request_id = 5; // For idempotent verification after lost ACK
+  optional bool requires_main_pin = 6; // True when unlocked via attach-to-pin or locked
+}
+
+// 61702: Atomic batch import from third-party authenticator via App
+message DeviceTotpImport {
+  required string request_id = 1; // Unique idempotency key per user import action
+  repeated TotpAccountSecret accounts = 2; // No deduplication; each entry takes one slot
+  optional bool require_main_pin = 3; // Enforces main PIN verification on firmware
+}
+
+// 61703: Import acknowledgement after atomic write completes
+message DeviceTotpImportAck {
+  required uint32 imported_count = 1;
+  required uint32 used_count = 2;
+  required uint32 max_count = 3;
+  optional string request_id = 4;
+}
+
+// 61704: Stage 1 export — on-device Allow Export + main PIN check before reading any metadata
+message DeviceTotpExportAuthorize {
+  optional bool require_main_pin = 1;
+}
+
+// 61705: Authorized short-lived export session and metadata-only account list (no secrets)
+message DeviceTotpExportMetadata {
+  required bytes session_id = 1;
+  required uint32 expires_in_ms = 2;
+  repeated TotpAccountMetadata accounts = 3;
+}
+
+// 61706: Stage 2 export — fetch secrets strictly for the user-selected record IDs
+message DeviceTotpExportSecrets {
+  required bytes session_id = 1;
+  repeated uint32 record_ids = 2 [packed = true];
+}
+
+// 61707: Secret payloads strictly for the requested record IDs
+message DeviceTotpExportSecretsAck {
+  required bytes session_id = 1;
+  repeated TotpAccountSecret accounts = 2;
+}
+
+// 61708: Explicitly close/invalidate an export session on exit, background, timeout, or completion
+message DeviceTotpExportClose {
+  required bytes session_id = 1;
+}

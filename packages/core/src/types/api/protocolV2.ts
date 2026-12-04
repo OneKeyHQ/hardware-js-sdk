@@ -10,6 +10,31 @@ import type {
   DeviceUploadNftParams,
   DeviceUploadNftResponse,
 } from '../../api/protocol-v2/DeviceUploadNft';
+import type {
+  DeviceTimeGetParams,
+  DeviceTimeGetResult,
+  DeviceTimeSyncModeInput,
+  DeviceTimeSyncModeName,
+  DeviceTimeSyncParams,
+  DeviceTimeSyncResult,
+  DeviceTotpExportAuthorizeParams,
+  DeviceTotpExportAuthorizeResult,
+  DeviceTotpExportCloseParams,
+  DeviceTotpExportCloseResult,
+  DeviceTotpExportSecretsParams,
+  DeviceTotpExportSecretsResult,
+  DeviceTotpGetStatusParams,
+  DeviceTotpImportParams,
+  DeviceTotpImportResult,
+  DeviceTotpStatusResult,
+  TotpAccountImportInput,
+  TotpAlgorithmInput,
+  TotpAlgorithmName,
+  TotpDigitsInput,
+  TotpDigitsValue,
+  TotpExportMetadataItem,
+  TotpExportSecretItem,
+} from '../../api/protocol-v2/totpHelpers';
 
 // Re-export implementation parameter types as the single source of truth.
 export type { DeviceRebootParams, RebootTypeInput } from '../../api/protocol-v2/helpers';
@@ -22,6 +47,31 @@ export type {
   DeviceUploadNftParams,
   DeviceUploadNftResponse,
 } from '../../api/protocol-v2/DeviceUploadNft';
+export type {
+  DeviceTimeGetParams,
+  DeviceTimeGetResult,
+  DeviceTimeSyncModeInput,
+  DeviceTimeSyncModeName,
+  DeviceTimeSyncParams,
+  DeviceTimeSyncResult,
+  DeviceTotpExportAuthorizeParams,
+  DeviceTotpExportAuthorizeResult,
+  DeviceTotpExportCloseParams,
+  DeviceTotpExportCloseResult,
+  DeviceTotpExportSecretsParams,
+  DeviceTotpExportSecretsResult,
+  DeviceTotpGetStatusParams,
+  DeviceTotpImportParams,
+  DeviceTotpImportResult,
+  DeviceTotpStatusResult,
+  TotpAccountImportInput,
+  TotpAlgorithmInput,
+  TotpAlgorithmName,
+  TotpDigitsInput,
+  TotpDigitsValue,
+  TotpExportMetadataItem,
+  TotpExportSecretItem,
+};
 
 // ── Shared response shapes (Protocol V2 file system) ────────────────────
 
@@ -71,3 +121,38 @@ export declare function uploadPortfolio(
   connectId: string,
   params: UploadPortfolioParams
 ): Response<FileInfo & { portfolioUpdated: true }>;
+
+export declare function deviceTotpGetStatus(
+  connectId: string,
+  params?: CommonParams & DeviceTotpGetStatusParams
+): Response<DeviceTotpStatusResult>;
+
+export declare function deviceTotpImport(
+  connectId: string,
+  params: CommonParams & DeviceTotpImportParams
+): Response<DeviceTotpImportResult>;
+
+export declare function deviceTotpExportAuthorize(
+  connectId: string,
+  params?: CommonParams & DeviceTotpExportAuthorizeParams
+): Response<DeviceTotpExportAuthorizeResult>;
+
+export declare function deviceTotpExportSecrets(
+  connectId: string,
+  params: CommonParams & DeviceTotpExportSecretsParams
+): Response<DeviceTotpExportSecretsResult>;
+
+export declare function deviceTotpExportClose(
+  connectId: string,
+  params: CommonParams & DeviceTotpExportCloseParams
+): Response<DeviceTotpExportCloseResult>;
+
+export declare function deviceTimeSync(
+  connectId: string,
+  params?: CommonParams & DeviceTimeSyncParams
+): Response<DeviceTimeSyncResult>;
+
+export declare function deviceTimeGet(
+  connectId: string,
+  params?: CommonParams & DeviceTimeGetParams
+): Response<DeviceTimeGetResult>;

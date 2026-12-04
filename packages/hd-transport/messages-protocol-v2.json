@@ -11673,7 +11673,19 @@
         "MessageType_StarknetGetAddress": 12506,
         "MessageType_StarknetAddress": 12507,
         "MessageType_StarknetCalldataRequest": 12508,
-        "MessageType_StarknetCalldataAck": 12509
+        "MessageType_StarknetCalldataAck": 12509,
+        "MessageType_DeviceTimeSync": 60470,
+        "MessageType_DeviceTimeGet": 60471,
+        "MessageType_DeviceTime": 60472,
+        "MessageType_DeviceTotpStatusGet": 61700,
+        "MessageType_DeviceTotpStatus": 61701,
+        "MessageType_DeviceTotpImport": 61702,
+        "MessageType_DeviceTotpImportAck": 61703,
+        "MessageType_DeviceTotpExportAuthorize": 61704,
+        "MessageType_DeviceTotpExportMetadata": 61705,
+        "MessageType_DeviceTotpExportSecrets": 61706,
+        "MessageType_DeviceTotpExportSecretsAck": 61707,
+        "MessageType_DeviceTotpExportClose": 61708
       },
       "reserved": [
         [90, 92],
@@ -14236,6 +14248,278 @@
           "rule": "required",
           "type": "bytes",
           "id": 2
+        }
+      }
+    },
+    "DeviceTimeSync": {
+      "fields": {
+        "unix_second": {
+          "rule": "required",
+          "type": "uint64",
+          "id": 1
+        }
+      }
+    },
+    "DeviceTimeGet": {
+      "fields": {}
+    },
+    "DeviceTime": {
+      "fields": {
+        "unix_second": {
+          "rule": "required",
+          "type": "uint64",
+          "id": 1
+        },
+        "last_sync_second": {
+          "rule": "required",
+          "type": "uint64",
+          "id": 2
+        }
+      }
+    },
+    "TotpAlgorithm": {
+      "values": {
+        "TotpAlgorithm_Sha1": 1,
+        "TotpAlgorithm_Sha256": 2,
+        "TotpAlgorithm_Sha512": 3
+      }
+    },
+    "TotpDigits": {
+      "values": {
+        "TotpDigits_Six": 1,
+        "TotpDigits_Eight": 2
+      }
+    },
+    "TotpErrorCode": {
+      "values": {
+        "TotpError_None": 0,
+        "TotpError_CapacityFull": 1,
+        "TotpError_InsufficientCapacity": 2,
+        "TotpError_ActionCancelled": 3,
+        "TotpError_MainPinRequired": 4,
+        "TotpError_PinInvalid": 5,
+        "TotpError_SessionExpired": 6,
+        "TotpError_SessionInvalid": 7,
+        "TotpError_InvalidAccountData": 8,
+        "TotpError_Busy": 9,
+        "TotpError_DeviceLocked": 10,
+        "TotpError_Timeout": 11,
+        "TotpError_PersistFailed": 12
+      }
+    },
+    "TotpAccountMetadata": {
+      "fields": {
+        "record_id": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 1
+        },
+        "issuer": {
+          "rule": "required",
+          "type": "string",
+          "id": 2
+        },
+        "account": {
+          "rule": "required",
+          "type": "string",
+          "id": 3
+        },
+        "algorithm": {
+          "type": "TotpAlgorithm",
+          "id": 4
+        },
+        "digits": {
+          "type": "TotpDigits",
+          "id": 5
+        },
+        "period": {
+          "type": "uint32",
+          "id": 6
+        }
+      }
+    },
+    "TotpAccountSecret": {
+      "fields": {
+        "record_id": {
+          "type": "uint32",
+          "id": 1
+        },
+        "issuer": {
+          "rule": "required",
+          "type": "string",
+          "id": 2
+        },
+        "account": {
+          "rule": "required",
+          "type": "string",
+          "id": 3
+        },
+        "secret": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 4
+        },
+        "algorithm": {
+          "type": "TotpAlgorithm",
+          "id": 5
+        },
+        "digits": {
+          "type": "TotpDigits",
+          "id": 6
+        },
+        "period": {
+          "type": "uint32",
+          "id": 7
+        }
+      }
+    },
+    "DeviceTotpStatusGet": {
+      "fields": {}
+    },
+    "DeviceTotpStatus": {
+      "fields": {
+        "used_count": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 1
+        },
+        "max_count": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        },
+        "time_synced": {
+          "type": "bool",
+          "id": 3
+        },
+        "device_timestamp": {
+          "type": "uint64",
+          "id": 4
+        },
+        "last_import_request_id": {
+          "type": "string",
+          "id": 5
+        },
+        "requires_main_pin": {
+          "type": "bool",
+          "id": 6
+        }
+      }
+    },
+    "DeviceTotpImport": {
+      "fields": {
+        "request_id": {
+          "rule": "required",
+          "type": "string",
+          "id": 1
+        },
+        "accounts": {
+          "rule": "repeated",
+          "type": "TotpAccountSecret",
+          "id": 2,
+          "options": {
+            "packed": false
+          }
+        },
+        "require_main_pin": {
+          "type": "bool",
+          "id": 3
+        }
+      }
+    },
+    "DeviceTotpImportAck": {
+      "fields": {
+        "imported_count": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 1
+        },
+        "used_count": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        },
+        "max_count": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 3
+        },
+        "request_id": {
+          "type": "string",
+          "id": 4
+        }
+      }
+    },
+    "DeviceTotpExportAuthorize": {
+      "fields": {
+        "require_main_pin": {
+          "type": "bool",
+          "id": 1
+        }
+      }
+    },
+    "DeviceTotpExportMetadata": {
+      "fields": {
+        "session_id": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
+        },
+        "expires_in_ms": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        },
+        "accounts": {
+          "rule": "repeated",
+          "type": "TotpAccountMetadata",
+          "id": 3,
+          "options": {
+            "packed": false
+          }
+        }
+      }
+    },
+    "DeviceTotpExportSecrets": {
+      "fields": {
+        "session_id": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
+        },
+        "record_ids": {
+          "rule": "repeated",
+          "type": "uint32",
+          "id": 2,
+          "options": {
+            "packed": true
+          }
+        }
+      }
+    },
+    "DeviceTotpExportSecretsAck": {
+      "fields": {
+        "session_id": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
+        },
+        "accounts": {
+          "rule": "repeated",
+          "type": "TotpAccountSecret",
+          "id": 2,
+          "options": {
+            "packed": false
+          }
+        }
+      }
+    },
+    "DeviceTotpExportClose": {
+      "fields": {
+        "session_id": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
         }
       }
     }
