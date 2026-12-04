@@ -18,7 +18,7 @@ from contextlib import suppress
 
 from .. import client, exceptions, mapping as mapping_mod, messages, models
 from ..tools import enter_context
-from ..transport import TransportException
+from ..transport import TransportClosed
 from ..transport.protolink import ReadCancelled
 from . import link, sessions
 from .failures import failure_error
@@ -641,12 +641,11 @@ class OneKeyClientV2(client.OneKeyClient[SessionV2]):
                 # the link under it.
                 try:
                     self._raw_write(messages.Cancel())
-                except TransportException:
-                    # If the active thread closed the link concurrently between
-                    # is_open() and _raw_write(), the device already dropped the
-                    # exchange; treat that as cleanly cancelled.
-                    if self.transport.is_open():
-                        raise
+                except TransportClosed:
+                    # The active thread closed the link between is_open() and
+                    # _raw_write(); real USB write errors raise TransportException
+                    # (not TransportClosed) and still propagate to the caller.
+                    pass
             else:
                 with self._get_any_session() as session:
                     session.cancel()

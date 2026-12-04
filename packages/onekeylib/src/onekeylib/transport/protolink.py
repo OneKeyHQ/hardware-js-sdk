@@ -20,7 +20,7 @@ import typing as t
 from contextlib import suppress
 
 from ..models import V2_MODELS, OneKeyModel
-from . import DeviceIsBusy, Timeout, Transport, TransportException
+from . import DeviceIsBusy, Timeout, Transport, TransportClosed, TransportException
 
 LOG = logging.getLogger(__name__)
 
@@ -94,7 +94,7 @@ class ProtoLinkTransport(Transport):
         # Cancel may be written while another request is pending, so ACKs are
         # matched against this set rather than only the latest request.
         self._unacked: set[int] = set()
-        self._write_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         # Incremented on every successful open so clients can detect a replaced link.
         self.generation = 0
         super().__init__()
@@ -193,21 +193,22 @@ class ProtoLinkTransport(Transport):
         raise DeviceIsBusy("OneKey USB connection is busy")
 
     def _close(self) -> None:
-        try:
-            if self.handle is not None:
-                try:
-                    if self.interface is not None:
-                        self.handle.releaseInterface(self.interface)
-                finally:
-                    self.handle.close()
-        finally:
-            self.handle = None
-            self.interface = None
-            self.ep_in = None
-            self.ep_out = None
-            self._buffer.clear()
-            self._last_response_seq = None
-            self._unacked.clear()
+        with self._write_lock:
+            try:
+                if self.handle is not None:
+                    try:
+                        if self.interface is not None:
+                            self.handle.releaseInterface(self.interface)
+                    finally:
+                        self.handle.close()
+            finally:
+                self.handle = None
+                self.interface = None
+                self.ep_in = None
+                self.ep_out = None
+                self._buffer.clear()
+                self._last_response_seq = None
+                self._unacked.clear()
 
     def _close_after_link_error(self) -> None:
         # Preserve the original link error even if releasing the dead handle fails.
@@ -215,10 +216,12 @@ class ProtoLinkTransport(Transport):
             self.close()
 
     def write_chunk(self, chunk: bytes, /) -> None:
-        if self.handle is None or self.ep_out is None:
-            raise TransportException("OneKey USB transport is not open")
+        handle = self.handle
+        ep_out = self.ep_out
+        if handle is None or ep_out is None:
+            raise TransportClosed("OneKey USB transport is not open")
         try:
-            written = self.handle.bulkWrite(self.ep_out, chunk, timeout=USB_WRITE_TIMEOUT_MS)
+            written = handle.bulkWrite(ep_out, chunk, timeout=USB_WRITE_TIMEOUT_MS)
         except Exception as e:
             self._close_after_link_error()
             raise TransportException(f"OneKey USB write failed: {e}") from e
@@ -227,11 +230,13 @@ class ProtoLinkTransport(Transport):
             raise TransportException("Incomplete OneKey USB write")
 
     def read_chunk(self, *, timeout: float | None = None) -> bytes:
-        if self.handle is None or self.ep_in is None:
-            raise TransportException("OneKey USB transport is not open")
+        handle = self.handle
+        ep_in = self.ep_in
+        if handle is None or ep_in is None:
+            raise TransportClosed("OneKey USB transport is not open")
         timeout_ms = USB_POLL_TIMEOUT_MS if timeout is None else max(1, int(timeout * 1000))
         try:
-            return bytes(self.handle.bulkRead(self.ep_in, USB_READ_SIZE, timeout=timeout_ms))
+            return bytes(handle.bulkRead(ep_in, USB_READ_SIZE, timeout=timeout_ms))
         except usb1.USBErrorTimeout as e:
             raise Timeout("OneKey USB read timed out") from e
         except Exception as e:

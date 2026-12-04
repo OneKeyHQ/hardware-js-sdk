@@ -6,7 +6,7 @@ import usb1
 
 from onekeylib.mapping import DEFAULT_MAPPING
 from onekeylib.messages import ProtocolInfoRequest
-from onekeylib.transport import Timeout, TransportException
+from onekeylib.transport import Timeout, TransportClosed, TransportException
 from onekeylib.transport.protolink import ProtoLinkTransport, crc8, encode_frame
 
 
@@ -23,7 +23,7 @@ class TestProtoLinkTransport(unittest.TestCase):
         transport._sequence = 0
         transport._last_response_seq = None
         transport._unacked = set()
-        transport._write_lock = threading.Lock()
+        transport._write_lock = threading.RLock()
         transport.generation = 1
         transport._opened = 1
         return transport
@@ -118,6 +118,20 @@ class TestProtoLinkTransport(unittest.TestCase):
 
         transport2 = self.make_transport()
         transport2.handle.bulkWrite.return_value = 1
-        with self.assertRaises(TransportException):
+        with self.assertRaises(TransportException) as short_ctx:
             transport2.write_message(15, b"sign")
+        self.assertNotIsInstance(short_ctx.exception, TransportClosed)
+        self.assertIsNone(transport2.handle)
+
+    def test_closed_write_raises_transport_closed_distinct_from_write_error(self):
+        transport = self.make_transport()
+        transport.close()
+        with self.assertRaises(TransportClosed):
+            transport.write_message(20, b"")
+
+        transport2 = self.make_transport()
+        transport2.handle.bulkWrite.side_effect = usb1.USBErrorTimeout()
+        with self.assertRaises(TransportException) as err_ctx:
+            transport2.write_message(20, b"")
+        self.assertNotIsInstance(err_ctx.exception, TransportClosed)
         self.assertIsNone(transport2.handle)

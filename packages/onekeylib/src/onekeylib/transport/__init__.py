@@ -46,6 +46,10 @@ class TransportException(OneKeyException):
     pass
 
 
+class TransportClosed(TransportException):
+    """Raised when an I/O call targets a transport that is not open."""
+
+
 class DeviceIsBusy(TransportException):
     pass
 

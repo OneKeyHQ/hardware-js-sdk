@@ -5,7 +5,7 @@ from unittest import mock
 from onekeylib import btc, client, exceptions, messages, models, tools
 from onekeylib.mapping import DEFAULT_MAPPING
 from onekeylib.protocol_v2 import OneKeyClientV2
-from onekeylib.transport import TransportException
+from onekeylib.transport import TransportClosed, TransportException
 from onekeylib.transport.protolink import ProtoLinkTransport
 from onekeylib.transport.udp import UdpTransport
 
@@ -927,12 +927,12 @@ class TestReviewHardeningFixes(unittest.TestCase):
         c, transport, sess = self.start_signing()
         original_write = transport.write_message
 
-        def close_and_fail(wire_type, payload):
+        def close_before_write(wire_type, payload):
             transport.close()
-            raise TransportException("OneKey USB transport is not open")
+            raise TransportClosed("OneKey USB transport is not open")
 
         transport.open()
-        transport.write_message = close_and_fail
+        transport.write_message = close_before_write
         try:
             self.assertTrue(transport.is_open())
             c.cancel()
@@ -940,6 +940,24 @@ class TestReviewHardeningFixes(unittest.TestCase):
             transport.write_message = original_write
         self.assertFalse(transport.is_open())
         self.assertIsNone(c._workflow.session)
+
+    def test_cancel_propagates_usb_write_failure_even_when_link_closes(self):
+        c, transport, sess = self.start_signing()
+        original_write = transport.write_message
+
+        def write_timeout_and_close(wire_type, payload):
+            transport.close()
+            raise TransportException("OneKey USB write failed: timeout")
+
+        transport.open()
+        transport.write_message = write_timeout_and_close
+        try:
+            self.assertTrue(transport.is_open())
+            with self.assertRaisesRegex(TransportException, "write failed"):
+                c.cancel()
+        finally:
+            transport.write_message = original_write
+        self.assertFalse(transport.is_open())
 
     def test_sign_tx_rejects_out_of_range_signature_index(self):
         tx_input = messages.TxInputType(
