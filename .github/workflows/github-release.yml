@@ -220,6 +220,20 @@ jobs:
           echo "✅ GitHub release created successfully"
           echo "🔗 Release URL: https://github.com/${{ github.repository }}/releases/tag/$TAG_NAME"
 
+      # The Electrum plugin has its own version (plugins/electrum/onekey/manifest.json),
+      # so the asset name carries that version, not the SDK one.
+      - name: Attach Electrum plugin ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="${{ steps.version-info.outputs.tag_name }}"
+          git checkout -q "$TAG_NAME"
+          output=$(python3 plugins/electrum/build.py)
+          # Record the basename so `sha256sum -c` works next to the downloaded ZIP.
+          (cd "$(dirname "$output")" && sha256sum "$(basename "$output")" | tee "$(basename "$output").sha256")
+          gh release upload "$TAG_NAME" "$output" "$output.sha256" --clobber
+          echo "✅ Attached $(basename "$output") to $TAG_NAME"
+
       - name: Release Summary
         run: |
           TAG_NAME="${{ steps.version-info.outputs.tag_name }}"
