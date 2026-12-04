@@ -1220,4 +1220,70 @@ describe('DeviceCommands cancellation', () => {
     expect(release).toHaveBeenCalledWith('device-a', false, false);
     expect(cancel).not.toHaveBeenCalled();
   });
+
+  it('cancels an in-flight call on its own session during Device.release()', async () => {
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native' as never);
+    let rejectCall: ((error: unknown) => void) | undefined;
+    const call = jest.fn(
+      () =>
+        new Promise((_, reject) => {
+          rejectCall = reject;
+        })
+    );
+    const cancel = jest.fn(() => {
+      rejectCall?.(new Error('cancelled'));
+      return Promise.resolve();
+    });
+    jest.spyOn(TransportManager, 'getTransport').mockReturnValue({
+      call,
+      cancel,
+    } as unknown as DeviceCommands['transport']);
+    const device = Device.fromDescriptor({
+      id: 'device-a',
+      path: 'device-a',
+      name: 'OneKey Pro 2',
+      debug: false,
+      commType: 'ble',
+      protocolType: 'V2',
+    });
+    device.mainId = 'device-a';
+    (device as unknown as { deviceAcquired: boolean }).deviceAcquired = true;
+    const release = jest.fn().mockResolvedValue(true);
+    device.deviceConnector = { release, disconnect: jest.fn() } as never;
+    const commands = new DeviceCommands(device, 'device-a');
+    device.commands = commands;
+
+    const pendingCall = commands.call('GetFeatures', {}).catch(error => error);
+    await Promise.resolve();
+    expect(commands.callPromise).toBeDefined();
+
+    await device.release();
+
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledWith('device-a');
+    expect(release).toHaveBeenCalledWith('device-a', false, false);
+    await expect(pendingCall).resolves.toBeInstanceOf(Error);
+    expect(commands.callPromise).toBeUndefined();
+  });
+
+  it('clears callPromise once a call settles', async () => {
+    const call = jest.fn().mockResolvedValue({ type: 'Success', message: {} });
+    jest.spyOn(TransportManager, 'getTransport').mockReturnValue({
+      call,
+    } as unknown as DeviceCommands['transport']);
+    const device = Device.fromDescriptor({
+      id: 'device-a',
+      path: 'device-a',
+      name: 'OneKey Pro 2',
+      debug: false,
+      commType: 'ble',
+      protocolType: 'V2',
+    });
+    const commands = new DeviceCommands(device, 'device-a');
+
+    await commands.call('GetFeatures', {});
+
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(commands.callPromise).toBeUndefined();
+  });
 });

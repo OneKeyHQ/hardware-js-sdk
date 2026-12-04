@@ -1,11 +1,11 @@
 import { ERRORS, HardwareErrorCode, createDeferred } from '@onekeyfe/hd-shared';
-
-import WebUsbTransport from '../src/webusb';
 import { probeUsbDeviceIdentities } from '@onekeyfe/hd-common-connect-sdk/src';
 import Core, { switchTransport } from '@onekeyfe/hd-core/src/core';
 import DataManager from '@onekeyfe/hd-core/src/data-manager/DataManager';
 import TransportManager from '@onekeyfe/hd-core/src/data-manager/TransportManager';
 import { Device } from '@onekeyfe/hd-core/src/device/Device';
+
+import WebUsbTransport from '../src/webusb';
 
 import type { MessageFromOneKey, Transport, TransportCallOptions } from '@onekeyfe/hd-transport';
 

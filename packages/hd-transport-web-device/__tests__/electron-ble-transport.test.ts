@@ -2035,14 +2035,17 @@ describe('ElectronBleTransport protocol detection', () => {
     jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
 
     nobleBle.write.mockRejectedValueOnce(
-      ERRORS.TypedError(
-        HardwareErrorCode.BleConnectedError,
-        'Write failed with abortable error for device win-wake-reject-id: status: 3',
-        { writeRejected: true }
-      )
+      ERRORS.TypedError(HardwareErrorCode.BleDeviceBondError, 'Bluetooth pairing failed', {
+        phase: 'pairing',
+        platform: 'win32',
+        stage: 'write',
+        reason: 'pairing_failed',
+        writeRejected: true,
+        nativeErrorMessage: 'GATT operation failed, status: 3',
+      })
     );
     await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({
-      errorCode: HardwareErrorCode.BleConnectedError,
+      errorCode: HardwareErrorCode.BleDeviceBondError,
     });
 
     // After pairing succeeds on the next acquire, Initialize wake must still run.

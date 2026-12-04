@@ -607,7 +607,9 @@ export class Device extends EventEmitter {
       }
 
       if (this.commands) {
-        this.commands.dispose(false);
+        // A call still in flight must be cancelled on this session, or the
+        // await below waits for the device to answer it.
+        this.commands.dispose(Boolean(this.commands.callPromise));
         if (this.commands.callPromise) {
           try {
             await this.commands.callPromise;

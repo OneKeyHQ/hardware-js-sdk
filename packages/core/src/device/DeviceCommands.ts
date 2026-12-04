@@ -328,8 +328,10 @@ export class DeviceCommands {
       );
     }
 
+    let activeCall: Promise<DefaultMessageResponse> | undefined;
     try {
       const promise = this.transport.call(this.mainId, type, msg ?? {}, options) as any;
+      activeCall = promise;
       this.callPromise = promise;
       const res = await promise;
       return res;
@@ -373,6 +375,11 @@ export class DeviceCommands {
         } as any;
       }
       throw error;
+    } finally {
+      // Only an unsettled call may be cancelled or awaited by release().
+      if (activeCall && this.callPromise === activeCall) {
+        this.callPromise = undefined;
+      }
     }
   }
 

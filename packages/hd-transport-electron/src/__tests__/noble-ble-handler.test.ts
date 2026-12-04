@@ -1557,12 +1557,13 @@ describe('Noble BLE process shutdown', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  test('keeps one native direct connection across repeated probe timeouts for the same device', async () => {
+  test('cancels timed-out direct probes natively and retries cleanly after cooldown', async () => {
     jest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
     const { sdk, native, handlers } = await setup();
     // Use Noble's real exclusive listeners without loading its native bindings.
     const Noble = jest.requireActual('@stoprocent/noble/lib/noble');
-    const direct = new Noble({ connect: jest.fn(), cancelConnect: jest.fn() });
+    const bindingsCancelConnect = jest.fn();
+    const direct = new Noble({ connect: jest.fn(), cancelConnect: bindingsCancelConnect });
     const connectAsync = jest.fn((id: string) => direct.connectAsync(id));
     const cancelConnect = jest.fn((id: string) => direct.cancelConnect(id));
     Object.assign(native, { connectAsync, cancelConnect });
@@ -1573,27 +1574,30 @@ describe('Noble BLE process shutdown', () => {
       await flushCallbacks();
       jest.advanceTimersByTime(1500);
       await flushCallbacks();
-      expect(connectAsync).toHaveBeenCalledTimes(1);
+      expect(connectAsync).toHaveBeenCalledTimes(attempt + 1);
       jest.advanceTimersByTime(2000);
       await flushCallbacks();
       expect(await connecting).toMatchObject({
         success: false,
         error: { errorCode: HardwareErrorCode.DeviceNotFound },
       });
+      expect(cancelConnect).toHaveBeenCalledTimes(attempt + 1);
+      expect(bindingsCancelConnect).toHaveBeenCalledTimes(attempt + 1);
+      expect(direct.listenerCount(`connect:${deviceId}`)).toBe(0);
       jest.advanceTimersByTime(15_000);
     }
 
-    expect(cancelConnect).not.toHaveBeenCalled();
     const disposing = sdk.disposeNobleBleSupport();
     await flushCallbacks();
     expect(native.stop).toHaveBeenCalledTimes(1);
     await disposing;
-    expect(cancelConnect).toHaveBeenCalledTimes(1);
+    expect(cancelConnect).toHaveBeenCalledTimes(2);
     expect(direct.listenerCount(`connect:${deviceId}`)).toBe(0);
+    expect(native.listenerCount(`connect:${deviceId}`)).toBe(0);
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  test('cleans up native success arriving after the direct probe timeout', async () => {
+  test('cancels on direct probe timeout and still disconnects a racing late native connect', async () => {
     jest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
     const { sdk, native, handlers } = await setup();
     const Noble = jest.requireActual('@stoprocent/noble/lib/noble');
@@ -1610,9 +1614,14 @@ describe('Noble BLE process shutdown', () => {
       true
     );
     const cancelConnect = jest.fn((id: string) => direct.cancelConnect(id));
+    direct.on(`connect:${peripheral.id}`, (error?: Error | null) => {
+      native.emit(`connect:${peripheral.id}`, error);
+    });
     Object.assign(native, {
+      _peripherals: direct._peripherals,
       connectAsync: jest.fn((id: string) => direct.connectAsync(id)),
       cancelConnect,
+      disconnect: jest.fn((id: string) => direct.disconnect(id)),
     });
     const connecting = handlers.get(EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT)?.({}, peripheral.id);
     await flushCallbacks();
@@ -1621,13 +1630,16 @@ describe('Noble BLE process shutdown', () => {
     jest.advanceTimersByTime(2000);
     await flushCallbacks();
     expect(await connecting).toMatchObject({ success: false });
+    expect(cancelConnect).toHaveBeenCalledTimes(1);
 
+    // CoreBluetooth can still deliver a racing didConnectPeripheral after cancelConnect.
     direct._onConnect(peripheral.id, null);
     await flushCallbacks();
     expect(disconnect).toHaveBeenCalledTimes(1);
     expect(peripheral.state).toBe('disconnected');
     await sdk.disposeNobleBleSupport();
-    expect(cancelConnect).not.toHaveBeenCalled();
+    expect(cancelConnect).toHaveBeenCalledTimes(1);
+    expect(native.listenerCount(`connect:${peripheral.id}`)).toBe(0);
     expect(native.stop).toHaveBeenCalledTimes(1);
     expect(jest.getTimerCount()).toBe(0);
   });
@@ -1744,12 +1756,13 @@ describe('Noble BLE process shutdown', () => {
     const second = connect?.({}, 'aabbccddeeff');
     await flushCallbacks();
     expect(native.startScanning).toHaveBeenCalledTimes(1);
+    expect(cancelConnect).not.toHaveBeenCalled();
     jest.advanceTimersByTime(1500);
     await flushCallbacks();
     expect(await first).toMatchObject({ success: false });
     expect(await second).toMatchObject({ success: false });
     expect(connectAsync).toHaveBeenCalledTimes(1);
-    expect(cancelConnect).not.toHaveBeenCalled();
+    expect(cancelConnect).toHaveBeenCalledTimes(1);
 
     const disposing = sdk.disposeNobleBleSupport();
     await flushCallbacks();
@@ -2444,6 +2457,7 @@ describe('Windows BLE pairing failure classification', () => {
             platform: 'win32',
             stage: 'write',
             reason: 'pairing_failed',
+            writeRejected: true,
           },
         },
       });
@@ -2458,6 +2472,50 @@ describe('Windows BLE pairing failure classification', () => {
         success: false,
         error: { errorCode: HardwareErrorCode.BleCharacteristicNotFound },
       });
+    } finally {
+      await sdk.disposeNobleBleSupport();
+    }
+  });
+
+  test('preserves writeRejected on Windows one-shot write pairing rejection', async () => {
+    const {
+      sdk,
+      peripheral,
+      notifyCharacteristic,
+      writeCharacteristic,
+      connect,
+      subscribe,
+      write,
+    } = await setupWindowsNobleBle();
+
+    try {
+      await expect(connect(undefined, peripheral.id)).resolves.toBeUndefined();
+      await expect(subscribe(undefined, peripheral.id)).resolves.toBeUndefined();
+      peripheral.disconnect.mockClear();
+      notifyCharacteristic.unsubscribe.mockClear();
+
+      writeCharacteristic.write.mockImplementationOnce((_buf, _withoutResp, cb) =>
+        cb(new Error('GATT operation failed, status: 3'))
+      );
+
+      await expect(
+        write(undefined, peripheral.id, 'aabb', { pacingDelayMs: 0, oneShot: true })
+      ).resolves.toMatchObject({
+        type: 'NobleBleIpcError',
+        success: false,
+        error: {
+          errorCode: HardwareErrorCode.BleDeviceBondError,
+          params: {
+            phase: 'pairing',
+            platform: 'win32',
+            stage: 'write',
+            reason: 'pairing_failed',
+            writeRejected: true,
+          },
+        },
+      });
+      expect(notifyCharacteristic.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(peripheral.disconnect).toHaveBeenCalledTimes(1);
     } finally {
       await sdk.disposeNobleBleSupport();
     }

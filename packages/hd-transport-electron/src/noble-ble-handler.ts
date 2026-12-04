@@ -656,6 +656,9 @@ function createWindowsPairingError(
     platform: 'win32',
     stage,
     reason,
+    // Native write rejections leave the peripheral untouched; ElectronBleTransport
+    // relies on writeRejected to keep Protocol V1 wake retry eligibility intact.
+    ...(stage === 'write' ? { writeRejected: true } : {}),
     ...(nativeErrorMessage ? { nativeErrorMessage } : {}),
   });
 }
@@ -2452,7 +2455,6 @@ const DIRECT_CONNECT_TIMEOUT_MS = 2000;
 // Floor after a timeout: do not pay the probe on every attempt.
 const DIRECT_CONNECT_COOLDOWN_MS = 15_000;
 type PendingDirectNativeConnection = {
-  cancelNative: () => void;
   abort: (error: unknown) => void;
 };
 const pendingDirectNativeConnections = new Map<string, PendingDirectNativeConnection>();
@@ -2533,7 +2535,6 @@ async function tryDirectConnectById(deviceId: string): Promise<Peripheral | unde
       }
     );
     pendingDirectNativeConnections.set(deviceId, {
-      cancelNative: () => cancelNativeConnect(deviceId),
       abort: error => {
         nativeRequest.cancel(error instanceof Error ? error : createPairingCanceledError());
       },
@@ -3206,28 +3207,12 @@ export function setupNobleBleHandlers(webContents: WebContents): void {
           pairingCanceledDevices.add(deviceId);
           clearIdleDisconnect(deviceId);
           const pairingCanceled = createPairingCanceledError();
+          // Both abort() and cancel() invoke trackNativeConnection's cancel
+          // hook, which calls cancelNativeConnect() once with error handling.
           const pendingDirect = pendingDirectNativeConnections.get(deviceId);
           pendingDirect?.abort(pairingCanceled);
-          try {
-            pendingDirect?.cancelNative();
-          } catch (error) {
-            logger?.debug('[NobleBLE] Direct connect cancellation failed', {
-              deviceId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
           const pendingConnection = connectingDevices.get(deviceId);
           pendingConnection?.cancel(pairingCanceled);
-          if (typeof pendingConnection?.peripheral.cancelConnect === 'function') {
-            try {
-              pendingConnection.peripheral.cancelConnect();
-            } catch (error) {
-              logger?.debug('[NobleBLE] Native connect cancellation failed', {
-                deviceId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            }
-          }
           // A fired keep-alive teardown must settle before this one touches the
           // same native link.
           await awaitIdleDisconnect(deviceId);

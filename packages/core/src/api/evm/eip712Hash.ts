@@ -241,6 +241,17 @@ const encodeValue = (
   fieldName: string,
   metamaskV4Compat: boolean
 ): Uint8Array => {
+  if (types[typeName]) {
+    if (value === undefined || value === null) {
+      if (metamaskV4Compat) {
+        // MetaMask V4 encodes null/missing custom structs as a 32-byte zero hash.
+        return new Uint8Array(WORD_BYTE_LENGTH);
+      }
+      return invalidTypedData(`${fieldName} is missing from the EIP-712 message`);
+    }
+    return hashStruct(typeName, value, types, metamaskV4Compat);
+  }
+
   if (value === undefined || value === null) {
     return invalidTypedData(`${fieldName} is missing from the EIP-712 message`);
   }
@@ -284,10 +295,6 @@ const encodeValue = (
       return keccak_256(new Uint8Array(value));
     }
     return keccak_256(toHexBytes(value, fieldName));
-  }
-
-  if (types[typeName]) {
-    return hashStruct(typeName, value, types, metamaskV4Compat);
   }
 
   return encodePrimitive(typeName, value, fieldName);

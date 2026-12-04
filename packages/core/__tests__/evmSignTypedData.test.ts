@@ -27,7 +27,11 @@ jest.mock('../src/device/Device', () => ({
 
 function createMethod(
   data: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>,
-  metamaskV4Compat = true
+  metamaskV4Compat = true,
+  hashes: { domainHash?: string; messageHash?: string } = {
+    domainHash: '0xabcd',
+    messageHash: '0x1234',
+  }
 ): EVMSignTypedData {
   const method = new EVMSignTypedData({
     id: 1,
@@ -36,8 +40,8 @@ function createMethod(
       path: "m/44'/60'/0'/0/0",
       metamaskV4Compat,
       data,
-      domainHash: '0xabcd',
-      messageHash: '0x1234',
+      ...(hashes.domainHash !== undefined ? { domainHash: hashes.domainHash } : {}),
+      ...(hashes.messageHash !== undefined ? { messageHash: hashes.messageHash } : {}),
     },
   });
   method.device = {
@@ -51,9 +55,10 @@ function createRunnableMethod(
   data: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>,
   deviceType: EDeviceType,
   typedCall: jest.Mock,
-  firmwareVersion = '4.2.0'
+  firmwareVersion = '4.2.0',
+  hashes: { domainHash?: string; messageHash?: string } = {}
 ): EVMSignTypedData {
-  const method = createMethod(data);
+  const method = createMethod(data, true, hashes);
   method.device = {
     features: {},
     commands: { typedCall },
@@ -1058,5 +1063,89 @@ describe('EVMSignTypedData — OneKey Pro typed-hash fallback', () => {
     expect(result).toEqual(signatureMessage);
     expect(typedCall).toHaveBeenCalledTimes(1);
     expect(typedCall.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
+  });
+
+  it('recomputes hashes for oversized non-legacy Pro payload even when caller passed dummy hashes', async () => {
+    const data = buildLongStringData(2048);
+    const typedCall = jest.fn().mockResolvedValueOnce({
+      type: 'EthereumTypedDataSignatureOneKey',
+      message: signatureMessage,
+    });
+    const method = createRunnableMethod(data, EDeviceType.Pro, typedCall, '4.21.0', {
+      domainHash: '0xabcd',
+      messageHash: '0x1234',
+    });
+    const expectedHashes = getEIP712Hashes(data);
+
+    await expect(method.run()).resolves.toEqual(signatureMessage);
+    expect(typedCall).toHaveBeenCalledWith(
+      'EthereumSignTypedHashOneKey',
+      'EthereumTypedDataSignatureOneKey',
+      expect.objectContaining({
+        domain_separator_hash: formatAnyHex(expectedHashes.domainHash),
+        message_hash: formatAnyHex(expectedHashes.messageHash),
+      })
+    );
+  });
+
+  it('preserves caller-supplied hashes for legacy blind-sign routes (oversized message.data)', async () => {
+    const data = buildLongStringData(1537);
+    data.types.SpotTerms = [{ name: 'data', type: 'bytes' }];
+    data.message = { data: `0x${'ab'.repeat(1537)}` };
+    const suppliedDomainHash = '11'.repeat(32);
+    const suppliedMessageHash = '22'.repeat(32);
+    const typedCall = jest.fn().mockResolvedValueOnce({
+      type: 'EthereumTypedDataSignatureOneKey',
+      message: signatureMessage,
+    });
+    const method = createRunnableMethod(data, EDeviceType.Pro, typedCall, '4.21.0', {
+      domainHash: `0x${suppliedDomainHash}`,
+      messageHash: `0x${suppliedMessageHash}`,
+    });
+
+    await expect(method.run()).resolves.toEqual(signatureMessage);
+    expect(typedCall).toHaveBeenCalledWith(
+      'EthereumSignTypedHashOneKey',
+      'EthereumTypedDataSignatureOneKey',
+      expect.objectContaining({
+        domain_separator_hash: suppliedDomainHash,
+        message_hash: suppliedMessageHash,
+      })
+    );
+  });
+
+  it('signs oversized Pro V4 payload containing a nullable struct field', async () => {
+    const data = {
+      types: {
+        EIP712Domain: [{ name: 'name', type: 'string' }],
+        Attachment: [{ name: 'note', type: 'string' }],
+        Order: [
+          { name: 'terms', type: 'string' },
+          { name: 'attachment', type: 'Attachment' },
+        ],
+      },
+      primaryType: 'Order',
+      domain: { name: 'OneKey' },
+      message: {
+        terms: 'a'.repeat(1600),
+        attachment: null,
+      },
+    } as unknown as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+    const typedCall = jest.fn().mockResolvedValueOnce({
+      type: 'EthereumTypedDataSignatureOneKey',
+      message: signatureMessage,
+    });
+    const method = createRunnableMethod(data, EDeviceType.Pro, typedCall, '4.21.0');
+    const expectedHashes = getEIP712Hashes(data, true);
+
+    await expect(method.run()).resolves.toEqual(signatureMessage);
+    expect(typedCall).toHaveBeenCalledWith(
+      'EthereumSignTypedHashOneKey',
+      'EthereumTypedDataSignatureOneKey',
+      expect.objectContaining({
+        domain_separator_hash: formatAnyHex(expectedHashes.domainHash),
+        message_hash: formatAnyHex(expectedHashes.messageHash),
+      })
+    );
   });
 });

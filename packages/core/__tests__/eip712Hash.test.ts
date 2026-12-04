@@ -125,3 +125,37 @@ describe('getEIP712Hashes — fixed-width bytesN', () => {
     expect(upper).toEqual(lower);
   });
 });
+
+describe('getEIP712Hashes — MetaMask V4 nullable structs', () => {
+  const nullableStructPayload = {
+    types: {
+      EIP712Domain: [{ name: 'name', type: 'string' }],
+      Attachment: [{ name: 'note', type: 'string' }],
+      Order: [
+        { name: 'terms', type: 'string' },
+        { name: 'attachment', type: 'Attachment' },
+        { name: 'extras', type: 'Attachment[]' },
+      ],
+    },
+    primaryType: 'Order',
+    domain: { name: 'OneKey' },
+    message: {
+      terms: 'a'.repeat(1600),
+      attachment: null,
+      extras: [null, { note: 'ok' }],
+    },
+  } as unknown as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+
+  it('encodes null structs as 32 zero bytes in MetaMask V4 mode (matches eth-sig-util)', () => {
+    expect(getEIP712Hashes(nullableStructPayload, true)).toEqual({
+      domainHash: '0x371d0f0ec5553b2bfa9c79b002b78575952077b94db9597b9a00ebfd0b41cbc9',
+      messageHash: '0x9335bafb36912ae695b60d7c3070151aae0af7d013a8a094d65b9e7a39decbac',
+    });
+  });
+
+  it('still rejects null structs when metamaskV4Compat is false', () => {
+    expect(() => getEIP712Hashes(nullableStructPayload, false)).toThrow(
+      'attachment is missing from the EIP-712 message'
+    );
+  });
+});

@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+
 import { runBleCallbackOperation, softRefreshSubscription } from '../ble-ops';
 
 import type { Characteristic } from '@stoprocent/noble';
