@@ -299,16 +299,15 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       expect(Array.from(secretC)).toEqual(Array.from(SECRET_10_B));
     });
 
-    it('re-queries live capacity when firmware sets next_unknown = true', async () => {
+    it('returns confirmed receipt immediately and reserves the uncertain slot when firmware sets next_unknown = true', async () => {
       let countCalls = 0;
       const { device } = createMockPro2Device({
         typedCallImpl: type => {
           if (type === 'TotpCountGet') {
             countCalls += 1;
-            // Preflight sees 10; post-import live count shows 12 because the uncertain 2nd record committed.
             return {
               type: 'TotpCount',
-              message: { total: countCalls === 1 ? 10 : 12, capacity: 50 },
+              message: { total: 10, capacity: 50 },
             };
           }
           if (type === 'TotpImport') {
@@ -340,57 +339,8 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       method.init();
 
       const res = await method.run();
-      expect(countCalls).toBe(2);
-      expect(res).toEqual({
-        importedCount: 1,
-        nextUnknown: true,
-        usedCount: 12,
-        maxCount: 50,
-        batchId: 1,
-      });
-    });
-
-    it('conservatively counts the uncertain slot when next_unknown = true and follow-up TotpCountGet fails', async () => {
-      let countCalls = 0;
-      const { device } = createMockPro2Device({
-        typedCallImpl: type => {
-          if (type === 'TotpCountGet') {
-            countCalls += 1;
-            if (countCalls === 1) {
-              return { type: 'TotpCount', message: { total: 10, capacity: 50 } };
-            }
-            throw new Error('Link lost after partial commit');
-          }
-          if (type === 'TotpImport') {
-            return {
-              type: 'TotpImportResult',
-              message: {
-                imported_count: 1,
-                next_unknown: true,
-              },
-            };
-          }
-          throw new Error(`Unexpected: ${type}`);
-        },
-      });
-
-      const method = new DeviceTotpImport({
-        id: 401,
-        type: 'call',
-        payload: {
-          method: 'deviceTotpImport',
-          connectId: 'pro2-connect-id',
-          accounts: [
-            { issuer: 'A', account: '1@example.com', secret: SECRET_HEX_10 },
-            { issuer: 'B', account: '2@example.com', secret: SECRET_HEX_10_ALT },
-          ],
-        },
-      });
-      method.device = device as any;
-      method.init();
-
-      const res = await method.run();
-      expect(countCalls).toBe(2);
+      // Must NOT issue a second TotpCountGet after receiving the final TotpImportResult.
+      expect(countCalls).toBe(1);
       expect(res).toEqual({
         importedCount: 1,
         nextUnknown: true,
