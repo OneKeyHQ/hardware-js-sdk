@@ -16,3 +16,7 @@ enum DeviceSettingsPage {
 message ViewVerifyPage {
   optional string multisig_policy = 10;
 }
+
+enum DeviceType {
+  CLASSIC2 = 0x09;
+}
