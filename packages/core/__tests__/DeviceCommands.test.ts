@@ -223,6 +223,100 @@ describe('DeviceCommands failure mapping', () => {
     expect(JSON.stringify(log.messages)).not.toContain('secret-wallet-address');
   });
 
+  it('redacts TOTP secrets, account labels, and issuers from DeviceCommands logs on import, export, and errors', async () => {
+    const commands = createCommands();
+    const log = getLogger(LoggerNames.DeviceCommands);
+    const coreLog = getLogger(LoggerNames.Core);
+    log.messages.length = 0;
+    coreLog.messages.length = 0;
+    commands.mainId = 'main-id';
+    commands.transport = {
+      call: jest
+        .fn()
+        .mockResolvedValueOnce({
+          type: 'TotpImportResult',
+          message: {
+            imported_count: 1,
+            next_unknown: false,
+          },
+        })
+        .mockResolvedValueOnce({
+          type: 'TotpExportResult',
+          message: {
+            total: 1,
+            records: [
+              {
+                secret: 'deadbeef001122334455',
+                issuer: 'PrivateCorpSSO',
+                account: 'ceo@privatecorp.example',
+                algorithm: 'TotpAlgorithm_Sha1',
+                digits: 6,
+                period_seconds: 30,
+              },
+            ],
+          },
+        })
+        .mockRejectedValueOnce(
+          Object.assign(new Error('transport error'), {
+            response: {
+              data: {
+                secret: 'cafebabe998877665544',
+                issuer: 'SecretIssuerErr',
+                account: 'err-user@privatecorp.example',
+              },
+            },
+          })
+        ),
+    } as any;
+
+    await expect(
+      commands._commonCall('TotpImport', {
+        batch_id: 1,
+        offset: 0,
+        total: 1,
+        records: [
+          {
+            secret: '112233445566778899aa',
+            issuer: 'ImportIssuerSecret',
+            account: 'import-alice@privatecorp.example',
+            algorithm: 1,
+            digits: 6,
+            period_seconds: 30,
+          },
+        ],
+      })
+    ).resolves.toMatchObject({ type: 'TotpImportResult' });
+
+    await expect(
+      commands._commonCall('TotpExport', {
+        batch_id: 2,
+        offset: 0,
+      })
+    ).resolves.toMatchObject({ type: 'TotpExportResult' });
+
+    await expect(
+      commands._commonCall('TotpExport', {
+        batch_id: 3,
+        offset: 0,
+      })
+    ).rejects.toThrow('transport error');
+
+    const serializedLogs = JSON.stringify([...log.messages, ...coreLog.messages]);
+    for (const sensitive of [
+      '112233445566778899aa',
+      'ImportIssuerSecret',
+      'import-alice@privatecorp.example',
+      'deadbeef001122334455',
+      'PrivateCorpSSO',
+      'ceo@privatecorp.example',
+      'cafebabe998877665544',
+      'SecretIssuerErr',
+      'err-user@privatecorp.example',
+    ]) {
+      expect(serializedLogs).not.toContain(sensitive);
+    }
+  });
+
   it('logs the sanitized DeviceInfo response payload', async () => {
     const commands = createCommands();
     const log = getLogger(LoggerNames.DeviceCommands);

@@ -6,7 +6,13 @@ import DeviceTimeSync from '../src/api/protocol-v2/DeviceTimeSync';
 import DeviceTotpExport from '../src/api/protocol-v2/DeviceTotpExport';
 import DeviceTotpGetStatus from '../src/api/protocol-v2/DeviceTotpGetStatus';
 import DeviceTotpImport from '../src/api/protocol-v2/DeviceTotpImport';
-import { TOTP_ERROR_SUBCODE, TOTP_WIRE_IDS } from '../src/api/protocol-v2/totpHelpers';
+import {
+  TOTP_ERROR_SUBCODE,
+  TOTP_WIRE_IDS,
+  allocateTotpBatchId,
+  normalizeImportAccounts,
+  utf8ByteLength,
+} from '../src/api/protocol-v2/totpHelpers';
 import { getLogBlockLabel, getSafeLogPayload } from '../src/events/logBlockEvent';
 import { inject } from '../src/inject';
 
@@ -158,6 +164,18 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       });
     });
 
+    it('enables auto Protocol V2 UI coordination so cancelled pre-unlock PIN prompts dismiss cleanly', () => {
+      const method = new DeviceTotpGetStatus({
+        id: 201,
+        type: 'call',
+        payload: { method: 'deviceTotpGetStatus', connectId: 'pro2-connect-id' },
+      });
+      method.init();
+
+      expect(method.protocolV2UiMode).toBe('auto');
+      expect(method.protocolV2UiInteraction).toBeUndefined();
+    });
+
     it('rejects unsupported firmware missing TotpCountGet (61800)', async () => {
       const { device } = createMockPro2Device({ supportedMessages: [60200, 60201] });
       const method = new DeviceTotpGetStatus({
@@ -281,11 +299,17 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       expect(Array.from(secretC)).toEqual(Array.from(SECRET_10_B));
     });
 
-    it('surfaces partial commit outcome when firmware sets next_unknown = true', async () => {
+    it('re-queries live capacity when firmware sets next_unknown = true', async () => {
+      let countCalls = 0;
       const { device } = createMockPro2Device({
         typedCallImpl: type => {
           if (type === 'TotpCountGet') {
-            return { type: 'TotpCount', message: { total: 10, capacity: 50 } };
+            countCalls += 1;
+            // Preflight sees 10; post-import live count shows 12 because the uncertain 2nd record committed.
+            return {
+              type: 'TotpCount',
+              message: { total: countCalls === 1 ? 10 : 12, capacity: 50 },
+            };
           }
           if (type === 'TotpImport') {
             return {
@@ -316,10 +340,61 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       method.init();
 
       const res = await method.run();
+      expect(countCalls).toBe(2);
       expect(res).toEqual({
         importedCount: 1,
         nextUnknown: true,
-        usedCount: 11,
+        usedCount: 12,
+        maxCount: 50,
+        batchId: 1,
+      });
+    });
+
+    it('conservatively counts the uncertain slot when next_unknown = true and follow-up TotpCountGet fails', async () => {
+      let countCalls = 0;
+      const { device } = createMockPro2Device({
+        typedCallImpl: type => {
+          if (type === 'TotpCountGet') {
+            countCalls += 1;
+            if (countCalls === 1) {
+              return { type: 'TotpCount', message: { total: 10, capacity: 50 } };
+            }
+            throw new Error('Link lost after partial commit');
+          }
+          if (type === 'TotpImport') {
+            return {
+              type: 'TotpImportResult',
+              message: {
+                imported_count: 1,
+                next_unknown: true,
+              },
+            };
+          }
+          throw new Error(`Unexpected: ${type}`);
+        },
+      });
+
+      const method = new DeviceTotpImport({
+        id: 401,
+        type: 'call',
+        payload: {
+          method: 'deviceTotpImport',
+          connectId: 'pro2-connect-id',
+          accounts: [
+            { issuer: 'A', account: '1@example.com', secret: SECRET_HEX_10 },
+            { issuer: 'B', account: '2@example.com', secret: SECRET_HEX_10_ALT },
+          ],
+        },
+      });
+      method.device = device as any;
+      method.init();
+
+      const res = await method.run();
+      expect(countCalls).toBe(2);
+      expect(res).toEqual({
+        importedCount: 1,
+        nextUnknown: true,
+        usedCount: 12,
         maxCount: 50,
         batchId: 1,
       });
@@ -424,6 +499,57 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         },
       });
       expect(() => emptyAccountMethod.init()).toThrow('must be a non-empty UTF-8 string');
+    });
+
+    it('validates UTF-8 label byte length without global TextEncoder or Buffer (Hermes fallback)', () => {
+      const origTextEncoder = globalThis.TextEncoder;
+      const origBuffer = globalThis.Buffer;
+      try {
+        (globalThis as any).TextEncoder = undefined;
+        (globalThis as any).Buffer = undefined;
+
+        expect(utf8ByteLength('alice@example.com')).toBe(17);
+        expect(utf8ByteLength('café')).toBe(5);
+        expect(utf8ByteLength('测试账户')).toBe(12);
+        expect(utf8ByteLength('🔐')).toBe(4);
+        expect(utf8ByteLength('\ud800')).toBe(3);
+
+        const normalized = normalizeImportAccounts([
+          { issuer: '测试Issuer🔐', account: 'café@example.com', secret: SECRET_HEX_10 },
+        ]);
+        expect(normalized).toHaveLength(1);
+        expect(normalized[0].issuer).toBe('测试Issuer🔐');
+
+        // 43 * 3 = 129 UTF-8 bytes > 128-byte limit.
+        expect(() =>
+          normalizeImportAccounts([
+            { issuer: 'Ok', account: '测'.repeat(43), secret: SECRET_HEX_10 },
+          ])
+        ).toThrow('exceeds 128 bytes');
+      } finally {
+        (globalThis as any).TextEncoder = origTextEncoder;
+        (globalThis as any).Buffer = origBuffer;
+      }
+    });
+
+    it('keeps batch_id strictly monotonic across recreated Device instances for the same physical device', () => {
+      const uniquePath = `usb://pro2-recreate-${Date.now()}`;
+      const uniqueDeviceId = `device-id-recreate-${Date.now()}`;
+      const deviceA = {
+        originalDescriptor: { path: uniquePath },
+        getCurrentDeviceId: () => uniqueDeviceId,
+      } as any;
+      const deviceB = {
+        originalDescriptor: { path: uniquePath },
+        getCurrentDeviceId: () => uniqueDeviceId,
+      } as any;
+      const deviceC = {
+        originalDescriptor: { path: uniquePath },
+      } as any;
+
+      expect(allocateTotpBatchId(deviceA)).toBe(1);
+      expect(allocateTotpBatchId(deviceB)).toBe(2);
+      expect(allocateTotpBatchId(deviceC)).toBe(3);
     });
 
     it('enforces main PIN upgrade when device is currently unlocked via attach-to-PIN', async () => {

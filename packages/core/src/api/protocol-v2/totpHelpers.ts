@@ -136,19 +136,56 @@ export type DeviceTimeGetResult = {
   hasSynced: boolean;
 };
 
-// Strictly increasing uint32 batch_id sequence per live Device connection instance.
-// Shared across TotpImport and TotpExport; never wraps or reuses IDs on the same link.
-const deviceBatchIdCursor = new WeakMap<Device, number>();
+// Strictly increasing uint32 batch_id sequence per physical device / transport path.
+// Shared across TotpImport and TotpExport and persisted across Device instance recreation
+// (e.g. initSession: true while Node USB preserves firmware's connection generation).
+const deviceBatchIdByIdentity = new Map<string, number>();
+const deviceBatchIdByInstance = new WeakMap<Device, number>();
+
+function getTotpBatchDeviceKeys(device: Device): string[] {
+  const keys: string[] = [];
+  const serialNo =
+    typeof device.getCurrentSerialNo === 'function' ? device.getCurrentSerialNo() : undefined;
+  const deviceId =
+    typeof device.getCurrentDeviceId === 'function' ? device.getCurrentDeviceId() : undefined;
+  const descriptorPath = device.originalDescriptor?.path;
+  const descriptorId = device.originalDescriptor?.id;
+  const { mainId } = device;
+
+  if (typeof serialNo === 'string' && serialNo.length > 0) keys.push(`serial:${serialNo}`);
+  if (typeof deviceId === 'string' && deviceId.length > 0) keys.push(`device:${deviceId}`);
+  if (typeof descriptorPath === 'string' && descriptorPath.length > 0) {
+    keys.push(`path:${descriptorPath}`);
+  }
+  if (typeof descriptorId === 'string' && descriptorId.length > 0) {
+    keys.push(`id:${descriptorId}`);
+  }
+  if (typeof mainId === 'string' && mainId.length > 0) {
+    keys.push(`main:${mainId}`);
+  }
+  return keys;
+}
 
 export function allocateTotpBatchId(device: Device): number {
-  const next = (deviceBatchIdCursor.get(device) ?? 0) + 1;
+  const keys = getTotpBatchDeviceKeys(device);
+  let prev = deviceBatchIdByInstance.get(device) ?? 0;
+  for (const key of keys) {
+    const existing = deviceBatchIdByIdentity.get(key) ?? 0;
+    if (existing > prev) {
+      prev = existing;
+    }
+  }
+  const next = prev + 1;
   if (!Number.isInteger(next) || next <= 0 || next > 0xffffffff) {
     throw ERRORS.TypedError(
       HardwareErrorCode.RuntimeError,
       'TOTP batch_id sequence exhausted; reconnect the device before retrying.'
     );
   }
-  deviceBatchIdCursor.set(device, next);
+  deviceBatchIdByInstance.set(device, next);
+  for (const key of keys) {
+    deviceBatchIdByIdentity.set(key, next);
+  }
   return next;
 }
 
@@ -177,11 +214,34 @@ export function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
-function utf8ByteLength(value: string): number {
-  if (typeof TextEncoder !== 'undefined') {
+export function utf8ByteLength(value: string): number {
+  if (typeof TextEncoder === 'function') {
     return new TextEncoder().encode(value).length;
   }
-  return Buffer.byteLength(value, 'utf8');
+  if (typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function') {
+    return Buffer.byteLength(value, 'utf8');
+  }
+  // Pure JS UTF-16 -> UTF-8 byte-length fallback for unpolyfilled Hermes runtimes.
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 function hasControlChars(value: string): boolean {

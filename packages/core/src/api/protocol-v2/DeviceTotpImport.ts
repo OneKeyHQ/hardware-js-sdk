@@ -140,11 +140,34 @@ export default class DeviceTotpImport extends BaseMethod<DeviceTotpImportParams>
               'Invalid final TotpImportResult acknowledgement from device.'
             );
           }
+          let finalUsedCount = Math.min(maxCount, usedCount + importedCount);
+          let finalMaxCount = maxCount;
+          if (nextUnknown) {
+            // When next_unknown is true, the (importedCount + 1)-th record may have
+            // already committed on SE before the response failed. Re-query live capacity;
+            // if the follow-up query fails, conservatively include the uncertain slot so
+            // callers never overestimate remaining capacity.
+            try {
+              const { message: refreshedCount } = await this.device.commands.typedCall(
+                'TotpCountGet',
+                'TotpCount',
+                {},
+                { timeoutMs: TOTP_SILENT_SYNC_TIMEOUT_MS }
+              );
+              finalMaxCount = normalizeTotpMaxCount(refreshedCount.capacity ?? maxCount);
+              finalUsedCount = Math.min(
+                finalMaxCount,
+                Math.max(finalUsedCount, refreshedCount.total ?? 0)
+              );
+            } catch {
+              finalUsedCount = Math.min(maxCount, usedCount + importedCount + 1);
+            }
+          }
           return {
             importedCount,
             nextUnknown,
-            usedCount: Math.min(maxCount, usedCount + importedCount),
-            maxCount,
+            usedCount: finalUsedCount,
+            maxCount: finalMaxCount,
             batchId,
           };
         }

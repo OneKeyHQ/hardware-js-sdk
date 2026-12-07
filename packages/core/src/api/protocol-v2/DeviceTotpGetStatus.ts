@@ -22,7 +22,7 @@ export default class DeviceTotpGetStatus extends BaseMethod<DeviceTotpGetStatusP
     this.useDevicePassphraseState = false;
     this.skipForceUpdateCheck = true;
     this.protocolV2PreUnlockPinType = DeviceSessionPinType.Main;
-    this.protocolV2UiMode = 'none';
+    this.protocolV2UiMode = 'auto';
     this.params = {
       timeoutMs: normalizeTimeoutMs(this.payload?.timeoutMs, TOTP_SILENT_SYNC_TIMEOUT_MS),
     };
