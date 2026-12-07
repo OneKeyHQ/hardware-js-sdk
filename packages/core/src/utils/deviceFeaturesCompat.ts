@@ -72,6 +72,8 @@ export const resolveDeviceType = (features?: DeviceFeaturesInput): IDeviceType =
       return EDeviceType.Pro2;
     case 'NEO':
       return EDeviceType.Neo;
+    case 'CLASSIC2':
+      return EDeviceType.Classic2;
     case 'PURE':
       return EDeviceType.ClassicPure;
     default:
@@ -83,6 +85,9 @@ export const resolveDeviceType = (features?: DeviceFeaturesInput): IDeviceType =
   }
   if (compatible.model?.toString().toLowerCase() === EDeviceType.Neo) {
     return EDeviceType.Neo;
+  }
+  if (compatible.model?.toString().toLowerCase() === EDeviceType.Classic2) {
+    return EDeviceType.Classic2;
   }
 
   const serialNo = resolveDeviceSerialNo(features);

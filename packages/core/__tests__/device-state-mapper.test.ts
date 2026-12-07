@@ -207,6 +207,20 @@ describe('DeviceStateMapper', () => {
     });
   });
 
+  test('maps the Protocol V2 Classic2 device type without treating it as Pro2', () => {
+    const patch = mapProtocolV2DeviceInfoToState({
+      hw: { Device_type: DeviceType.CLASSIC2, serial_no: 'C2-SERIAL-1' },
+      coprocessor: { bt_adv_name: 'Classic2 E991' },
+    });
+
+    expect(patch.identity).toMatchObject({
+      deviceType: EDeviceType.Classic2,
+      model: 'classic2',
+      serialNo: 'C2-SERIAL-1',
+      bleName: 'Classic2 E991',
+    });
+  });
+
   test('removes a truncated Find My suffix from the Protocol V2 BLE name', () => {
     const patch = mapProtocolV2DeviceInfoToState({
       hw: { Device_type: DeviceType.PRO2, serial_no: 'SERIAL-1' },

@@ -7,6 +7,7 @@ import {
   isLegacyProtocolV1BleName,
   isOnekeyBluetoothDevice,
   isOnekeyDevice,
+  isPro2FamilyBleName,
   isPro2FindMyAdvertisementName,
   isSameOnekeyBleName,
   matchesKnownBleUuid,
@@ -25,6 +26,11 @@ describe('hardware device identity filters', () => {
     expect(isOnekeyDevice('OneKeyPro2A1B2')).toBe(true);
     expect(isOnekeyDevice('OneKey Pro 2 A1B2')).toBe(true);
     expect(isOnekeyDevice('Neo22D8')).toBe(true);
+    expect(isOnekeyDevice('Classic2 E991')).toBe(true);
+    expect(isOnekeyDevice('Classic 2 E991')).toBe(true);
+    expect(isOnekeyDevice('Classic2E991')).toBe(true);
+    expect(isOnekeyDevice('OneKey Classic2 E991')).toBe(true);
+    expect(isOnekeyDevice('OneKey Classic 2 E991')).toBe(true);
     expect(isOnekeyDevice('K1234')).toBe(true);
     expect(isOnekeyDevice('S8')).toBe(true);
   });
@@ -312,6 +318,12 @@ describe('legacy Protocol V1 BLE advertisement names', () => {
     'Pro2 22D8 - Find My',
     'Neo 1CC4',
     'Neo Test',
+    'Classic2 E991',
+    'Classic 2 E991',
+    'Classic2E991',
+    'OneKey Classic2',
+    'OneKey Classic2 E991',
+    'OneKey Classic 2 E991',
     'OneKey',
     'Unknown BLE Device',
     'Trezor Safe 7',
@@ -321,5 +333,16 @@ describe('legacy Protocol V1 BLE advertisement names', () => {
     undefined,
   ])('does not classify %s as legacy Protocol V1', name => {
     expect(isLegacyProtocolV1BleName(name)).toBe(false);
+  });
+
+  it.each([
+    'Classic2 E991',
+    'Classic 2 E991',
+    'Classic2E991',
+    'OneKey Classic2',
+    'OneKey Classic2 E991',
+    'OneKey Classic 2 E991',
+  ])('identifies %s as Protocol V2 family BLE name', name => {
+    expect(isPro2FamilyBleName(name)).toBe(true);
   });
 });

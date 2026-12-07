@@ -99,6 +99,9 @@ export default class DataManager {
     [EDeviceType.Neo]: {
       'firmware-v1': [],
     },
+    [EDeviceType.Classic2]: {
+      'firmware-v1': [],
+    },
     [EDeviceType.ClassicPure]: {
       firmware: [],
       ble: [],
@@ -120,6 +123,8 @@ export default class DataManager {
   static protocolV2ResourcesConfigError: Error | undefined;
 
   private static protocolV2NeoResourcesConfigError: Error | undefined;
+
+  private static protocolV2Classic2ResourcesConfigError: Error | undefined;
 
   static getFirmwareStatus = (
     features: Features,
@@ -443,6 +448,7 @@ export default class DataManager {
     this.settings = settings;
     this.protocolV2ResourcesConfigError = undefined;
     this.protocolV2NeoResourcesConfigError = undefined;
+    this.protocolV2Classic2ResourcesConfigError = undefined;
     const manifestMode =
       settings.firmwareManifestMode ?? (settings.fetchConfig ? 'sdk-managed' : undefined);
     if (settings.preloadedConfig) {
@@ -531,6 +537,10 @@ export default class DataManager {
       this.protocolV2NeoResourcesConfigError = error;
       Log.warn('[DataConfig] Ignoring invalid Neo release resources config:', error);
     });
+    const classic2Config = this.enrichProtocolV2FirmwareReleaseInfo(data.classic2, error => {
+      this.protocolV2Classic2ResourcesConfigError = error;
+      Log.warn('[DataConfig] Ignoring invalid Classic2 release resources config:', error);
+    });
     this.deviceMap = {
       [EDeviceType.Classic]: this.enrichFirmwareReleaseInfo(data.classic),
       [EDeviceType.Classic1s]: this.enrichFirmwareReleaseInfo(data.classic1s),
@@ -540,6 +550,7 @@ export default class DataManager {
       [EDeviceType.Pro]: this.enrichFirmwareReleaseInfo(data.pro),
       [EDeviceType.Pro2]: pro2Config,
       [EDeviceType.Neo]: neoConfig,
+      [EDeviceType.Classic2]: classic2Config,
     };
     this.assets = {
       bridge: data.bridge,
@@ -569,15 +580,28 @@ export default class DataManager {
     }
   }
 
+  private static getProtocolV2ResourcesConfigError(
+    resourceDeviceType: EDeviceType.Pro2 | EDeviceType.Neo | EDeviceType.Classic2
+  ) {
+    if (resourceDeviceType === EDeviceType.Pro2) return this.protocolV2ResourcesConfigError;
+    if (resourceDeviceType === EDeviceType.Neo) return this.protocolV2NeoResourcesConfigError;
+    return this.protocolV2Classic2ResourcesConfigError;
+  }
+
   /** Force a fresh remote config before an update is allowed to mutate the device. */
   static async forceReloadData({
     requireResources = false,
     resourceDeviceType = EDeviceType.Pro2,
   }: {
     requireResources?: boolean;
-    resourceDeviceType?: EDeviceType.Pro2 | EDeviceType.Neo;
+    resourceDeviceType?: EDeviceType.Pro2 | EDeviceType.Neo | EDeviceType.Classic2;
   } = {}): Promise<void> {
-    const resourceDeviceName = resourceDeviceType === EDeviceType.Pro2 ? 'Pro2' : 'Neo';
+    let resourceDeviceName = 'Classic2';
+    if (resourceDeviceType === EDeviceType.Pro2) {
+      resourceDeviceName = 'Pro2';
+    } else if (resourceDeviceType === EDeviceType.Neo) {
+      resourceDeviceName = 'Neo';
+    }
     if (!this.settings) {
       throw new Error('Remote config settings are not initialized');
     }
@@ -585,10 +609,7 @@ export default class DataManager {
       this.lastCheckTimestamp > 0 &&
       getTimeStamp() - this.lastCheckTimestamp <= FIRMWARE_UPDATE_CONFIG_FRESHNESS_MS;
     if (hasFreshConfig) {
-      const resourcesConfigError =
-        resourceDeviceType === EDeviceType.Pro2
-          ? this.protocolV2ResourcesConfigError
-          : this.protocolV2NeoResourcesConfigError;
+      const resourcesConfigError = this.getProtocolV2ResourcesConfigError(resourceDeviceType);
       if (requireResources && resourcesConfigError) {
         throw ERRORS.TypedError(
           HardwareErrorCode.FirmwareUpdateDownloadFailed,
@@ -604,10 +625,7 @@ export default class DataManager {
         'Unable to refresh the latest remote config'
       );
     }
-    const resourcesConfigError =
-      resourceDeviceType === EDeviceType.Pro2
-        ? this.protocolV2ResourcesConfigError
-        : this.protocolV2NeoResourcesConfigError;
+    const resourcesConfigError = this.getProtocolV2ResourcesConfigError(resourceDeviceType);
     if (requireResources && resourcesConfigError) {
       throw ERRORS.TypedError(
         HardwareErrorCode.FirmwareUpdateDownloadFailed,

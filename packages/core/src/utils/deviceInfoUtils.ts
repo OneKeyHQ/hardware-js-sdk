@@ -39,6 +39,13 @@ export const getDeviceTypeByBleName = (name?: string): IDeviceType => {
   if (/\bNeo\b/i.test(name) || /^Neo/i.test(name) || /^(?:OneKey)?Neo/i.test(compactName)) {
     return EDeviceType.Neo;
   }
+  if (
+    /\bClassic\s*2\b/i.test(name) ||
+    /^Classic2/i.test(name) ||
+    /^(?:OneKey)?Classic2[a-f0-9]{4}$/i.test(compactName)
+  ) {
+    return EDeviceType.Classic2;
+  }
   if (/\bPro\b/i.test(name) || /^Pro/i.test(name)) return EDeviceType.Pro;
 
   return EDeviceType.Unknown;

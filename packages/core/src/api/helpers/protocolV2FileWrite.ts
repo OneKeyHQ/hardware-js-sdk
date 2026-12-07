@@ -160,7 +160,9 @@ function shouldPipelineAssetFileWrite(options: ProtocolV2FileWriteOptions) {
   const mode = device?.state?.status.mode;
   return Boolean(
     device?.isProtocolV2() &&
-      (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo) &&
+      (deviceType === EDeviceType.Pro2 ||
+        deviceType === EDeviceType.Neo ||
+        deviceType === EDeviceType.Classic2) &&
       (mode === 'normal' || mode === 'notInitialized') &&
       firmwareVersion &&
       semver.valid(firmwareVersion) &&

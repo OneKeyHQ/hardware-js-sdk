@@ -37,7 +37,7 @@ export const PROTOCOL_V2_BOOTLOADER_TARGETS: readonly IProtocolV2FirmwareCompone
 export type ProtocolV2FirmwareReleaseContext = {
   state: Omit<DeviceState, 'identity'> & {
     identity: Omit<DeviceState['identity'], 'deviceType'> & {
-      deviceType: EDeviceType.Pro2 | EDeviceType.Neo;
+      deviceType: EDeviceType.Pro2 | EDeviceType.Neo | EDeviceType.Classic2;
     };
   };
   features: Features;
@@ -61,10 +61,14 @@ export async function loadProtocolV2FirmwareReleaseContext({
       ? ['identity', 'versions', 'verification']
       : ['identity', 'versions'],
   });
-  if (state.identity.deviceType !== 'pro2' && state.identity.deviceType !== 'neo') {
+  if (
+    state.identity.deviceType !== 'pro2' &&
+    state.identity.deviceType !== 'neo' &&
+    state.identity.deviceType !== 'classic2'
+  ) {
     throw ERRORS.TypedError(
       HardwareErrorCode.DeviceNotSupportMethod,
-      `${methodName} requires a Pro2 or Neo device for Protocol V2`
+      `${methodName} requires a Pro2, Neo, or Classic2 device for Protocol V2`
     );
   }
 

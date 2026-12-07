@@ -1,6 +1,15 @@
 import { EDeviceType } from '@onekeyfe/hd-shared';
 import { DeviceType } from '@onekeyfe/hd-transport';
 
+export type ProtocolV2DeviceType = EDeviceType.Pro2 | EDeviceType.Neo | EDeviceType.Classic2;
+
+export const isProtocolV2DeviceType = (
+  deviceType?: EDeviceType | string | null
+): deviceType is ProtocolV2DeviceType =>
+  deviceType === EDeviceType.Pro2 ||
+  deviceType === EDeviceType.Neo ||
+  deviceType === EDeviceType.Classic2;
+
 export const resolveProtocolV2DeviceIdentity = (
   deviceType?: DeviceType | keyof typeof DeviceType | null
 ): { deviceType: EDeviceType; model: string | null } => {
@@ -29,6 +38,9 @@ export const resolveProtocolV2DeviceIdentity = (
     case DeviceType.NEO:
     case 'NEO':
       return { deviceType: EDeviceType.Neo, model: 'neo' };
+    case DeviceType.CLASSIC2:
+    case 'CLASSIC2':
+      return { deviceType: EDeviceType.Classic2, model: 'classic2' };
     default:
       return { deviceType: EDeviceType.Unknown, model: null };
   }

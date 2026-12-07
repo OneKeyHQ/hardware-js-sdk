@@ -13,7 +13,7 @@ export const ONEKEY_WEBUSB_FILTER = [
   { vendorId: 0x1209, productId: 0x53c1 }, // Classic/Classic1s/Mini/Pro/Touch firmware and legacy Pro2; keep for existing devices
   { vendorId: 0x1209, productId: 0x4f4a }, // Pro bootloader, Touch bootloader, Pro2
   { vendorId: 0x1209, productId: 0x4f4b }, // Pro/Touch firmware (Trezor not implemented), Pro2
-  { vendorId: 0x1209, productId: 0x4f4c }, // Pro2 / Neo current firmware, all modes
+  { vendorId: 0x1209, productId: 0x4f4c }, // Pro2 / Neo / Classic2 current firmware, all modes
   // { vendorId: 0x1209, productId: 0x4f50 }, // Touch Board
 ];
 
@@ -177,12 +177,17 @@ export const isOnekeyDevice = (name: string | null, id?: string): boolean => {
     normalizedName.startsWith('touch ') ||
     normalizedName.startsWith('pro ') ||
     normalizedName.startsWith('pro2') ||
-    normalizedName.startsWith('neo')
+    normalizedName.startsWith('neo') ||
+    CLASSIC2_PREFIX_PATTERN.test(normalizedName)
   ) {
     return true;
   }
   const compactName = compactBleName(normalizedName);
-  if (PRO2_COMPACT_NAME_PATTERN.test(compactName) || NEO_COMPACT_NAME_PATTERN.test(compactName)) {
+  if (
+    PRO2_COMPACT_NAME_PATTERN.test(compactName) ||
+    NEO_COMPACT_NAME_PATTERN.test(compactName) ||
+    CLASSIC2_COMPACT_NAME_PATTERN.test(compactName)
+  ) {
     return true;
   }
   return isOneKeyShortName(normalizedName);
@@ -254,6 +259,8 @@ const ONEKEY_COMMUNICATION_SERVICE_ALIASES = createKnownBleUuidAliases(ONEKEY_SE
 const FIDO_SERVICE_ALIASES = createKnownBleUuidAliases('0000fffd-0000-1000-8000-00805f9b34fb');
 const PRO2_COMPACT_NAME_PATTERN = /^(?:onekey)?pro2[a-f0-9]{4}$/i;
 const NEO_COMPACT_NAME_PATTERN = /^(?:onekey)?neo[a-f0-9]{4}$/i;
+const CLASSIC2_COMPACT_NAME_PATTERN = /^(?:onekey)?classic2[a-f0-9]{4}$/i;
+const CLASSIC2_PREFIX_PATTERN = /^(?:onekey\s+)?classic\s*2(?:\s|$)/i;
 const FIND_MY_COMPACT_SUFFIXES = [
   'findemy',
   'findem',
@@ -351,7 +358,7 @@ export const hasOnekeyCommunicationService = (
   );
 
 /**
- * Protocol V2 family (Pro2 / Neo) by advertised BLE name. Callers use it to
+ * Protocol V2 family (Pro2 / Neo / Classic2) by advertised BLE name. Callers use it to
  * pick a connection strategy: this family also advertises under Find My names
  * that carry no OneKey service UUID, so a scan cannot always see it.
  */
@@ -363,13 +370,18 @@ export const isPro2FamilyBleName = (value?: string | null): boolean => {
   if (!normalized) {
     return false;
   }
-  if (normalized.startsWith('pro2') || normalized.startsWith('neo')) {
+  if (
+    normalized.startsWith('pro2') ||
+    normalized.startsWith('neo') ||
+    CLASSIC2_PREFIX_PATTERN.test(normalized)
+  ) {
     return true;
   }
   const compact = compactBleName(normalized);
   return (
     PRO2_COMPACT_NAME_PATTERN.test(compact) ||
     NEO_COMPACT_NAME_PATTERN.test(compact) ||
+    CLASSIC2_COMPACT_NAME_PATTERN.test(compact) ||
     isPro2FindMyAdvertisementName(value)
   );
 };
