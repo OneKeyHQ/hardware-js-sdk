@@ -1,6 +1,6 @@
 import semver from 'semver';
 import BigNumber from 'bignumber.js';
-import { EDeviceType, ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
+import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { Enum_Capability } from '@onekeyfe/hd-transport';
 
 import { UI_REQUEST } from '../../constants/ui-request';
@@ -72,7 +72,7 @@ const NON_FALLBACK_ERROR_CODES = new Set<number>([
   HardwareErrorCode.DeviceInterruptedFromUser,
 ]);
 
-const PRO_TYPED_DATA_OVERFLOW_PATTERNS = [
+const TYPED_DATA_OVERFLOW_PATTERNS = [
   /invalid length,\s*bigger than\s+\d+/i,
   /not enough memory/i,
   /out of memory/i,
@@ -80,7 +80,7 @@ const PRO_TYPED_DATA_OVERFLOW_PATTERNS = [
   /memory allocation failed/i,
 ];
 
-function isProTypedDataOverflowError(error: unknown): boolean {
+function isTypedDataOverflowError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const candidate = error as { errorCode?: unknown; code?: unknown; message?: unknown };
   const code = typeof candidate.errorCode === 'number' ? candidate.errorCode : candidate.code;
@@ -88,7 +88,7 @@ function isProTypedDataOverflowError(error: unknown): boolean {
     return false;
   }
   const message = typeof candidate.message === 'string' ? candidate.message : '';
-  return PRO_TYPED_DATA_OVERFLOW_PATTERNS.some(pattern => pattern.test(message));
+  return TYPED_DATA_OVERFLOW_PATTERNS.some(pattern => pattern.test(message));
 }
 
 function getDynamicValueByteLength(typeName: string, value: unknown): number {
@@ -403,10 +403,6 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
     };
   }
 
-  private isOneKeyPro(): boolean {
-    return this.device.getCurrentDeviceType() === EDeviceType.Pro;
-  }
-
   private getBiggerDataLimit(): number {
     const currentVersion = this.device.getCurrentFirmwareVersionString() ?? '0.0.0';
     const currentDeviceType = this.device.getCurrentDeviceType();
@@ -442,12 +438,16 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
   }
 
   /**
-   * OneKey Pro firmware rejects any dynamic EIP-712 value (`string` / `bytes`)
-   * exceeding `MAX_VALUE_BYTE_SIZE` (1536 bytes on >= 4.4.0, 1024 bytes on older
-   * firmware). Inspect the encoded payload fields so oversized values take the
-   * caller-supplied typed-hash route instead of failing mid-signing.
+   * Touch, Pro, Pro2, and Neo firmware reject any dynamic EIP-712 value
+   * (`string` / `bytes`) exceeding `MAX_VALUE_BYTE_SIZE` (1536 bytes on Pro2,
+   * Neo, and Touch/Pro >= 4.4.0; 1024 bytes on older Touch/Pro firmware; Pro2
+   * nanopb also caps `EthereumTypedDataValueAckOneKey.value` at 1536 bytes).
+   * Inspect encoded payload fields so oversized values take the caller-supplied
+   * typed-hash route instead of failing mid-signing.
    */
-  hasProOversizedValue(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>): boolean {
+  hasOversizedDynamicValue(
+    item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>
+  ): boolean {
     if (!item?.types || !item.primaryType) return false;
 
     const biggerLimit = this.getBiggerDataLimit();
@@ -501,7 +501,7 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
 
   private async signTypedHashWithSuppliedParams() {
     const isDomainOnly = this.isDomainOnlyPayload();
-    const requiredFields: { name: string; type: string; required: boolean }[] = [
+    const requiredFields: { name: string; type: 'hexString'; required: boolean }[] = [
       { name: 'domainHash', type: 'hexString', required: true },
     ];
     if (!isDomainOnly) {
@@ -524,21 +524,21 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
   }
 
   /**
-   * Retry once via caller-supplied typed hashes if OneKey Pro firmware still
-   * rejects structured signing due to value-length or memory limits. Callers
-   * that omit `domainHash` / `messageHash` opt out of hash-only signing and
-   * receive the original firmware error unchanged.
+   * Retry once via caller-supplied typed hashes if firmware still rejects
+   * structured signing due to value-length or memory limits. Callers that omit
+   * `domainHash` / `messageHash` opt out of hash-only signing and receive the
+   * original firmware error unchanged.
    */
   private async signTypedDataWithTypedHashFallback() {
     try {
       return await this.signTypedData();
     } catch (error) {
-      if (!isProTypedDataOverflowError(error) || !this.hasSuppliedTypedHashes()) {
+      if (!isTypedDataOverflowError(error) || !this.hasSuppliedTypedHashes()) {
         throw error;
       }
 
       Log.error(
-        'EIP-712 structured signing was rejected by OneKey Pro firmware; retrying with caller-supplied typed hash',
+        'EIP-712 structured signing was rejected by firmware; retrying with caller-supplied typed hash',
         error
       );
 
@@ -781,25 +781,18 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       return Promise.resolve(response.message);
     }
 
-    const proHasOversizedValue = this.isOneKeyPro() && this.hasProOversizedValue(this.params.data);
-
-    // Touch / Pro: route nested arrays, oversized message.data, or oversized Pro
-    // dynamic values through caller-supplied typed-hash signing.
+    // Touch / Pro / Pro2 / Neo: route nested arrays, oversized message.data, or
+    // any oversized dynamic value through caller-supplied typed-hash signing.
     if (
-      proHasOversizedValue ||
+      this.hasOversizedDynamicValue(this.params.data) ||
       this.hasNestedArrays(this.params.data) ||
       this.hasBiggerData(this.params.data)
     ) {
       return this.signTypedHashWithSuppliedParams();
     }
 
-    // For Pro, retry once via caller-supplied typed hashes on unexpected
-    // firmware overflow or memory failures during structured signing.
-    if (this.isOneKeyPro()) {
-      return this.signTypedDataWithTypedHashFallback();
-    }
-
-    // For Touch、Pro2 we use EthereumSignTypedData
-    return this.signTypedData();
+    // Retry once via caller-supplied typed hashes on unexpected firmware
+    // overflow or memory failures during structured signing.
+    return this.signTypedDataWithTypedHashFallback();
   }
 }

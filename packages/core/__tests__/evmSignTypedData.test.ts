@@ -672,7 +672,7 @@ describe('EVMSignTypedData — Protocol V2 data size routing', () => {
   );
 });
 
-describe('EVMSignTypedData — OneKey Pro oversized EIP-712 typed-hash routing (OK-66706)', () => {
+describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash routing (OK-66706)', () => {
   const DOMAIN_HASH = `0x${'11'.repeat(32)}`;
   const MESSAGE_HASH = `0x${'22'.repeat(32)}`;
   const STRIPPED_DOMAIN_HASH = '11'.repeat(32);
@@ -683,7 +683,7 @@ describe('EVMSignTypedData — OneKey Pro oversized EIP-712 typed-hash routing (
     message: { address: '0x1234567890abcdef1234567890abcdef12345678', signature: '0xsig' },
   };
 
-  const makePro = (
+  const makeMethod = (
     data: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>,
     opts: {
       typedCall?: jest.Mock;
@@ -700,60 +700,74 @@ describe('EVMSignTypedData — OneKey Pro oversized EIP-712 typed-hash routing (
       hashes: opts.hashes ?? HASHES,
     });
 
-  it('pre-routes oversized UTF-8 string and nested bytes to signTypedHash with caller hashes (protobuf-verified)', async () => {
-    const typedCall = jest.fn().mockResolvedValue(sigResp);
-    const result = await makePro(buildSpotTermsData('测'.repeat(600)), { typedCall }).run();
-    expect(result).toEqual(sigResp.message);
-    expect(typedCall).toHaveBeenCalledTimes(1);
-    expect(typedCall.mock.calls[0][0]).toBe('EthereumSignTypedHashOneKey');
+  test.each([EDeviceType.Pro, EDeviceType.Touch, EDeviceType.Pro2, EDeviceType.Neo])(
+    'pre-routes oversized UTF-8 string and nested bytes to signTypedHash for %s (protobuf-verified)',
+    async deviceType => {
+      const typedCall = jest.fn().mockResolvedValue(sigResp);
+      const fw =
+        deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo ? '1.0.0' : '4.4.0';
+      const result = await makeMethod(buildSpotTermsData('测'.repeat(600)), {
+        typedCall,
+        deviceType,
+        fw,
+      }).run();
+      expect(result).toEqual(sigResp.message);
+      expect(typedCall).toHaveBeenCalledTimes(1);
+      expect(typedCall.mock.calls[0][0]).toBe('EthereumSignTypedHashOneKey');
 
-    const { Message } = createMessageFromName(typedHashMessages, 'EthereumSignTypedHashOneKey');
-    const decoded = decodeProtobuf(
-      Message,
-      encodeProtobuf(Message, typedCall.mock.calls[0][2])
-    ) as {
-      domain_separator_hash: string;
-      message_hash: string;
-    };
-    expect(decoded.domain_separator_hash).toBe(STRIPPED_DOMAIN_HASH);
-    expect(decoded.message_hash).toBe(STRIPPED_MESSAGE_HASH);
+      const { Message } = createMessageFromName(typedHashMessages, 'EthereumSignTypedHashOneKey');
+      const decoded = decodeProtobuf(
+        Message,
+        encodeProtobuf(Message, typedCall.mock.calls[0][2])
+      ) as {
+        domain_separator_hash: string;
+        message_hash: string;
+      };
+      expect(decoded.domain_separator_hash).toBe(STRIPPED_DOMAIN_HASH);
+      expect(decoded.message_hash).toBe(STRIPPED_MESSAGE_HASH);
 
-    const nested = {
-      types: {
-        EIP712Domain: [{ name: 'name', type: 'string' }],
-        Item: [{ name: 'payload', type: 'bytes' }],
-        Batch: [{ name: 'items', type: 'Item[]' }],
-      },
-      primaryType: 'Batch',
-      domain: { name: 'OneKey' },
-      message: { items: [{ payload: `0x${'ab'.repeat(1537)}` }] },
-    } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
-    expect(makePro(nested).hasProOversizedValue(nested)).toBe(true);
-    expect(
-      makePro(nested).hasProOversizedValue({
-        ...nested,
-        message: { items: [{ payload: new Uint8Array(1537) }] },
-      } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>)
-    ).toBe(true);
-  });
+      const nested = {
+        types: {
+          EIP712Domain: [{ name: 'name', type: 'string' }],
+          Item: [{ name: 'payload', type: 'bytes' }],
+          Batch: [{ name: 'items', type: 'Item[]' }],
+        },
+        primaryType: 'Batch',
+        domain: { name: 'OneKey' },
+        message: { items: [{ payload: `0x${'ab'.repeat(1537)}` }] },
+      } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+      expect(makeMethod(nested, { deviceType, fw }).hasOversizedDynamicValue(nested)).toBe(true);
+      expect(
+        makeMethod(nested, { deviceType, fw }).hasOversizedDynamicValue({
+          ...nested,
+          message: { items: [{ payload: new Uint8Array(1537) }] },
+        } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>)
+      ).toBe(true);
+    }
+  );
 
-  it('respects firmware thresholds (1024 B < 4.4.0, 1536 B >= 4.4.0) and rejects < 4.2.0', async () => {
+  it('respects firmware thresholds (1024 B < 4.4.0, 1536 B >= 4.4.0 / Pro2) and rejects Touch/Pro < 4.2.0', async () => {
     const data1025 = buildSpotTermsData('a'.repeat(1025));
-    expect(makePro(data1025, { fw: '4.3.0' }).hasProOversizedValue(data1025)).toBe(true);
-    expect(makePro(data1025, { fw: '4.4.0' }).hasProOversizedValue(data1025)).toBe(false);
-    await expect(makePro(data1025, { fw: '4.1.0' }).run()).rejects.toMatchObject({
+    expect(makeMethod(data1025, { fw: '4.3.0' }).hasOversizedDynamicValue(data1025)).toBe(true);
+    expect(makeMethod(data1025, { fw: '4.4.0' }).hasOversizedDynamicValue(data1025)).toBe(false);
+    expect(
+      makeMethod(data1025, { deviceType: EDeviceType.Pro2, fw: '1.0.0' }).hasOversizedDynamicValue(
+        data1025
+      )
+    ).toBe(false);
+    await expect(makeMethod(data1025, { fw: '4.1.0' }).run()).rejects.toMatchObject({
       errorCode: HardwareErrorCode.CallMethodNeedUpgradeFirmware,
     });
 
     const typedCall = jest.fn().mockResolvedValue(sigResp);
-    await makePro(buildSpotTermsData('a'.repeat(1536)), { typedCall }).run();
+    await makeMethod(buildSpotTermsData('a'.repeat(1536)), { typedCall }).run();
     expect(typedCall.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
   });
 
   it('requires caller-supplied hashes (opt-out) and handles domain-only payloads', async () => {
     const typedCall = jest.fn();
     await expect(
-      makePro(buildSpotTermsData('a'.repeat(2000)), { typedCall, hashes: {} }).run()
+      makeMethod(buildSpotTermsData('a'.repeat(2000)), { typedCall, hashes: {} }).run()
     ).rejects.toMatchObject({ errorCode: HardwareErrorCode.CallMethodInvalidParameter });
     expect(typedCall).not.toHaveBeenCalled();
 
@@ -764,52 +778,52 @@ describe('EVMSignTypedData — OneKey Pro oversized EIP-712 typed-hash routing (
       message: { unused: 'x'.repeat(3000) },
     } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
     expect(
-      makePro(domainOnlySmall, { hashes: { domainHash: DOMAIN_HASH } }).hasProOversizedValue(
+      makeMethod(domainOnlySmall, { hashes: { domainHash: DOMAIN_HASH } }).hasOversizedDynamicValue(
         domainOnlySmall
       )
     ).toBe(false);
 
     const domainOnlyBig = { ...domainOnlySmall, domain: { name: 'x'.repeat(2000) }, message: {} };
     const bigCall = jest.fn().mockResolvedValue(sigResp);
-    await makePro(domainOnlyBig, { typedCall: bigCall, hashes: { domainHash: DOMAIN_HASH } }).run();
+    await makeMethod(domainOnlyBig, {
+      typedCall: bigCall,
+      hashes: { domainHash: DOMAIN_HASH },
+    }).run();
     expect(bigCall.mock.calls[0][2]).toMatchObject({
       domain_separator_hash: STRIPPED_DOMAIN_HASH,
       message_hash: undefined,
     });
   });
 
-  it('retries once on Pro overflow/OOM with supplied hashes, never on opt-out, cancel/PIN, or non-Pro', async () => {
+  it('retries once on overflow/OOM with supplied hashes for Pro and Pro2, never on opt-out or cancel/PIN', async () => {
     const overflow = ERRORS.TypedError(
       HardwareErrorCode.RuntimeError,
       'Invalid length, bigger than 1536'
     );
-    const retryCall = jest.fn().mockRejectedValueOnce(overflow).mockResolvedValueOnce(sigResp);
-    await makePro(buildSpotTermsData('short'), { typedCall: retryCall }).run();
-    expect(retryCall.mock.calls.map(c => c[0])).toEqual([
-      'EthereumSignTypedDataOneKey',
-      'EthereumSignTypedHashOneKey',
-    ]);
+    for (const deviceType of [EDeviceType.Pro, EDeviceType.Pro2]) {
+      const retryCall = jest.fn().mockRejectedValueOnce(overflow).mockResolvedValueOnce(sigResp);
+      await makeMethod(buildSpotTermsData('short'), {
+        typedCall: retryCall,
+        deviceType,
+        fw: deviceType === EDeviceType.Pro2 ? '1.0.0' : '4.4.0',
+      }).run();
+      expect(retryCall.mock.calls.map(c => c[0])).toEqual([
+        'EthereumSignTypedDataOneKey',
+        'EthereumSignTypedHashOneKey',
+      ]);
+    }
 
     const optOutCall = jest.fn().mockRejectedValueOnce(overflow);
     await expect(
-      makePro(buildSpotTermsData('short'), { typedCall: optOutCall, hashes: {} }).run()
+      makeMethod(buildSpotTermsData('short'), { typedCall: optOutCall, hashes: {} }).run()
     ).rejects.toBe(overflow);
     expect(optOutCall).toHaveBeenCalledTimes(1);
 
     const cancel = ERRORS.TypedError(HardwareErrorCode.ActionCancelled, 'Action cancelled');
     const cancelCall = jest.fn().mockRejectedValueOnce(cancel);
     await expect(
-      makePro(buildSpotTermsData('short'), { typedCall: cancelCall }).run()
+      makeMethod(buildSpotTermsData('short'), { typedCall: cancelCall }).run()
     ).rejects.toBe(cancel);
     expect(cancelCall).toHaveBeenCalledTimes(1);
-
-    const pro2Call = jest.fn().mockRejectedValueOnce(overflow);
-    await expect(
-      makePro(buildSpotTermsData('a'.repeat(2000)), {
-        typedCall: pro2Call,
-        deviceType: EDeviceType.Pro2,
-      }).run()
-    ).rejects.toBe(overflow);
-    expect(pro2Call.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
   });
 });
