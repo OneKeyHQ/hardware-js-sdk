@@ -1,6 +1,6 @@
 {
   "name": "web",
-  "version": "1.0.0",
+  "version": "1.2.12-alpha.6",
   "default": "index.html",
   "license": "MIT",
   "scripts": {
@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@noble/hashes": "^1.3.1",
-    "@onekeyfe/hd-common-connect-sdk": "1.2.1",
+    "@onekeyfe/hd-common-connect-sdk": "1.2.12-alpha.6",
     "lodash": "^4.17.21",
     "ripple-keypairs": "^1.3.0"
   },
