@@ -1,14 +1,20 @@
 import semver from 'semver';
 import BigNumber from 'bignumber.js';
-import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
+import { EDeviceType, ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { Enum_Capability } from '@onekeyfe/hd-transport';
 
 import { UI_REQUEST } from '../../constants/ui-request';
 import { validatePath } from '../helpers/pathUtils';
 import { BaseMethod } from '../BaseMethod';
 import { validateParams } from '../helpers/paramsValidator';
-import { formatAnyHex, parseChainId, stripHexStartZeroes } from '../helpers/hexUtils';
+import {
+  formatAnyHex,
+  parseChainId,
+  stripHexPrefix,
+  stripHexStartZeroes,
+} from '../helpers/hexUtils';
 import { existCapability } from '../../utils/capabilitieUtils';
+import { LoggerNames, getLogger } from '../../utils';
 import {
   DeviceModelToTypes,
   type EthereumSignTypedDataMessage,
@@ -53,6 +59,56 @@ const MINI_MAX_NAME_LENGTH = 63;
 const MINI_MAX_DYNAMIC_VALUE_BYTES = 1536;
 const MINI_MAX_ARRAY_TYPE_FIELDS = 24;
 const MINI_MAX_ARRAY_ELEMENTS = 24;
+
+const Log = getLogger(LoggerNames.Method);
+
+const NON_FALLBACK_ERROR_CODES = new Set<number>([
+  HardwareErrorCode.ActionCancelled,
+  HardwareErrorCode.CallQueueActionCancelled,
+  HardwareErrorCode.PinCancelled,
+  HardwareErrorCode.PinInvalid,
+  HardwareErrorCode.DeviceNotFound,
+  HardwareErrorCode.DeviceInterruptedFromOutside,
+  HardwareErrorCode.DeviceInterruptedFromUser,
+]);
+
+const PRO_TYPED_DATA_OVERFLOW_PATTERNS = [
+  /invalid length,\s*bigger than\s+\d+/i,
+  /not enough memory/i,
+  /out of memory/i,
+  /memory\s*error/i,
+  /memory allocation failed/i,
+];
+
+function isProTypedDataOverflowError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { errorCode?: unknown; code?: unknown; message?: unknown };
+  const code = typeof candidate.errorCode === 'number' ? candidate.errorCode : candidate.code;
+  if (typeof code === 'number' && NON_FALLBACK_ERROR_CODES.has(code)) {
+    return false;
+  }
+  const message = typeof candidate.message === 'string' ? candidate.message : '';
+  return PRO_TYPED_DATA_OVERFLOW_PATTERNS.some(pattern => pattern.test(message));
+}
+
+function getDynamicValueByteLength(typeName: string, value: unknown): number {
+  if (typeName === 'string') {
+    return typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : 0;
+  }
+  if (typeName === 'bytes') {
+    if (typeof value === 'string') {
+      const stripped = stripHexPrefix(value);
+      return Math.ceil(stripped.length / 2);
+    }
+    if (value instanceof ArrayBuffer) {
+      return value.byteLength;
+    }
+    if (ArrayBuffer.isView(value)) {
+      return value.byteLength;
+    }
+  }
+  return 0;
+}
 
 export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams> {
   getSupportedProtocols() {
@@ -347,12 +403,11 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
     };
   }
 
-  hasBiggerData(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>) {
-    const data = (item.message as Record<string, unknown> | undefined)?.data as string | undefined;
-    if (!data) return false;
+  private isOneKeyPro(): boolean {
+    return this.device.getCurrentDeviceType() === EDeviceType.Pro;
+  }
 
-    let biggerLimit = 1024; // 1k
-
+  private getBiggerDataLimit(): number {
     const currentVersion = this.device.getCurrentFirmwareVersionString() ?? '0.0.0';
     const currentDeviceType = this.device.getCurrentDeviceType();
     const supportBiggerDataVersion = '4.4.0';
@@ -361,14 +416,134 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       DeviceModelToTypes.model_classic1s.includes(currentDeviceType) ||
       DeviceModelToTypes.model_pro2.includes(currentDeviceType) ||
       (DeviceModelToTypes.model_touch.includes(currentDeviceType) &&
+        semver.valid(currentVersion) !== null &&
         semver.gte(currentVersion, supportBiggerDataVersion));
 
-    if (supportBiggerData) {
-      biggerLimit = 1536; // 1.5k
-    }
+    return supportBiggerData ? 1536 : 1024;
+  }
 
+  private isDomainOnlyPayload(): boolean {
+    return this.params.data?.primaryType === 'EIP712Domain';
+  }
+
+  private hasSuppliedTypedHashes(): boolean {
+    if (!this.params.domainHash) return false;
+    if (this.isDomainOnlyPayload()) return true;
+    return Boolean(this.params.messageHash);
+  }
+
+  hasBiggerData(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>) {
+    const data = (item.message as Record<string, unknown> | undefined)?.data as string | undefined;
+    if (!data) return false;
+
+    const biggerLimit = this.getBiggerDataLimit();
     const startIndex = data.startsWith('0x') ? 2 : 0;
     return (data.length - startIndex) / 2 > biggerLimit;
+  }
+
+  /**
+   * OneKey Pro firmware rejects any dynamic EIP-712 value (`string` / `bytes`)
+   * exceeding `MAX_VALUE_BYTE_SIZE` (1536 bytes on >= 4.4.0, 1024 bytes on older
+   * firmware). Inspect the encoded payload fields so oversized values take the
+   * caller-supplied typed-hash route instead of failing mid-signing.
+   */
+  hasProOversizedValue(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>): boolean {
+    if (!item?.types || !item.primaryType) return false;
+
+    const biggerLimit = this.getBiggerDataLimit();
+    const isArrayType = (typeName: string) => /\[[0-9]*\]$/.test(typeName);
+    const hasStructType = (typeName: string) =>
+      Object.prototype.hasOwnProperty.call(item.types, typeName) &&
+      Array.isArray(item.types[typeName]);
+    const visiting = new Set<object>();
+
+    const walkValue = (typeName: string, value: unknown): boolean => {
+      if (value == null) return false;
+
+      if (isArrayType(typeName)) {
+        if (!Array.isArray(value)) return false;
+        if (visiting.has(value)) return false;
+        visiting.add(value);
+        try {
+          const { entryTypeName } = parseArrayType(typeName);
+          return value.some(entry => walkValue(entryTypeName, entry));
+        } finally {
+          visiting.delete(value);
+        }
+      }
+
+      if (typeName === 'string' || typeName === 'bytes') {
+        return getDynamicValueByteLength(typeName, value) > biggerLimit;
+      }
+
+      if (typeof value === 'object' && hasStructType(typeName)) {
+        if (visiting.has(value)) return false;
+        visiting.add(value);
+        try {
+          return item.types[typeName].some(({ name, type }) =>
+            walkValue(type, (value as Record<string, unknown>)[name])
+          );
+        } finally {
+          visiting.delete(value);
+        }
+      }
+
+      return false;
+    };
+
+    const primaryType = item.primaryType as string;
+    if (primaryType === 'EIP712Domain') {
+      return walkValue('EIP712Domain', item.domain);
+    }
+
+    return walkValue('EIP712Domain', item.domain) || walkValue(primaryType, item.message);
+  }
+
+  private async signTypedHashWithSuppliedParams() {
+    const isDomainOnly = this.isDomainOnlyPayload();
+    const requiredFields: { name: string; type: string; required: boolean }[] = [
+      { name: 'domainHash', type: 'hexString', required: true },
+    ];
+    if (!isDomainOnly) {
+      requiredFields.push({ name: 'messageHash', type: 'hexString', required: true });
+    }
+    validateParams(this.params, requiredFields);
+
+    const { addressN, chainId, domainHash, messageHash } = this.params;
+    if (!domainHash) throw ERRORS.TypedError('Runtime', 'domainHash is required');
+
+    const response = await this.signTypedHash({
+      typedCall: this.device.commands.typedCall.bind(this.device.commands),
+      addressN,
+      domainHash,
+      messageHash: isDomainOnly ? undefined : messageHash,
+      chainId,
+    });
+
+    return response.message;
+  }
+
+  /**
+   * Retry once via caller-supplied typed hashes if OneKey Pro firmware still
+   * rejects structured signing due to value-length or memory limits. Callers
+   * that omit `domainHash` / `messageHash` opt out of hash-only signing and
+   * receive the original firmware error unchanged.
+   */
+  private async signTypedDataWithTypedHashFallback() {
+    try {
+      return await this.signTypedData();
+    } catch (error) {
+      if (!isProTypedDataOverflowError(error) || !this.hasSuppliedTypedHashes()) {
+        throw error;
+      }
+
+      Log.error(
+        'EIP-712 structured signing was rejected by OneKey Pro firmware; retrying with caller-supplied typed hash',
+        error
+      );
+
+      return this.signTypedHashWithSuppliedParams();
+    }
   }
 
   hasNestedArrays(item: any): boolean {
@@ -606,29 +781,25 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       return Promise.resolve(response.message);
     }
 
-    // Touch Pro Sign NestedArrays
-    if (this.hasNestedArrays(this.params.data) || this.hasBiggerData(this.params.data)) {
-      validateParams(this.params, [
-        { name: 'domainHash', type: 'hexString', required: true },
-        { name: 'messageHash', type: 'hexString', required: true },
-      ]);
+    const proHasOversizedValue = this.isOneKeyPro() && this.hasProOversizedValue(this.params.data);
 
-      const { domainHash, messageHash } = this.params;
-
-      if (!domainHash) throw ERRORS.TypedError('Runtime', 'domainHash is required');
-
-      const response = await this.signTypedHash({
-        typedCall: this.device.commands.typedCall.bind(this.device.commands),
-        addressN,
-        domainHash,
-        messageHash,
-        chainId,
-      });
-
-      return Promise.resolve(response.message);
+    // Touch / Pro: route nested arrays, oversized message.data, or oversized Pro
+    // dynamic values through caller-supplied typed-hash signing.
+    if (
+      proHasOversizedValue ||
+      this.hasNestedArrays(this.params.data) ||
+      this.hasBiggerData(this.params.data)
+    ) {
+      return this.signTypedHashWithSuppliedParams();
     }
 
-    // For Touch、Pro we use EthereumSignTypedData
+    // For Pro, retry once via caller-supplied typed hashes on unexpected
+    // firmware overflow or memory failures during structured signing.
+    if (this.isOneKeyPro()) {
+      return this.signTypedDataWithTypedHashFallback();
+    }
+
+    // For Touch、Pro2 we use EthereumSignTypedData
     return this.signTypedData();
   }
 }
