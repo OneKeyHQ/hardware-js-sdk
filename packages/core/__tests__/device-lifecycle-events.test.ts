@@ -2,6 +2,7 @@ import { EDeviceType, ERRORS, HardwareErrorCode, createDeferred } from '@onekeyf
 import { DeviceType, TRANSPORT_EVENT } from '@onekeyfe/hd-transport';
 
 import {
+  PRE_PENDING_CALL_TIMEOUT_MS,
   cancel,
   getPostCallPendingPromise,
   initConnector,
@@ -16,7 +17,7 @@ import { DataManager } from '../src/data-manager';
 import GetDeviceState from '../src/api/GetDeviceState';
 import DeviceVerify from '../src/api/device/DeviceVerify';
 import TransportManager from '../src/data-manager/TransportManager';
-import { Device } from '../src/device/Device';
+import { Device, USER_CANCEL_ACTION_TIMEOUT_MS } from '../src/device/Device';
 import DeviceConnector from '../src/device/DeviceConnector';
 import { cancelDeviceInPrompt, cancelDeviceWithInitialize } from '../src/device/DeviceCommands';
 import { DevicePool } from '../src/device/DevicePool';
@@ -491,7 +492,7 @@ describe('public device lifecycle events', () => {
     const realSetTimeout = setTimeout;
     const cleanupDeadline = createDeferred<() => void>();
     jest.spyOn(global, 'setTimeout').mockImplementation((callback, delay, ...args) => {
-      if (delay === 5_000) cleanupDeadline.resolve(() => callback(...args));
+      if (delay === PRE_PENDING_CALL_TIMEOUT_MS) cleanupDeadline.resolve(() => callback(...args));
       return realSetTimeout(callback, delay, ...args);
     });
     {
@@ -1660,4 +1661,8 @@ describe('public device lifecycle events', () => {
       expect(connectedDevice.label).toBe('OneKey Test');
     }
   );
+
+  test('keeps PRE_PENDING_CALL_TIMEOUT_MS strictly above USER_CANCEL_ACTION_TIMEOUT_MS', () => {
+    expect(PRE_PENDING_CALL_TIMEOUT_MS).toBeGreaterThan(USER_CANCEL_ACTION_TIMEOUT_MS);
+  });
 });

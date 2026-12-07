@@ -128,7 +128,7 @@ const Log = getLogger(LoggerNames.Device);
  * teardown. Exceeds ReactNativeBleTransport's 10s per-packet write watchdog plus
  * its 5s post-write response wait so a slow BLE write is not cut off mid-flight.
  */
-const USER_CANCEL_ACTION_TIMEOUT_MS = 15_000;
+export const USER_CANCEL_ACTION_TIMEOUT_MS = 15_000;
 
 const isProtocolV2DeviceStatusUnsupportedError = (error: unknown) => {
   if (error instanceof HardwareError) {

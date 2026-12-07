@@ -41,7 +41,7 @@ import {
   getActiveRequestsByDeviceInstance,
   updateRequestContext,
 } from '../utils/tracing';
-import { Device } from '../device/Device';
+import { Device, USER_CANCEL_ACTION_TIMEOUT_MS } from '../device/Device';
 import { checkLiveDeviceId } from '../device/deviceIdentity';
 import { DeviceList } from '../device/DeviceList';
 import { DevicePool } from '../device/DevicePool';
@@ -86,7 +86,9 @@ import type { BaseMethod } from '../api/BaseMethod';
 
 const Log = getLogger(LoggerNames.Core);
 const PRE_INITIALIZE_TTL_MS = 60 * 1000;
-const PRE_PENDING_CALL_TIMEOUT_MS = 5 * 1000;
+// Must exceed USER_CANCEL_ACTION_TIMEOUT_MS so waitForPendingPromise never releases
+// a queued next call while an in-flight user cancel wire action is still settling.
+export const PRE_PENDING_CALL_TIMEOUT_MS = USER_CANCEL_ACTION_TIMEOUT_MS + 2 * 1000;
 const PRO2_USB_SIGNING_COOLDOWN_MS = 1000;
 
 // Dedup/coalesce state for "pre-warm signal" methods (isPreWarmSignal),
