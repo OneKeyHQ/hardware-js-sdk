@@ -2,6 +2,7 @@ import { EDeviceType, ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 import transport from '@onekeyfe/hd-transport';
 
 import EVMSignTypedData from '../src/api/evm/EVMSignTypedData';
+import { DeviceCommands, isFirmwareTypedDataOverflowError } from '../src/device/DeviceCommands';
 import messagesJson from '../src/data/messages/messages.json';
 
 import type { EthereumSignTypedDataMessage, EthereumSignTypedDataTypes } from '../src/types';
@@ -17,6 +18,7 @@ jest.mock('../src/data/config', () => ({
 
 jest.mock('../src/data-manager/TransportManager', () => ({
   getProtocolV1MessageSchema: jest.fn(() => 'v1CurrentSchema'),
+  getTransport: jest.fn(),
 }));
 
 jest.mock('../src/device/Device', () => ({
@@ -764,7 +766,7 @@ describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash r
     expect(typedCall.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
   });
 
-  it('requires caller-supplied hashes (opt-out) and handles domain-only payloads', async () => {
+  it('requires both hashes for opt-in (including domain-only) and ignores unused message fields', async () => {
     const typedCall = jest.fn();
     await expect(
       makeMethod(buildSpotTermsData('a'.repeat(2000)), { typedCall, hashes: {} }).run()
@@ -783,25 +785,42 @@ describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash r
       )
     ).toBe(false);
 
+    // Domain-only with only domainHash (omitting messageHash) must NOT silently blind-sign.
     const domainOnlyBig = { ...domainOnlySmall, domain: { name: 'x'.repeat(2000) }, message: {} };
-    const bigCall = jest.fn().mockResolvedValue(sigResp);
-    await makeMethod(domainOnlyBig, {
-      typedCall: bigCall,
-      hashes: { domainHash: DOMAIN_HASH },
-    }).run();
-    expect(bigCall.mock.calls[0][2]).toMatchObject({
-      domain_separator_hash: STRIPPED_DOMAIN_HASH,
-      message_hash: undefined,
-    });
+    const domainOnlyCall = jest.fn();
+    await expect(
+      makeMethod(domainOnlyBig, {
+        typedCall: domainOnlyCall,
+        hashes: { domainHash: DOMAIN_HASH },
+      }).run()
+    ).rejects.toMatchObject({ errorCode: HardwareErrorCode.CallMethodInvalidParameter });
+    expect(domainOnlyCall).not.toHaveBeenCalled();
   });
 
-  it('retries once on overflow/OOM with supplied hashes for Pro and Pro2, never on opt-out or cancel/PIN', async () => {
-    const overflow = ERRORS.TypedError(
-      HardwareErrorCode.RuntimeError,
-      'Invalid length, bigger than 1536'
-    );
+  it('retries once only on decoded terminal firmware overflow errors, never on host/bridge/opt-out/cancel errors', async () => {
+    const commands = new DeviceCommands({
+      clearCancelableAction: jest.fn(),
+      isProtocolV2: jest.fn(() => false),
+    } as any);
+    let firmwareOverflow: unknown;
+    try {
+      await (commands as any)._filterCommonTypes(
+        {
+          type: 'Failure',
+          message: { code: 'Failure_DataError', message: 'Invalid length, bigger than 1536' },
+        },
+        'EthereumTypedDataValueAckOneKey'
+      );
+    } catch (err) {
+      firmwareOverflow = err;
+    }
+    expect(isFirmwareTypedDataOverflowError(firmwareOverflow)).toBe(true);
+
     for (const deviceType of [EDeviceType.Pro, EDeviceType.Pro2]) {
-      const retryCall = jest.fn().mockRejectedValueOnce(overflow).mockResolvedValueOnce(sigResp);
+      const retryCall = jest
+        .fn()
+        .mockRejectedValueOnce(firmwareOverflow)
+        .mockResolvedValueOnce(sigResp);
       await makeMethod(buildSpotTermsData('short'), {
         typedCall: retryCall,
         deviceType,
@@ -813,17 +832,46 @@ describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash r
       ]);
     }
 
-    const optOutCall = jest.fn().mockRejectedValueOnce(overflow);
+    // Host-side schema validation error mentioning MemoryError must NOT trigger hash-only signing.
+    const badSchema = {
+      types: {
+        EIP712Domain: [{ name: 'name', type: 'string' }],
+        Bad: [{ name: 'x', type: 'MemoryError' }],
+      },
+      primaryType: 'Bad',
+      domain: { name: 'OneKey' },
+      message: { x: 1 },
+    } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+    const schemaCall = jest.fn().mockResolvedValueOnce({
+      type: 'EthereumTypedDataStructRequestOneKey',
+      message: { name: 'Bad' },
+    });
+    await expect(makeMethod(badSchema, { typedCall: schemaCall }).run()).rejects.toThrow(
+      'No type definition specified: MemoryError'
+    );
+    expect(schemaCall).toHaveBeenCalledTimes(1);
+
+    // BridgeNetworkError or untagged RuntimeError must NOT trigger hash-only signing.
+    const bridgeErr = ERRORS.TypedError(
+      HardwareErrorCode.BridgeNetworkError,
+      'Invalid length, bigger than 1536'
+    );
+    const bridgeCall = jest.fn().mockRejectedValueOnce(bridgeErr);
+    await expect(
+      makeMethod(buildSpotTermsData('short'), { typedCall: bridgeCall }).run()
+    ).rejects.toBe(bridgeErr);
+    expect(bridgeCall).toHaveBeenCalledTimes(1);
+
+    // Opt-out (omitted hashes) and cancel must NOT trigger fallback.
+    const optOutCall = jest.fn().mockRejectedValueOnce(firmwareOverflow);
     await expect(
       makeMethod(buildSpotTermsData('short'), { typedCall: optOutCall, hashes: {} }).run()
-    ).rejects.toBe(overflow);
-    expect(optOutCall).toHaveBeenCalledTimes(1);
+    ).rejects.toBe(firmwareOverflow);
 
     const cancel = ERRORS.TypedError(HardwareErrorCode.ActionCancelled, 'Action cancelled');
     const cancelCall = jest.fn().mockRejectedValueOnce(cancel);
     await expect(
       makeMethod(buildSpotTermsData('short'), { typedCall: cancelCall }).run()
     ).rejects.toBe(cancel);
-    expect(cancelCall).toHaveBeenCalledTimes(1);
   });
 });

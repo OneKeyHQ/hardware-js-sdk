@@ -165,7 +165,7 @@ EIP-712 结构化数据签名的统一入口。SDK 内部根据设备能力与�
 - Pro2 / Neo（Protocol V2）：
   - 默认解析签名，包含 `SafeTx`、`SafeTxMultiSig` 等结构化数据
   - 任意动态字段（`string` / `bytes`，含 `message.data`）不超过 1536 bytes 时保留结构化解析路径；超过 1536 bytes、包含嵌套数组或结构化签名遇到长度/内存溢出时（在调用方提供哈希时）转为哈希盲签
-  - 哈希盲签要求调用方提供 `domainHash`（非 `EIP712Domain` 时同时需 `messageHash`）
+  - 哈希盲签要求调用方同时提供 `domainHash` 与 `messageHash`
 
 注意：`evmSignMessageEIP712` 已标记为 deprecated，但为了兼容现有调用仍然公开导出。新接入应统一使用 `evmSignTypedData`；迁移完成前不要声称旧方法已经从 SDK 删除。
 

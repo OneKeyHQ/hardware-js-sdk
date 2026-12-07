@@ -6,7 +6,7 @@ import { Enum_Capability } from '@onekeyfe/hd-transport';
 import { UI_REQUEST } from '../../constants/ui-request';
 import { validatePath } from '../helpers/pathUtils';
 import { BaseMethod } from '../BaseMethod';
-import { validateParams } from '../helpers/paramsValidator';
+import { type SchemaParam, validateParams } from '../helpers/paramsValidator';
 import {
   formatAnyHex,
   parseChainId,
@@ -15,6 +15,7 @@ import {
 } from '../helpers/hexUtils';
 import { existCapability } from '../../utils/capabilitieUtils';
 import { LoggerNames, getLogger } from '../../utils';
+import { isFirmwareTypedDataOverflowError } from '../../device/DeviceCommands';
 import {
   DeviceModelToTypes,
   type EthereumSignTypedDataMessage,
@@ -61,35 +62,6 @@ const MINI_MAX_ARRAY_TYPE_FIELDS = 24;
 const MINI_MAX_ARRAY_ELEMENTS = 24;
 
 const Log = getLogger(LoggerNames.Method);
-
-const NON_FALLBACK_ERROR_CODES = new Set<number>([
-  HardwareErrorCode.ActionCancelled,
-  HardwareErrorCode.CallQueueActionCancelled,
-  HardwareErrorCode.PinCancelled,
-  HardwareErrorCode.PinInvalid,
-  HardwareErrorCode.DeviceNotFound,
-  HardwareErrorCode.DeviceInterruptedFromOutside,
-  HardwareErrorCode.DeviceInterruptedFromUser,
-]);
-
-const TYPED_DATA_OVERFLOW_PATTERNS = [
-  /invalid length,\s*bigger than\s+\d+/i,
-  /not enough memory/i,
-  /out of memory/i,
-  /memory\s*error/i,
-  /memory allocation failed/i,
-];
-
-function isTypedDataOverflowError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const candidate = error as { errorCode?: unknown; code?: unknown; message?: unknown };
-  const code = typeof candidate.errorCode === 'number' ? candidate.errorCode : candidate.code;
-  if (typeof code === 'number' && NON_FALLBACK_ERROR_CODES.has(code)) {
-    return false;
-  }
-  const message = typeof candidate.message === 'string' ? candidate.message : '';
-  return TYPED_DATA_OVERFLOW_PATTERNS.some(pattern => pattern.test(message));
-}
 
 function getDynamicValueByteLength(typeName: string, value: unknown): number {
   if (typeName === 'string') {
@@ -418,14 +390,8 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
     return supportBiggerData ? 1536 : 1024;
   }
 
-  private isDomainOnlyPayload(): boolean {
-    return this.params.data?.primaryType === 'EIP712Domain';
-  }
-
   private hasSuppliedTypedHashes(): boolean {
-    if (!this.params.domainHash) return false;
-    if (this.isDomainOnlyPayload()) return true;
-    return Boolean(this.params.messageHash);
+    return Boolean(this.params.domainHash && this.params.messageHash);
   }
 
   hasBiggerData(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>) {
@@ -500,13 +466,10 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
   }
 
   private async signTypedHashWithSuppliedParams() {
-    const isDomainOnly = this.isDomainOnlyPayload();
-    const requiredFields: { name: string; type: 'hexString'; required: boolean }[] = [
+    const requiredFields: SchemaParam[] = [
       { name: 'domainHash', type: 'hexString', required: true },
+      { name: 'messageHash', type: 'hexString', required: true },
     ];
-    if (!isDomainOnly) {
-      requiredFields.push({ name: 'messageHash', type: 'hexString', required: true });
-    }
     validateParams(this.params, requiredFields);
 
     const { addressN, chainId, domainHash, messageHash } = this.params;
@@ -516,7 +479,7 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       typedCall: this.device.commands.typedCall.bind(this.device.commands),
       addressN,
       domainHash,
-      messageHash: isDomainOnly ? undefined : messageHash,
+      messageHash,
       chainId,
     });
 
@@ -524,16 +487,16 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
   }
 
   /**
-   * Retry once via caller-supplied typed hashes if firmware still rejects
-   * structured signing due to value-length or memory limits. Callers that omit
-   * `domainHash` / `messageHash` opt out of hash-only signing and receive the
-   * original firmware error unchanged.
+   * Retry once via caller-supplied typed hashes only when firmware returns a
+   * confirmed terminal length/memory overflow failure during structured signing.
+   * Host-side validation errors, transport/bridge errors, and callers that omit
+   * either hash are rethrown unchanged.
    */
   private async signTypedDataWithTypedHashFallback() {
     try {
       return await this.signTypedData();
     } catch (error) {
-      if (!isTypedDataOverflowError(error) || !this.hasSuppliedTypedHashes()) {
+      if (!isFirmwareTypedDataOverflowError(error) || !this.hasSuppliedTypedHashes()) {
         throw error;
       }
 
