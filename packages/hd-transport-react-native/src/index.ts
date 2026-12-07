@@ -2211,16 +2211,21 @@ export default class ReactNativeBleTransport {
     }
 
     const transport = this.getCachedTransport(uuid);
+    const messages = this._messages;
+    const buffers = ProtocolV1.encodeTransportPackets(messages, name, data);
     const runPromise = createDeferred<string>();
     runPromise.promise.catch(() => undefined);
     const supersededRunPromise = this.runPromise;
-    if (supersededRunPromise) {
+    let settledSupersededRunPromise = false;
+    const settleSupersededRunPromise = () => {
+      if (settledSupersededRunPromise || !supersededRunPromise) return;
+      settledSupersededRunPromise = true;
       // Only forceRun calls (Initialize/Cancel) reach here with a pending call. Settle
-      // the superseded deferred now so its response race resolves and its finally block
-      // clears its timeout timer; an orphaned timer would otherwise fire much later and
-      // tear down the shared connection while another call is using it.
+      // the superseded deferred after the replacement write finishes (or fails) so
+      // downstream error/release handling cannot tear down the BLE link mid-write,
+      // while still ensuring the superseded call's finally block clears its timeout timer.
       supersededRunPromise.reject(ERRORS.TypedError(HardwareErrorCode.BleForceCleanRunPromise));
-    }
+    };
     this.runPromise = runPromise;
     this.runPromiseDeviceId = uuid;
     // A superseded call's late write failure must not clear the successor's ownership;
@@ -2232,8 +2237,6 @@ export default class ReactNativeBleTransport {
       }
     };
     const isCurrentOwner = () => this.runPromise === runPromise;
-    const messages = this._messages;
-    const buffers = ProtocolV1.encodeTransportPackets(messages, name, data);
     let timeout: ReturnType<typeof setTimeout> | undefined;
 
     async function writeChunkedData(
@@ -2304,102 +2307,106 @@ export default class ReactNativeBleTransport {
       }
     }
 
-    if (name === 'EmmcFileWrite') {
-      await writeChunkedData(
-        buffers,
-        data =>
-          this.writeBlePacket(
-            uuid,
-            data,
-            payload => transport.writeWithRetry(payload),
-            isCurrentOwner
-          ),
-        e => {
-          releaseOwnershipIfCurrent();
-          Log?.error('writeCharacteristic write error: ', e);
-        }
-      );
-    } else if (name === 'FirmwareUpload') {
-      Log?.debug('[ReactNativeBleTransport] Firmware upload transport configured', {
-        packetCapacity: FIRMWARE_UPLOAD_WRITE_PACKET_CAPACITY,
-        burstSize: FIRMWARE_UPLOAD_WRITE_BURST_SIZE,
-        pauseMs: FIRMWARE_UPLOAD_WRITE_PAUSE_MS,
-        flushDelayMs: FIRMWARE_UPLOAD_WRITE_FLUSH_DELAY_MS,
-        maxRetries: FIRMWARE_UPLOAD_WRITE_MAX_RETRIES,
-      });
-      await writeFirmwareUploadChunkedData(
-        buffers,
-        async data => {
-          let attempt = 0;
-          // Retry only congestion. Other write errors should surface immediately.
-          // GATT_CONGESTED is usually transient backpressure from the Android BLE queue.
-          // eslint-disable-next-line no-constant-condition
-          while (true) {
-            try {
-              await this.writeBlePacket(
-                uuid,
-                data,
-                payload => transport.writeWithRetry(payload),
-                isCurrentOwner
-              );
-              return;
-            } catch (error) {
-              const retryType = getFirmwareUploadWriteRetryType(error);
-              if (!retryType || attempt >= FIRMWARE_UPLOAD_WRITE_MAX_RETRIES) {
-                throw error;
+    try {
+      if (name === 'EmmcFileWrite') {
+        await writeChunkedData(
+          buffers,
+          data =>
+            this.writeBlePacket(
+              uuid,
+              data,
+              payload => transport.writeWithRetry(payload),
+              isCurrentOwner
+            ),
+          e => {
+            releaseOwnershipIfCurrent();
+            Log?.error('writeCharacteristic write error: ', e);
+          }
+        );
+      } else if (name === 'FirmwareUpload') {
+        Log?.debug('[ReactNativeBleTransport] Firmware upload transport configured', {
+          packetCapacity: FIRMWARE_UPLOAD_WRITE_PACKET_CAPACITY,
+          burstSize: FIRMWARE_UPLOAD_WRITE_BURST_SIZE,
+          pauseMs: FIRMWARE_UPLOAD_WRITE_PAUSE_MS,
+          flushDelayMs: FIRMWARE_UPLOAD_WRITE_FLUSH_DELAY_MS,
+          maxRetries: FIRMWARE_UPLOAD_WRITE_MAX_RETRIES,
+        });
+        await writeFirmwareUploadChunkedData(
+          buffers,
+          async data => {
+            let attempt = 0;
+            // Retry only congestion. Other write errors should surface immediately.
+            // GATT_CONGESTED is usually transient backpressure from the Android BLE queue.
+            // eslint-disable-next-line no-constant-condition
+            while (true) {
+              try {
+                await this.writeBlePacket(
+                  uuid,
+                  data,
+                  payload => transport.writeWithRetry(payload),
+                  isCurrentOwner
+                );
+                return;
+              } catch (error) {
+                const retryType = getFirmwareUploadWriteRetryType(error);
+                if (!retryType || attempt >= FIRMWARE_UPLOAD_WRITE_MAX_RETRIES) {
+                  throw error;
+                }
+                const delayMs = resolveFirmwareUploadRetryDelay(attempt);
+                Log?.debug('[ReactNativeBleTransport] FirmwareUpload write retry:', {
+                  attempt: attempt + 1,
+                  delayMs,
+                  error,
+                });
+                await delay(delayMs);
+                attempt += 1;
               }
-              const delayMs = resolveFirmwareUploadRetryDelay(attempt);
-              Log?.debug('[ReactNativeBleTransport] FirmwareUpload write retry:', {
-                attempt: attempt + 1,
-                delayMs,
-                error,
-              });
-              await delay(delayMs);
-              attempt += 1;
             }
+          },
+          e => {
+            releaseOwnershipIfCurrent();
+            Log?.error('writeCharacteristic write error: ', e);
           }
-        },
-        e => {
-          releaseOwnershipIfCurrent();
-          Log?.error('writeCharacteristic write error: ', e);
-        }
-      );
-    } else {
-      for (const o of buffers) {
-        const outData = o.toString('base64');
-        // Upload resources on low-end phones may OOM
-        try {
-          const shouldUseWriteWithResponse =
-            Platform.OS === 'ios' && transport.writeCharacteristic.isWritableWithResponse;
-          await this.writeBlePacket(
-            uuid,
-            outData,
-            payload =>
-              shouldUseWriteWithResponse
-                ? transport.writeCharacteristic.writeWithResponse(payload)
-                : transport.writeCharacteristic.writeWithoutResponse(payload),
-            isCurrentOwner
-          );
-        } catch (e) {
-          Log?.debug('writeCharacteristic write error: ', e);
-          releaseOwnershipIfCurrent();
-          if (isWedgedWriteError(e)) {
-            throw e;
-          }
-          if (e.errorCode === BleErrorCode.DeviceDisconnected) {
-            throw ERRORS.TypedError(HardwareErrorCode.BleDeviceNotBonded);
-          } else if (e.errorCode === BleErrorCode.OperationStartFailed) {
-            const writeError = ERRORS.TypedError(
-              HardwareErrorCode.BleWriteCharacteristicError,
-              e.reason
+        );
+      } else {
+        for (const o of buffers) {
+          const outData = o.toString('base64');
+          // Upload resources on low-end phones may OOM
+          try {
+            const shouldUseWriteWithResponse =
+              Platform.OS === 'ios' && transport.writeCharacteristic.isWritableWithResponse;
+            await this.writeBlePacket(
+              uuid,
+              outData,
+              payload =>
+                shouldUseWriteWithResponse
+                  ? transport.writeCharacteristic.writeWithResponse(payload)
+                  : transport.writeCharacteristic.writeWithoutResponse(payload),
+              isCurrentOwner
             );
-            this.unstartedWriteErrors.add(writeError);
-            throw writeError;
-          } else {
-            throw ERRORS.TypedError(HardwareErrorCode.BleWriteCharacteristicError);
+          } catch (e) {
+            Log?.debug('writeCharacteristic write error: ', e);
+            releaseOwnershipIfCurrent();
+            if (isWedgedWriteError(e)) {
+              throw e;
+            }
+            if (e.errorCode === BleErrorCode.DeviceDisconnected) {
+              throw ERRORS.TypedError(HardwareErrorCode.BleDeviceNotBonded);
+            } else if (e.errorCode === BleErrorCode.OperationStartFailed) {
+              const writeError = ERRORS.TypedError(
+                HardwareErrorCode.BleWriteCharacteristicError,
+                e.reason
+              );
+              this.unstartedWriteErrors.add(writeError);
+              throw writeError;
+            } else {
+              throw ERRORS.TypedError(HardwareErrorCode.BleWriteCharacteristicError);
+            }
           }
         }
       }
+    } finally {
+      settleSupersededRunPromise();
     }
 
     try {

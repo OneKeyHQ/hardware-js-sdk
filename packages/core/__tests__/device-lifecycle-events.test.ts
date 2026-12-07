@@ -1277,6 +1277,138 @@ describe('public device lifecycle events', () => {
     });
   });
 
+  test('waits for an in-flight V1 Initialize cancel action before release tears down BLE', async () => {
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native' as never);
+    const device = createInitializedDevice('V1');
+    device.originalDescriptor.session = device.mainId;
+    device.markPreInitialized();
+    const buttonAck = createDeferred<void>();
+    const initializeCall = createDeferred<{ type: string; message: Record<string, unknown> }>();
+    const events: string[] = [];
+
+    const transportCall = jest.fn(() => {
+      events.push('transport:initialize:start');
+      // Mirror ReactNativeBleTransport settling the superseded ButtonAck with 714
+      // while the replacement Initialize call is still waiting on the device.
+      buttonAck.reject(ERRORS.TypedError(HardwareErrorCode.BleForceCleanRunPromise));
+      return initializeCall.promise.then(res => {
+        events.push('transport:initialize:done');
+        return res;
+      });
+    });
+    const connectorRelease = jest.fn(() => {
+      events.push('connector:release');
+      return Promise.resolve(true);
+    });
+    const connectorDisconnect = jest.fn().mockResolvedValue(undefined);
+    const dispose = jest.fn(() => {
+      events.push('commands:dispose');
+      return Promise.resolve();
+    });
+    const commandsCancel = jest.fn(() => {
+      events.push('commands:cancel');
+      return Promise.resolve();
+    });
+
+    device.deviceConnector = {
+      release: connectorRelease,
+      disconnect: connectorDisconnect,
+    } as never;
+    device.commands = {
+      disposed: false,
+      transport: { call: transportCall },
+      dispose,
+      cancel: commandsCancel,
+    } as never;
+    (device as unknown as { deviceAcquired: boolean }).deviceAcquired = true;
+    device.setCancelableAction(() => cancelDeviceWithInitialize(device));
+
+    // Mirror Core inner(): catching BleForceCleanRunPromise (not in
+    // ERROR_CODES_REQUIRE_RELEASE) lets Device._runInner fall through to release().
+    const runPromise = device.run(async () => {
+      try {
+        await buttonAck.promise;
+      } catch {
+        // Core resolves the request with 714 and returns normally, triggering release().
+      }
+    });
+
+    const cancellation = device.interruptionFromUser();
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+
+    expect(transportCall).toHaveBeenCalledWith(device.mainId, 'Initialize', {});
+    expect(dispose).not.toHaveBeenCalled();
+    expect(connectorRelease).not.toHaveBeenCalled();
+    expect(device.isPreInitializedValid(20000)).toBe(false);
+
+    initializeCall.resolve({ type: 'Features', message: {} });
+    await cancellation;
+    await runPromise.catch(() => undefined);
+
+    expect(events.indexOf('transport:initialize:done')).toBeGreaterThan(-1);
+    expect(events.indexOf('commands:dispose')).toBeGreaterThan(
+      events.indexOf('transport:initialize:done')
+    );
+    expect(events.indexOf('connector:release')).toBeGreaterThan(
+      events.indexOf('transport:initialize:done')
+    );
+  });
+
+  test('bounds waiting for a stalled user cancel wire action so release still completes', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'performance'] });
+    try {
+      jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native' as never);
+      const device = createInitializedDevice('V1');
+      device.originalDescriptor.session = device.mainId;
+      const buttonAck = createDeferred<void>();
+      const stalledInitialize = createDeferred<void>();
+      const connectorRelease = jest.fn().mockResolvedValue(true);
+      const dispose = jest.fn().mockResolvedValue(undefined);
+      const commandsCancel = jest.fn().mockResolvedValue(undefined);
+
+      device.deviceConnector = {
+        release: connectorRelease,
+        disconnect: jest.fn().mockResolvedValue(undefined),
+      } as never;
+      device.commands = {
+        disposed: false,
+        dispose,
+        cancel: commandsCancel,
+      } as never;
+      (device as unknown as { deviceAcquired: boolean }).deviceAcquired = true;
+      device.setCancelableAction(() => {
+        buttonAck.reject(ERRORS.TypedError(HardwareErrorCode.BleForceCleanRunPromise));
+        return stalledInitialize.promise;
+      });
+
+      const runPromise = device.run(async () => {
+        try {
+          await buttonAck.promise;
+        } catch {
+          // falls through to release()
+        }
+      });
+
+      const cancellation = device.interruptionFromUser();
+      await new Promise(resolve => {
+        setImmediate(resolve);
+      });
+
+      expect(connectorRelease).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(5000);
+      await cancellation;
+      await runPromise.catch(() => undefined);
+
+      expect(commandsCancel).toHaveBeenCalledTimes(1);
+      expect(connectorRelease).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test.each([
     [EDeviceType.Pro2, 'webusb', false, DeviceType.PRO2],
     [EDeviceType.Neo, 'webusb', false, DeviceType.NEO],

@@ -763,6 +763,10 @@ const onCallDevice = async (
         requestQueue.resolveRequest(method.responseID, messageResponse);
         completeMethodRequestContext(method);
       } catch (error) {
+        // Invalidate preInitialize cache on any operation failure so the next
+        // request always sends a real Initialize instead of skipping it on a
+        // device whose firmware FSM may still be waiting for ButtonAck/Cancel.
+        device.clearPreInitialized();
         // Device.run may release the request before transport callbacks finish after a timeout.
         // Ignore the stale callback because the caller already received the connection error.
         if (!requestQueue.getTask(method.responseID)) {
@@ -1213,6 +1217,7 @@ async function connectDeviceForBle(
     }
   } catch (err) {
     if (abortSignal?.aborted || device.wasInterruptedByUser()) {
+      device.clearPreInitialized();
       throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromUser);
     }
     const requiresColdReconnect = isMissingDetectedProtocolV2Error(method, err);

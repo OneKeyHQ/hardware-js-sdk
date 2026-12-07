@@ -236,4 +236,91 @@ describe('Protocol V1 stale call timeout', () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]?.errorCode).toBe(HardwareErrorCode.BleTimeoutError);
   });
+
+  test('forceRun Initialize finishes writing its BLE packet before rejecting the superseded call', async () => {
+    const { t } = createHarness();
+    let resolveInitWrite!: () => void;
+    let writeCount = 0;
+    const writeWithResponse = jest.fn(() => {
+      writeCount += 1;
+      if (writeCount === 1) {
+        return Promise.resolve();
+      }
+      return new Promise<void>(resolve => {
+        resolveInitWrite = resolve;
+      });
+    });
+    (t as any).getCachedTransport = () => ({
+      writeCharacteristic: {
+        isWritableWithResponse: true,
+        writeWithResponse,
+        writeWithoutResponse: jest.fn(() => Promise.resolve()),
+      },
+      writeWithRetry: jest.fn(() => Promise.resolve()),
+    });
+
+    const firstErrors: Array<{ errorCode?: unknown }> = [];
+    const first = t.call(UUID, 'GetFeatures', {}, { timeoutMs: 25000 });
+    first.catch(e => firstErrors.push(e));
+    await flush();
+
+    const second = t.call(UUID, 'Initialize', {}, { timeoutMs: 25000 });
+    second.catch(() => undefined);
+    await flush();
+
+    // While Initialize is still writing over GATT, the superseded call must not
+    // reject yet (otherwise downstream release/cancel handling tears down the BLE
+    // link mid-write with BleError 201).
+    expect(writeWithResponse).toHaveBeenCalledTimes(2);
+    expect(firstErrors).toHaveLength(0);
+    expect(t.runPromise).not.toBeNull();
+
+    resolveInitWrite();
+    await flush();
+
+    expect(firstErrors).toHaveLength(1);
+    expect(firstErrors[0]?.errorCode).toBe(HardwareErrorCode.BleForceCleanRunPromise);
+    expect(t.runPromise).not.toBeNull();
+
+    t.runPromise?.reject(new Error('settle second call'));
+    await flush();
+  });
+
+  test('forceRun Initialize still settles the superseded call when its BLE write fails', async () => {
+    const { t } = createHarness();
+    let writeCount = 0;
+    const writeWithResponse = jest.fn(() => {
+      writeCount += 1;
+      if (writeCount === 1) {
+        return Promise.resolve();
+      }
+      return Promise.reject(
+        Object.assign(new Error('Device was disconnected'), { errorCode: 201 })
+      );
+    });
+    (t as any).getCachedTransport = () => ({
+      writeCharacteristic: {
+        isWritableWithResponse: true,
+        writeWithResponse,
+        writeWithoutResponse: jest.fn(() => Promise.resolve()),
+      },
+      writeWithRetry: jest.fn(() => Promise.resolve()),
+    });
+
+    const firstErrors: Array<{ errorCode?: unknown }> = [];
+    const first = t.call(UUID, 'GetFeatures', {}, { timeoutMs: 25000 });
+    first.catch(e => firstErrors.push(e));
+    await flush();
+
+    const secondErrors: Array<{ errorCode?: unknown }> = [];
+    const second = t.call(UUID, 'Initialize', {}, { timeoutMs: 25000 });
+    second.catch(e => secondErrors.push(e));
+    await flush();
+
+    expect(firstErrors).toHaveLength(1);
+    expect(firstErrors[0]?.errorCode).toBe(HardwareErrorCode.BleForceCleanRunPromise);
+    expect(secondErrors).toHaveLength(1);
+    expect(secondErrors[0]?.errorCode).toBe(HardwareErrorCode.BleDeviceNotBonded);
+    expect(t.runPromise).toBeNull();
+  });
 });
