@@ -1554,21 +1554,32 @@ export const cancel = (context: CoreContext, connectId?: string) => {
     if (DataManager.isBleConnect(env)) {
       Log.debug('Cancel Api all _deviceList: ');
       const canceledDevices: Device[] = [];
-      const interruptDevice = (device?: Device) => {
+      const interruptDevice = (device?: Device, deviceConnectId?: string) => {
         if (!device || canceledDevices.includes(device)) {
           return;
         }
-        device.interruptionFromUser().catch(() => undefined);
+        const resolvedConnectId =
+          deviceConnectId || device.originalDescriptor?.id || device.mainId || undefined;
+        if (resolvedConnectId) {
+          requestQueue.cancelCallbackTasks(resolvedConnectId);
+        }
+        const interruption = device.interruptionFromUser();
+        if (resolvedConnectId) {
+          setPrePendingCallPromise(resolvedConnectId, interruption);
+        } else {
+          interruption.catch(() => undefined);
+        }
         canceledDevices.push(device);
       };
       for (const requestId of requestQueue.getRequestTasksId()) {
         const task = requestQueue.getTask(requestId);
         Log.debug('Cancel Api connect task: ', getSafeLogTask(task));
         if (task) {
-          interruptDevice(task.method?.device);
-          if (task.method.connectId) {
-            interruptDevice(deviceCacheMap.get(task.method.connectId));
-            pollingManager.stop(task.method.connectId);
+          const taskConnectId = task.method?.connectId;
+          interruptDevice(task.method?.device, taskConnectId);
+          if (taskConnectId) {
+            interruptDevice(deviceCacheMap.get(taskConnectId), taskConnectId);
+            pollingManager.stop(taskConnectId);
           }
           requestQueue.rejectRequest(
             requestId,
@@ -1576,7 +1587,7 @@ export const cancel = (context: CoreContext, connectId?: string) => {
           );
         }
       }
-      deviceCacheMap.forEach(interruptDevice);
+      deviceCacheMap.forEach((device, cacheConnectId) => interruptDevice(device, cacheConnectId));
       pollingManager.stopAll();
     } else {
       _deviceList?.allDevices().forEach(device => {

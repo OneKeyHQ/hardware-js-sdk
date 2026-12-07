@@ -197,6 +197,12 @@ const PROTOCOL_V2_PROBE_TIMEOUT_MS = 10_000;
  * A healthy packet completes in milliseconds, so this only fires on a dead link.
  */
 export const BLE_WRITE_PACKET_TIMEOUT_MS = 10_000;
+/**
+ * Post-write response timeout for a forceRun Initialize/Cancel that superseded
+ * an in-flight V1 call when the caller did not specify timeoutMs. Armed only
+ * after the GATT write completes so slow writes stay under the 10s write watchdog.
+ */
+export const FORCE_RUN_CANCEL_RESPONSE_TIMEOUT_MS = 5_000;
 export const BLE_NATIVE_TEARDOWN_TIMEOUT_MS = 3_000;
 const WEDGED_WRITE_MESSAGE = 'BLE write timeout after';
 const isWedgedWriteError = (error: unknown): boolean =>
@@ -2409,19 +2415,25 @@ export default class ReactNativeBleTransport {
       settleSupersededRunPromise();
     }
 
+    const responseTimeoutMs =
+      options?.timeoutMs ??
+      (supersededRunPromise && (name === 'Initialize' || name === 'Cancel')
+        ? FORCE_RUN_CANCEL_RESPONSE_TIMEOUT_MS
+        : undefined);
+
     try {
       const response = await Promise.race([
         runPromise.promise,
         new Promise<never>((_, reject) => {
-          if (options?.timeoutMs) {
+          if (responseTimeoutMs) {
             timeout = setTimeout(() => {
               const error = ERRORS.TypedError(
                 HardwareErrorCode.BleTimeoutError,
-                `BLE response timeout after ${options.timeoutMs}ms for ${name}`
+                `BLE response timeout after ${responseTimeoutMs}ms for ${name}`
               );
               runPromise.reject(error);
               reject(error);
-            }, options.timeoutMs);
+            }, responseTimeoutMs);
           }
         }),
       ]);

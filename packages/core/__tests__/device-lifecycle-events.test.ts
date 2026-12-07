@@ -1398,6 +1398,14 @@ describe('public device lifecycle events', () => {
 
       expect(connectorRelease).not.toHaveBeenCalled();
 
+      // Still waiting at 10s so a slow BLE write within its 10s watchdog is not cut off.
+      jest.advanceTimersByTime(10000);
+      await new Promise(resolve => {
+        setImmediate(resolve);
+      });
+      expect(connectorRelease).not.toHaveBeenCalled();
+
+      // Backstop fires at 15s (10s write watchdog + 5s response wait).
       jest.advanceTimersByTime(5000);
       await cancellation;
       await runPromise.catch(() => undefined);
@@ -1407,6 +1415,100 @@ describe('public device lifecycle events', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  test('registers per-device cleanup barriers for global BLE cancel without connectId', async () => {
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native' as never);
+    core = initCore();
+    const context = (core as any).getCoreContext();
+    const cancelGate = createDeferred<void>();
+    const device = createInitializedDevice('V1');
+    const interruption = jest.fn(() => cancelGate.promise);
+    device.interruptionFromUser = interruption as never;
+
+    const task = context.requestQueue.createTask({
+      responseID: 204,
+      connectId: 'global-cancel-classic1s',
+      device,
+    } as never);
+    const signal = task.abortController?.signal;
+
+    cancel(context);
+
+    expect(signal?.aborted).toBe(true);
+    expect(context.requestQueue.getTask(task.id)).toBeUndefined();
+    expect(interruption).toHaveBeenCalledTimes(1);
+    const barrier = context.getPrePendingCallPromise('global-cancel-classic1s');
+    expect(barrier).toBe(cancelGate.promise);
+
+    let barrierResolved = false;
+    barrier.then(() => {
+      barrierResolved = true;
+    });
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+    expect(barrierResolved).toBe(false);
+
+    cancelGate.resolve();
+    await barrier;
+    expect(barrierResolved).toBe(true);
+  });
+
+  test('stale parked release and cancel do not tear down a newer BLE attempt reusing commands', async () => {
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native' as never);
+    const device = createInitializedDevice('V1');
+    device.originalDescriptor.session = device.mainId;
+    const buttonAck = createDeferred<void>();
+    const oldInitCancel = createDeferred<void>();
+    const connectorRelease = jest.fn().mockResolvedValue(true);
+    const connectorDisconnect = jest.fn().mockResolvedValue(undefined);
+    const dispose = jest.fn().mockResolvedValue(undefined);
+    const commandsCancel = jest.fn().mockResolvedValue(undefined);
+
+    device.deviceConnector = {
+      release: connectorRelease,
+      disconnect: connectorDisconnect,
+    } as never;
+    device.commands = {
+      disposed: false,
+      dispose,
+      cancel: commandsCancel,
+    } as never;
+    (device as unknown as { deviceAcquired: boolean }).deviceAcquired = true;
+    device.setCancelableAction(() => {
+      buttonAck.reject(ERRORS.TypedError(HardwareErrorCode.BleForceCleanRunPromise));
+      return oldInitCancel.promise;
+    });
+
+    const oldRun = device.run(async () => {
+      try {
+        await buttonAck.promise;
+      } catch {
+        // falls through to release()
+      }
+    });
+
+    const oldCancellation = device.interruptionFromUser();
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+    expect(connectorRelease).not.toHaveBeenCalled();
+
+    // A newer attempt takes over while the old release/cancel is still parked,
+    // reusing the same DeviceCommands instance (as BLE can when keeping the link).
+    device.beginConnectionAttempt();
+    (device as unknown as { deviceAcquired: boolean }).deviceAcquired = true;
+
+    oldInitCancel.resolve();
+    await oldCancellation;
+    await oldRun.catch(() => undefined);
+
+    expect(dispose).not.toHaveBeenCalled();
+    expect(commandsCancel).not.toHaveBeenCalled();
+    expect(connectorRelease).not.toHaveBeenCalled();
+    expect(connectorDisconnect).not.toHaveBeenCalled();
+    expect(device.hasDeviceAcquire()).toBe(true);
   });
 
   test.each([

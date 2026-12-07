@@ -1,6 +1,6 @@
 import { HardwareErrorCode } from '@onekeyfe/hd-shared';
 
-import ReactNativeBleTransport from '../index';
+import ReactNativeBleTransport, { FORCE_RUN_CANCEL_RESPONSE_TIMEOUT_MS } from '../index';
 import protocolV1Schema from './protocolV1SchemaFixture';
 
 jest.mock(
@@ -322,5 +322,63 @@ describe('Protocol V1 stale call timeout', () => {
     expect(secondErrors).toHaveLength(1);
     expect(secondErrors[0]?.errorCode).toBe(HardwareErrorCode.BleDeviceNotBonded);
     expect(t.runPromise).toBeNull();
+  });
+
+  test('forceRun Initialize starts its post-write response timeout only after a slow BLE write settles', async () => {
+    const { t, disconnectSpy } = createHarness();
+    let writeCount = 0;
+    const writeWithResponse = jest.fn(() => {
+      writeCount += 1;
+      if (writeCount === 1) {
+        return Promise.resolve();
+      }
+      // 6s write: longer than 5s response wait, but within the 10s write watchdog.
+      return new Promise<void>(resolve => {
+        setTimeout(resolve, 6000);
+      });
+    });
+    (t as any).getCachedTransport = () => ({
+      writeCharacteristic: {
+        isWritableWithResponse: true,
+        writeWithResponse,
+        writeWithoutResponse: jest.fn(() => Promise.resolve()),
+      },
+      writeWithRetry: jest.fn(() => Promise.resolve()),
+    });
+
+    const first = t.call(UUID, 'GetFeatures', {}, { timeoutMs: 25000 });
+    first.catch(() => undefined);
+    await flush();
+
+    // Caller omits timeoutMs (matching cancelDeviceWithInitialize / post('Cancel')).
+    const secondErrors: Array<{ errorCode?: unknown }> = [];
+    const second = t.call(UUID, 'Initialize', {});
+    second.catch(e => secondErrors.push(e));
+    await flush();
+
+    // At 5.5s, the slow write is still within its 10s watchdog: must NOT disconnect yet.
+    jest.advanceTimersByTime(5500);
+    await flush();
+    expect(disconnectSpy).not.toHaveBeenCalled();
+    expect(secondErrors).toHaveLength(0);
+
+    // At 6.0s the write completes and arms FORCE_RUN_CANCEL_RESPONSE_TIMEOUT_MS (5s).
+    jest.advanceTimersByTime(500);
+    await flush();
+    expect(disconnectSpy).not.toHaveBeenCalled();
+    expect(secondErrors).toHaveLength(0);
+
+    // 4.9s after write settlement: still waiting for device response.
+    jest.advanceTimersByTime(FORCE_RUN_CANCEL_RESPONSE_TIMEOUT_MS - 100);
+    await flush();
+    expect(disconnectSpy).not.toHaveBeenCalled();
+    expect(secondErrors).toHaveLength(0);
+
+    // 5.0s after write settlement: response timeout fires and tears down cleanly.
+    jest.advanceTimersByTime(100);
+    await flush();
+    expect(disconnectSpy).toHaveBeenCalledWith(UUID);
+    expect(secondErrors).toHaveLength(1);
+    expect(secondErrors[0]?.errorCode).toBe(HardwareErrorCode.BleTimeoutError);
   });
 });
