@@ -390,8 +390,13 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
     return supportBiggerData ? 1536 : 1024;
   }
 
+  private isDomainOnlyPayload(): boolean {
+    return this.params.data?.primaryType === 'EIP712Domain';
+  }
+
   private hasSuppliedTypedHashes(): boolean {
-    return Boolean(this.params.domainHash && this.params.messageHash);
+    if (!this.params.domainHash) return false;
+    return this.isDomainOnlyPayload() ? true : Boolean(this.params.messageHash);
   }
 
   hasBiggerData(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>) {
@@ -466,10 +471,13 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
   }
 
   private async signTypedHashWithSuppliedParams() {
+    const isDomainOnly = this.isDomainOnlyPayload();
     const requiredFields: SchemaParam[] = [
       { name: 'domainHash', type: 'hexString', required: true },
-      { name: 'messageHash', type: 'hexString', required: true },
     ];
+    if (!isDomainOnly) {
+      requiredFields.push({ name: 'messageHash', type: 'hexString', required: true });
+    }
     validateParams(this.params, requiredFields);
 
     const { addressN, chainId, domainHash, messageHash } = this.params;
@@ -479,7 +487,7 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       typedCall: this.device.commands.typedCall.bind(this.device.commands),
       addressN,
       domainHash,
-      messageHash,
+      messageHash: isDomainOnly ? undefined : messageHash,
       chainId,
     });
 
@@ -744,10 +752,14 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       return Promise.resolve(response.message);
     }
 
+    const supportsDynamicOversizeFallback =
+      DeviceModelToTypes.model_touch.includes(deviceType) ||
+      DeviceModelToTypes.model_pro2.includes(deviceType);
+
     // Touch / Pro / Pro2 / Neo: route nested arrays, oversized message.data, or
     // any oversized dynamic value through caller-supplied typed-hash signing.
     if (
-      this.hasOversizedDynamicValue(this.params.data) ||
+      (supportsDynamicOversizeFallback && this.hasOversizedDynamicValue(this.params.data)) ||
       this.hasNestedArrays(this.params.data) ||
       this.hasBiggerData(this.params.data)
     ) {
@@ -755,7 +767,11 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
     }
 
     // Retry once via caller-supplied typed hashes on unexpected firmware
-    // overflow or memory failures during structured signing.
-    return this.signTypedDataWithTypedHashFallback();
+    // overflow or memory failures during structured signing for Touch/Pro/Pro2/Neo.
+    if (supportsDynamicOversizeFallback) {
+      return this.signTypedDataWithTypedHashFallback();
+    }
+
+    return this.signTypedData();
   }
 }

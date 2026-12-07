@@ -1,5 +1,5 @@
 import { EDeviceType, ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
-import transport from '@onekeyfe/hd-transport';
+import transport, { Enum_Capability } from '@onekeyfe/hd-transport';
 
 import EVMSignTypedData from '../src/api/evm/EVMSignTypedData';
 import { DeviceCommands, isFirmwareTypedDataOverflowError } from '../src/device/DeviceCommands';
@@ -766,7 +766,7 @@ describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash r
     expect(typedCall.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
   });
 
-  it('requires both hashes for opt-in (including domain-only) and ignores unused message fields', async () => {
+  it('preserves opt-out, domain-only digest (omits message_hash), and Classic/Mini 1536B structured signing', async () => {
     const typedCall = jest.fn();
     await expect(
       makeMethod(buildSpotTermsData('a'.repeat(2000)), { typedCall, hashes: {} }).run()
@@ -785,16 +785,37 @@ describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash r
       )
     ).toBe(false);
 
-    // Domain-only with only domainHash (omitting messageHash) must NOT silently blind-sign.
+    // Domain-only fallback opts in via domainHash and must ALWAYS omit message_hash so the
+    // hardware signs keccak256("\x19\x01" || domainHash) instead of appending a message hash.
     const domainOnlyBig = { ...domainOnlySmall, domain: { name: 'x'.repeat(2000) }, message: {} };
-    const domainOnlyCall = jest.fn();
-    await expect(
-      makeMethod(domainOnlyBig, {
-        typedCall: domainOnlyCall,
+    for (const deviceType of [EDeviceType.Pro, EDeviceType.Pro2]) {
+      const domainCall = jest.fn().mockResolvedValue(sigResp);
+      await makeMethod(domainOnlyBig, {
+        typedCall: domainCall,
+        deviceType,
+        fw: deviceType === EDeviceType.Pro2 ? '1.0.0' : '4.4.0',
         hashes: { domainHash: DOMAIN_HASH },
-      }).run()
-    ).rejects.toMatchObject({ errorCode: HardwareErrorCode.CallMethodInvalidParameter });
-    expect(domainOnlyCall).not.toHaveBeenCalled();
+      }).run();
+      expect(domainCall.mock.calls[0][0]).toBe('EthereumSignTypedHashOneKey');
+      expect(domainCall.mock.calls[0][2]).toMatchObject({
+        domain_separator_hash: STRIPPED_DOMAIN_HASH,
+        message_hash: undefined,
+      });
+    }
+
+    // Classic/Mini with parsed EIP-712 capability must keep 1025-1536B fields on structured signing.
+    const classicCall = jest.fn().mockResolvedValue(sigResp);
+    const classicMethod = makeMethod(buildSpotTermsData('a'.repeat(1200)), {
+      typedCall: classicCall,
+      deviceType: EDeviceType.Classic,
+      fw: '3.14.0',
+      hashes: {},
+    });
+    classicMethod.device.features = {
+      capabilities: [Enum_Capability.Capability_EthereumTypedData],
+    } as any;
+    await classicMethod.run();
+    expect(classicCall.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
   });
 
   it('retries once only on decoded terminal firmware overflow errors, never on host/bridge/opt-out/cancel errors', async () => {
