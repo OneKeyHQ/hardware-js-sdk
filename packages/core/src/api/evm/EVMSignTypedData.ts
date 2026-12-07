@@ -675,6 +675,10 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       return false;
     };
 
+    if (item.primaryType === 'EIP712Domain') {
+      return walkValue('EIP712Domain', item.domain);
+    }
+
     return (
       walkValue('EIP712Domain', item.domain) || walkValue(item.primaryType as string, item.message)
     );
@@ -724,6 +728,7 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       ]);
 
       const { domainHash, messageHash } = this.params;
+      const isDomainOnly = this.isDomainOnlyPayload();
 
       let response;
       if (this.supportSignTyped()) {
@@ -731,10 +736,18 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
           typedCall: this.device.commands.typedCall.bind(this.device.commands),
           addressN,
           domainHash,
-          messageHash,
+          messageHash: isDomainOnly ? undefined : messageHash,
           chainId,
         });
       } else {
+        if (isDomainOnly) {
+          const currentVersion = this.device.getCurrentFirmwareVersionString() ?? '0.0.0';
+          throw ERRORS.TypedError(
+            HardwareErrorCode.CallMethodNeedUpgradeFirmware,
+            'Device firmware version is too low to sign domain-only EIP-712 typed hash, please update to 2.2.0',
+            { current: currentVersion, require: '2.2.0' }
+          );
+        }
         response = await this.device.commands.typedCall(
           'EthereumSignMessageEIP712',
           'EthereumMessageSignature',

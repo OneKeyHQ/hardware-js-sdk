@@ -828,6 +828,32 @@ describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash r
     } as any;
     await classicMethod.run();
     expect(classicCall.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
+
+    // Classic/Mini domain-only fallback (>= 2.2.0) must omit message_hash on the wire,
+    // and firmware < 2.2.0 (EthereumSignMessageEIP712) must reject domain-only fallback.
+    const classicDomainCall = jest.fn().mockResolvedValue(sigResp);
+    await makeMethod(domainOnlyBig, {
+      typedCall: classicDomainCall,
+      deviceType: EDeviceType.Classic,
+      fw: '3.14.0',
+    }).run();
+    expect(classicDomainCall.mock.calls[0][0]).toBe('EthereumSignTypedHashOneKey');
+    expect(classicDomainCall.mock.calls[0][2]).toMatchObject({
+      domain_separator_hash: STRIPPED_DOMAIN_HASH,
+      message_hash: undefined,
+    });
+
+    const oldClassicDomainCall = jest.fn();
+    await expect(
+      makeMethod(domainOnlyBig, {
+        typedCall: oldClassicDomainCall,
+        deviceType: EDeviceType.Mini,
+        fw: '2.1.9',
+      }).run()
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.CallMethodNeedUpgradeFirmware,
+    });
+    expect(oldClassicDomainCall).not.toHaveBeenCalled();
   });
 
   it('retries once only on decoded terminal firmware overflow errors, never on host/bridge/opt-out/cancel errors', async () => {
