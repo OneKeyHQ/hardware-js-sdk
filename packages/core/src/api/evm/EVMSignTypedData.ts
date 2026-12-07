@@ -395,8 +395,7 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
   }
 
   private hasSuppliedTypedHashes(): boolean {
-    if (!this.params.domainHash) return false;
-    return this.isDomainOnlyPayload() ? true : Boolean(this.params.messageHash);
+    return Boolean(this.params.domainHash && this.params.messageHash);
   }
 
   hasBiggerData(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>) {
@@ -471,18 +470,16 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
   }
 
   private async signTypedHashWithSuppliedParams() {
-    const isDomainOnly = this.isDomainOnlyPayload();
     const requiredFields: SchemaParam[] = [
       { name: 'domainHash', type: 'hexString', required: true },
+      { name: 'messageHash', type: 'hexString', required: true },
     ];
-    if (!isDomainOnly) {
-      requiredFields.push({ name: 'messageHash', type: 'hexString', required: true });
-    }
     validateParams(this.params, requiredFields);
 
     const { addressN, chainId, domainHash, messageHash } = this.params;
     if (!domainHash) throw ERRORS.TypedError('Runtime', 'domainHash is required');
 
+    const isDomainOnly = this.isDomainOnlyPayload();
     const response = await this.signTypedHash({
       typedCall: this.device.commands.typedCall.bind(this.device.commands),
       addressN,

@@ -785,16 +785,28 @@ describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash r
       )
     ).toBe(false);
 
-    // Domain-only fallback opts in via domainHash and must ALWAYS omit message_hash so the
-    // hardware signs keccak256("\x19\x01" || domainHash) instead of appending a message hash.
+    // Domain-only fallback still requires both domainHash and messageHash to opt in to blind
+    // signing; omitting messageHash must reject instead of silently falling back.
     const domainOnlyBig = { ...domainOnlySmall, domain: { name: 'x'.repeat(2000) }, message: {} };
+    const domainOptOutCall = jest.fn();
+    await expect(
+      makeMethod(domainOnlyBig, {
+        typedCall: domainOptOutCall,
+        deviceType: EDeviceType.Pro,
+        fw: '4.4.0',
+        hashes: { domainHash: DOMAIN_HASH },
+      }).run()
+    ).rejects.toMatchObject({ errorCode: HardwareErrorCode.CallMethodInvalidParameter });
+    expect(domainOptOutCall).not.toHaveBeenCalled();
+
+    // Once authorized with both hashes, domain-only fallback must ALWAYS omit message_hash on
+    // the wire so the hardware signs keccak256("\x19\x01" || domainHash).
     for (const deviceType of [EDeviceType.Pro, EDeviceType.Pro2]) {
       const domainCall = jest.fn().mockResolvedValue(sigResp);
       await makeMethod(domainOnlyBig, {
         typedCall: domainCall,
         deviceType,
         fw: deviceType === EDeviceType.Pro2 ? '1.0.0' : '4.4.0',
-        hashes: { domainHash: DOMAIN_HASH },
       }).run();
       expect(domainCall.mock.calls[0][0]).toBe('EthereumSignTypedHashOneKey');
       expect(domainCall.mock.calls[0][2]).toMatchObject({
@@ -883,11 +895,41 @@ describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash r
     ).rejects.toBe(bridgeErr);
     expect(bridgeCall).toHaveBeenCalledTimes(1);
 
-    // Opt-out (omitted hashes) and cancel must NOT trigger fallback.
+    // Opt-out (omitted hashes, including domain-only with only domainHash) and cancel must NOT trigger fallback.
     const optOutCall = jest.fn().mockRejectedValueOnce(firmwareOverflow);
     await expect(
       makeMethod(buildSpotTermsData('short'), { typedCall: optOutCall, hashes: {} }).run()
     ).rejects.toBe(firmwareOverflow);
+
+    const domainOnlyPayload = {
+      types: { EIP712Domain: [{ name: 'name', type: 'string' }] },
+      primaryType: 'EIP712Domain',
+      domain: { name: 'OneKey' },
+      message: {},
+    } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+    const domainOnlyOptOutCall = jest.fn().mockRejectedValueOnce(firmwareOverflow);
+    await expect(
+      makeMethod(domainOnlyPayload, {
+        typedCall: domainOnlyOptOutCall,
+        hashes: { domainHash: DOMAIN_HASH },
+      }).run()
+    ).rejects.toBe(firmwareOverflow);
+    expect(domainOnlyOptOutCall).toHaveBeenCalledTimes(1);
+
+    // Authorized domain-only overflow retry omits message_hash on the wire.
+    const domainOnlyRetryCall = jest
+      .fn()
+      .mockRejectedValueOnce(firmwareOverflow)
+      .mockResolvedValueOnce(sigResp);
+    await makeMethod(domainOnlyPayload, { typedCall: domainOnlyRetryCall }).run();
+    expect(domainOnlyRetryCall.mock.calls.map(c => c[0])).toEqual([
+      'EthereumSignTypedDataOneKey',
+      'EthereumSignTypedHashOneKey',
+    ]);
+    expect(domainOnlyRetryCall.mock.calls[1][2]).toMatchObject({
+      domain_separator_hash: STRIPPED_DOMAIN_HASH,
+      message_hash: undefined,
+    });
 
     const cancel = ERRORS.TypedError(HardwareErrorCode.ActionCancelled, 'Action cancelled');
     const cancelCall = jest.fn().mockRejectedValueOnce(cancel);
