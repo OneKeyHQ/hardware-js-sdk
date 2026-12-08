@@ -1,5 +1,8 @@
-import { EDeviceType } from '@onekeyfe/hd-shared';
+import { EDeviceType, ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
+import { DataManager } from '../../src/data-manager';
+import { DevicePool } from '../../src/device/DevicePool';
+import * as utils from '../../src/utils';
 import { openFirmwareByteSource } from '../../src/api/firmware/FirmwareArtifactSource';
 import {
   updateResourceFromSource,
@@ -138,5 +141,201 @@ describe('updateResourceFromSource', () => {
     } finally {
       await source.close();
     }
+  });
+});
+
+describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const createProBootloaderDevice = (
+    typedCall: jest.Mock,
+    serialNo = 'SN_PRO_ORIG',
+    path = 'SN_PRO_ORIG'
+  ) => {
+    const commands = { typedCall, mainId: path, disposed: false };
+    const device = {
+      features: {
+        bootloader_mode: true,
+        bootloader_version: '2.5.0',
+        onekey_serial_no: serialNo,
+        firmwarePresent: true,
+      },
+      originalDescriptor: {
+        id: path,
+        path,
+        commType: 'usb' as const,
+        protocolType: 'V1' as const,
+      },
+      mainId: path,
+      commands,
+      emit: jest.fn(),
+      getCurrentDeviceType: () => EDeviceType.Pro,
+      getCurrentSerialNo: () => serialNo,
+      getCurrentDeviceId: () => 'DEV_ORIG',
+      isBootloader: () => true,
+      getCommands: () => commands,
+      toMessageObject: () => ({}),
+      updateFromCache: jest.fn(),
+      acquire: jest.fn(async () => {
+        device.mainId = `${path}-reacquired`;
+      }),
+      deviceConnector: {
+        enumerate: jest.fn().mockResolvedValue({
+          descriptors: [{ id: path, path, commType: 'usb', protocolType: 'V1' }],
+        }),
+      },
+    };
+    return device as unknown as Device & {
+      acquire: jest.Mock;
+      updateFromCache: jest.Mock;
+      commands: { mainId: string; disposed: boolean };
+    };
+  };
+
+  it('reconnects and retries in place when USB link fails on offset 0 (overwrite=true)', async () => {
+    jest.spyOn(utils, 'wait').mockResolvedValue(undefined);
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+
+    const chunkSize = 128 * 1024;
+    const source: FirmwareByteSource = {
+      size: chunkSize,
+      readAt: jest.fn((_offset: number, length: number) => Promise.resolve(new ArrayBuffer(length))),
+      close: jest.fn(() => Promise.resolve()),
+    };
+
+    const emmcWrites: Array<{ offset: number; overwrite: boolean; append: boolean; mainId: string }> =
+      [];
+    let failFirstWrite = true;
+    const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
+      if (method === 'EmmcFileWrite') {
+        emmcWrites.push({
+          offset: params.file.offset,
+          overwrite: params.overwrite,
+          append: params.append,
+          mainId: device.commands.mainId,
+        });
+        if (failFirstWrite) {
+          failFirstWrite = false;
+          return Promise.reject(
+            ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer failed')
+          );
+        }
+        return Promise.resolve({
+          type: 'EmmcFile',
+          message: { processed_byte: params.file.len },
+        });
+      }
+      if (method === 'FirmwareUpdateEmmc') {
+        return Promise.resolve({ type: 'Success', message: { message: 'ok' } });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${method}`));
+    });
+
+    const device = createProBootloaderDevice(typedCall);
+    const reconnectedCandidate = createProBootloaderDevice(typedCall);
+    jest.spyOn(DevicePool, 'getDevices').mockResolvedValue({
+      devices: {},
+      deviceList: [reconnectedCandidate],
+    });
+
+    await expect(
+      uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
+    ).resolves.toEqual({ message: 'ok' });
+
+    expect(device.acquire).toHaveBeenCalledTimes(1);
+    expect(emmcWrites).toEqual([
+      { offset: 0, overwrite: true, append: false, mainId: 'SN_PRO_ORIG' },
+      { offset: 0, overwrite: true, append: false, mainId: 'SN_PRO_ORIG-reacquired' },
+    ]);
+  });
+
+  it('reconnects and restarts staging from offset 0 when USB link fails on an append chunk (offset > 0)', async () => {
+    jest.spyOn(utils, 'wait').mockResolvedValue(undefined);
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+
+    const chunkSize = 128 * 1024;
+    const source: FirmwareByteSource = {
+      size: chunkSize * 2,
+      readAt: jest.fn((_offset: number, length: number) => Promise.resolve(new ArrayBuffer(length))),
+      close: jest.fn(() => Promise.resolve()),
+    };
+
+    const emmcWrites: Array<{ offset: number; overwrite: boolean; append: boolean }> = [];
+    let failFirstAppend = true;
+    const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
+      if (method === 'EmmcFileWrite') {
+        emmcWrites.push({
+          offset: params.file.offset,
+          overwrite: params.overwrite,
+          append: params.append,
+        });
+        if (params.file.offset > 0 && failFirstAppend) {
+          failFirstAppend = false;
+          return Promise.reject(
+            ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer failed')
+          );
+        }
+        return Promise.resolve({
+          type: 'EmmcFile',
+          message: { processed_byte: params.file.len },
+        });
+      }
+      if (method === 'FirmwareUpdateEmmc') {
+        return Promise.resolve({ type: 'Success', message: { message: 'ok' } });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${method}`));
+    });
+
+    const device = createProBootloaderDevice(typedCall);
+    const reconnectedCandidate = createProBootloaderDevice(typedCall);
+    jest.spyOn(DevicePool, 'getDevices').mockResolvedValue({
+      devices: {},
+      deviceList: [reconnectedCandidate],
+    });
+
+    await expect(
+      uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
+    ).resolves.toEqual({ message: 'ok' });
+
+    expect(device.acquire).toHaveBeenCalledTimes(1);
+    expect(emmcWrites).toEqual([
+      { offset: 0, overwrite: true, append: false },
+      { offset: chunkSize, overwrite: false, append: true },
+      // After link loss on append chunk, staging restarts cleanly at offset 0 with overwrite=true.
+      { offset: 0, overwrite: true, append: false },
+      { offset: chunkSize, overwrite: false, append: true },
+    ]);
+  });
+
+  it('refuses to reconnect to a different bootloader device when serial number does not match', async () => {
+    jest.spyOn(utils, 'wait').mockResolvedValue(undefined);
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+
+    const chunkSize = 128 * 1024;
+    const source: FirmwareByteSource = {
+      size: chunkSize,
+      readAt: jest.fn((_offset: number, length: number) => Promise.resolve(new ArrayBuffer(length))),
+      close: jest.fn(() => Promise.resolve()),
+    };
+
+    const typedCall = jest.fn(() =>
+      Promise.reject(ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer failed'))
+    );
+
+    const device = createProBootloaderDevice(typedCall, 'SN_PRO_ORIG', 'SN_PRO_ORIG');
+    const differentDevice = createProBootloaderDevice(typedCall, 'SN_PRO_OTHER', 'SN_PRO_OTHER');
+    jest.spyOn(DevicePool, 'getDevices').mockResolvedValue({
+      devices: {},
+      deviceList: [differentDevice],
+    });
+
+    await expect(
+      uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
+    ).rejects.toMatchObject({ errorCode: HardwareErrorCode.EmmcFileWriteFirmwareError });
+
+    expect(device.acquire).not.toHaveBeenCalled();
+    expect(device.updateFromCache).not.toHaveBeenCalled();
   });
 });

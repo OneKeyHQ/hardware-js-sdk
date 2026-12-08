@@ -24,6 +24,95 @@ import type { FirmwareByteSource } from './FirmwareArtifactSource';
 const NEW_BOOT_UPRATE_FIRMWARE_VERSION = '2.4.5';
 const SESSION_ERROR = 'session not found';
 const FIRMWARE_UPDATE_CONFIRM = 'Firmware install confirmed';
+const MAX_EMMC_STAGING_RESTARTS = 3;
+
+class EmmcRestartStagingError extends Error {
+  constructor() {
+    super('Restart eMMC firmware staging from offset 0');
+    this.name = 'EmmcRestartStagingError';
+  }
+}
+
+type OriginalUsbIdentity = {
+  serialNo?: string;
+  deviceId?: string;
+  path?: string;
+  protocolType?: Device['originalDescriptor']['protocolType'];
+};
+
+const getOriginalUsbIdentity = (device: Device): OriginalUsbIdentity => ({
+  serialNo: device.getCurrentSerialNo?.() || undefined,
+  deviceId: device.getCurrentDeviceId?.() || undefined,
+  path: device.originalDescriptor?.path || undefined,
+  protocolType: device.originalDescriptor?.protocolType,
+});
+
+const matchesOriginalBootloaderDevice = (
+  expected: OriginalUsbIdentity,
+  candidate: Device | undefined
+): candidate is Device => {
+  if (!candidate || !candidate.isBootloader()) {
+    return false;
+  }
+  const candidateSerialNo = candidate.getCurrentSerialNo?.() || undefined;
+  if (expected.serialNo && candidateSerialNo) {
+    return candidateSerialNo === expected.serialNo;
+  }
+  const candidateDeviceId = candidate.getCurrentDeviceId?.() || undefined;
+  if (expected.deviceId && candidateDeviceId) {
+    return candidateDeviceId === expected.deviceId;
+  }
+  const candidatePath = candidate.originalDescriptor?.path || undefined;
+  if (expected.path && !/^0+$/.test(expected.path) && candidatePath) {
+    return candidatePath === expected.path;
+  }
+  return true;
+};
+
+const isUsbLinkFailureError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const err = error as {
+    errorCode?: unknown;
+    message?: string;
+    response?: { data?: string };
+  };
+  if (
+    (err.message && err.message.indexOf(SESSION_ERROR) > -1) ||
+    (err.response?.data && err.response.data.indexOf(SESSION_ERROR) > -1)
+  ) {
+    return true;
+  }
+  return (
+    err.errorCode === HardwareErrorCode.NetworkError ||
+    err.errorCode === HardwareErrorCode.DeviceNotFound
+  );
+};
+
+const reconnectOriginalBootloaderUsbDevice = async (
+  device: Device,
+  expected: OriginalUsbIdentity
+): Promise<boolean> => {
+  const deviceDiff = await device.deviceConnector?.enumerate();
+  const devicesDescriptor = deviceDiff?.descriptors ?? [];
+  const { deviceList } = await DevicePool.getDevices(devicesDescriptor, undefined, {
+    connectProtocol: expected.protocolType,
+  });
+  const matchedDevices = deviceList.filter(candidate =>
+    matchesOriginalBootloaderDevice(expected, candidate)
+  );
+  if (matchedDevices.length !== 1) {
+    return false;
+  }
+  device.updateFromCache(matchedDevices[0]);
+  await device.acquire(expected.protocolType);
+  if (device.commands) {
+    device.commands.disposed = false;
+  }
+  device.getCommands().mainId = device.mainId ?? '';
+  return true;
+};
 
 const Log = getLogger(LoggerNames.Method);
 
@@ -307,26 +396,51 @@ const newTouchUpdateProcess = async (
   const perPackageSize = isBle ? 16 : 128;
   const chunkSize = 1024 * perPackageSize;
   const totalChunks = Math.ceil(source.size / chunkSize);
-  let offset = 0;
-  for (let i = 0; i < totalChunks; i++) {
-    const chunkStart = i * chunkSize;
-    const chunkEnd = Math.min(chunkStart + chunkSize, source.size);
-    const chunkLength = chunkEnd - chunkStart;
-    const chunk = await source.readAt(chunkStart, chunkLength);
-    const overwrite = i === 0;
-    const progress = Math.round(((i + 1) / totalChunks) * 100);
-    const writeRes = await emmcFileWriteWithRetry(
-      device,
-      filePath,
-      chunkLength,
-      offset,
-      chunk,
-      overwrite,
-      progress
-    );
-    // @ts-expect-error
-    offset += writeRes.message.processed_byte;
-    postProgressMessage(device, progress, 'transferData', postMessage);
+  for (let stagingAttempt = 0; stagingAttempt <= MAX_EMMC_STAGING_RESTARTS; stagingAttempt++) {
+    let offset = 0;
+    let shouldRestartStaging = false;
+    for (let i = 0; i < totalChunks; i++) {
+      const chunkStart = i * chunkSize;
+      const chunkEnd = Math.min(chunkStart + chunkSize, source.size);
+      const chunkLength = chunkEnd - chunkStart;
+      const chunk = await source.readAt(chunkStart, chunkLength);
+      const overwrite = i === 0;
+      const progress = Math.round(((i + 1) / totalChunks) * 100);
+      try {
+        const writeRes = await emmcFileWriteWithRetry(
+          device,
+          filePath,
+          chunkLength,
+          offset,
+          chunk,
+          overwrite,
+          progress
+        );
+        // @ts-expect-error
+        offset += writeRes.message.processed_byte;
+        postProgressMessage(device, progress, 'transferData', postMessage);
+      } catch (error) {
+        if (error instanceof EmmcRestartStagingError) {
+          if (stagingAttempt < MAX_EMMC_STAGING_RESTARTS) {
+            Log.warn(
+              `Restarting eMMC firmware staging from offset 0 after USB link recovery (${
+                stagingAttempt + 1
+              }/${MAX_EMMC_STAGING_RESTARTS})`
+            );
+            shouldRestartStaging = true;
+            break;
+          }
+          throw ERRORS.TypedError(
+            HardwareErrorCode.EmmcFileWriteFirmwareError,
+            'transfer data error'
+          );
+        }
+        throw error;
+      }
+    }
+    if (!shouldRestartStaging) {
+      break;
+    }
   }
 
   postConfirmationMessage(device);
@@ -448,6 +562,7 @@ const emmcFileWriteWithRetry = async (
     return writeRes;
   };
 
+  const originalIdentity = getOriginalUsbIdentity(device);
   let retryCount = 10;
   while (retryCount > 0) {
     try {
@@ -455,6 +570,12 @@ const emmcFileWriteWithRetry = async (
       return result;
     } catch (error) {
       Log.error(`emmcWrite error: `, error);
+      if (
+        error?.errorCode === HardwareErrorCode.DeviceInterruptedFromOutside ||
+        error?.errorCode === HardwareErrorCode.DeviceInterruptedFromUser
+      ) {
+        throw error;
+      }
       retryCount--;
       if (retryCount === 0) {
         throw ERRORS.TypedError(
@@ -473,19 +594,18 @@ const emmcFileWriteWithRetry = async (
           device.originalDescriptor.protocolType
         );
         await device.initialize();
-      } else if (
-        error?.message?.indexOf(SESSION_ERROR) > -1 ||
-        error?.response?.data?.indexOf(SESSION_ERROR) > -1
-      ) {
-        const deviceDiff = await device.deviceConnector?.enumerate();
-        const devicesDescriptor = deviceDiff?.descriptors ?? [];
-        const { deviceList } = await DevicePool.getDevices(devicesDescriptor, undefined, {
-          connectProtocol: device.originalDescriptor.protocolType,
-        });
-        if (deviceList.length === 1 && deviceList[0]?.isBootloader()) {
-          device.updateFromCache(deviceList[0]);
-          await device.acquire();
-          device.getCommands().mainId = device.mainId ?? '';
+      } else if (isUsbLinkFailureError(error)) {
+        let reconnected = false;
+        try {
+          reconnected = await reconnectOriginalBootloaderUsbDevice(device, originalIdentity);
+        } catch (reconnectError) {
+          Log.error('emmcWrite USB reconnect failed: ', reconnectError);
+        }
+        // Only offset=0 with overwrite=true is idempotent in place; if a link failure
+        // occurred on an append chunk (offset > 0), restart staging from offset 0 once
+        // the original bootloader device has been re-acquired.
+        if (reconnected && !(offset === 0 && overwrite)) {
+          throw new EmmcRestartStagingError();
         }
       }
       await wait(3000);
