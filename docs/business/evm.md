@@ -160,12 +160,12 @@ EIP-712 结构化数据签名的统一入口。SDK 内部根据设备能力与�
   - 固件 < 2.2.0 → SDK 内部兼容性降级
 - Touch / Pro：
   - 默认解析签名
-  - 若数据包含嵌套数组或数据量过大 → 哈希盲签
-  - 固件要求：嵌套数组签名能力需固件 ≥ 4.2.0；更大数据阈值在固件 ≥ 4.4.0 生效（从 1KB 提升到 1.5KB）
+  - 若数据包含嵌套数组或任意动态字段（`string` / `bytes`）超出固件阈值，或在结构化签名遇到固件长度/内存溢出时（仅在调用方提供了 `domainHash`/`messageHash` 时）→ 使用调用方提供的哈希走哈希盲签；未提供哈希则不隐式降级
+  - 固件要求：嵌套数组与哈希盲签能力需固件 ≥ 4.2.0；更大数据阈值在固件 ≥ 4.4.0 生效（从 1KB 提升到 1.5KB）
 - Pro2 / Neo（Protocol V2）：
   - 默认解析签名，包含 `SafeTx`、`SafeTxMultiSig` 等结构化数据
-  - `message.data` 不超过 1536 bytes 时保留结构化解析路径；超过 1536 bytes 或包含嵌套数组时转为哈希盲签
-  - 哈希盲签要求调用方同时提供 `domainHash` 与 `messageHash`
+  - 任意动态字段（`string` / `bytes`，含 `message.data`）不超过 1536 bytes 时保留结构化解析路径；超过 1536 bytes、包含嵌套数组或结构化签名遇到长度/内存溢出时（在调用方提供哈希时）转为哈希盲签
+  - 哈希盲签要求调用方提供 `domainHash`（非 `EIP712Domain` 仅域请求时同时需 `messageHash`；仅域请求不传 `message_hash`）
 
 注意：`evmSignMessageEIP712` 已标记为 deprecated，但为了兼容现有调用仍然公开导出。新接入应统一使用 `evmSignTypedData`；迁移完成前不要声称旧方法已经从 SDK 删除。
 
