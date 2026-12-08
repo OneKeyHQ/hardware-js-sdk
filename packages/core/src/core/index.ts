@@ -541,9 +541,11 @@ const onCallDevice = async (
       );
     }
 
+    const pendingBarrierKey =
+      method.connectId || device.originalDescriptor?.id || device.mainId || '';
     await requestQueue.waitForTask(task, () =>
       waitForPendingPromise(
-        method.connectId ?? '',
+        pendingBarrierKey,
         getPrePendingCallPromise,
         removePrePendingCallPromise
       )
@@ -1210,6 +1212,10 @@ async function connectDeviceForBle(
     if (!canSkipInitialize(method, device)) {
       const initOptions = parseInitOptions(method);
       await device.initialize(initOptions);
+      if (abortSignal?.aborted || device.wasInterruptedByUser()) {
+        device.clearPreInitialized();
+        throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromUser);
+      }
       device.markPreInitialized({
         passphraseState: initOptions.passphraseState,
       });
