@@ -910,9 +910,21 @@ const onCallDevice = async (
   }
 };
 
+const BLE_MAC_OR_UUID_REGEX =
+  /^(([0-9a-f]{2}[:-]){5}[0-9a-f]{2}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
 async function initDeviceList(method: BaseMethod, abortSignal?: AbortSignal) {
   const env = DataManager.getSettings('env');
-  if (DataManager.isBleConnect(env) && method.connectId) {
+  const shouldSkipCombinedEnumerate =
+    env === 'react-native-combined' &&
+    Boolean(method.connectId) &&
+    (BLE_MAC_OR_UUID_REGEX.test(method.connectId as string) ||
+      deviceCacheMap.get(method.connectId as string)?.originalDescriptor?.commType === 'ble');
+  if (
+    DataManager.isBleConnect(env) &&
+    method.connectId &&
+    (env !== 'react-native-combined' || shouldSkipCombinedEnumerate)
+  ) {
     await TransportManager.configure();
     return;
   }
@@ -1489,6 +1501,15 @@ const ensureConnected = async (
             await connectDeviceForBle(method, device, abortSignal);
           }
           resolve(device);
+          return;
+        }
+        if (
+          !DataManager.isBleConnect(env) &&
+          TransportManager.transport?.hasDeniedUsbPermission?.()
+        ) {
+          reject(
+            ERRORS.TypedError(HardwareErrorCode.WebUsbDeviceAccessError, 'USB permission denied')
+          );
           return;
         }
       } catch (error) {

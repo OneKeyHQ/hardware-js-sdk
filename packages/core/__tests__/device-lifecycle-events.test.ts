@@ -2287,4 +2287,115 @@ describe('public device lifecycle events', () => {
     initSpy.mockRestore();
     getStateRunSpy.mockRestore();
   });
+
+  test('react-native-combined reconnects a saved V1 firmware serial even after BLE fallback when USB path differs from serial', async () => {
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-combined' as never);
+    jest.spyOn(DataManager, 'checkAndReloadData').mockResolvedValue(undefined);
+    jest.spyOn(TransportManager, 'configure').mockResolvedValue(undefined);
+    DataManager.setActiveCommType('ble');
+
+    const transportMock = {
+      enumerate: jest.fn(() => {
+        DataManager.setActiveCommType('usb');
+        return Promise.resolve([
+          {
+            id: 'usb-1209-53c1-OneKey',
+            path: 'usb-1209-53c1-OneKey',
+            name: 'OneKey',
+            commType: 'usb' as const,
+          },
+        ]);
+      }),
+      acquire: jest.fn().mockResolvedValue('usb-1209-53c1-OneKey'),
+      release: jest.fn().mockResolvedValue(undefined),
+      call: jest.fn(),
+      post: jest.fn(),
+      read: jest.fn(),
+      cancel: jest.fn().mockResolvedValue(undefined),
+      stop: jest.fn().mockResolvedValue(undefined),
+      getProtocolType: jest.fn(() => 'V1'),
+      configured: true,
+    };
+    TransportManager.transport = transportMock as never;
+
+    const initSpy = jest
+      .spyOn(Device.prototype, 'initialize')
+      .mockImplementation(function (this: Device) {
+        this.features = {
+          protocol: 'V1',
+          deviceType: EDeviceType.Classic1s,
+          onekey_serial_no: 'B24_V1_FW_SERIAL',
+          serialNo: 'B24_V1_FW_SERIAL',
+          initialized: true,
+        } as never;
+        return Promise.resolve();
+      });
+    const getStateRunSpy = jest
+      .spyOn(GetDeviceState.prototype, 'run')
+      .mockResolvedValue({ mode: 'normal' } as never);
+
+    core = initCore();
+    initConnector();
+
+    await expect(
+      core.handleMessage({
+        id: 710,
+        event: IFRAME.CALL,
+        type: IFRAME.CALL,
+        payload: {
+          method: 'getDeviceState',
+          connectId: 'B24_V1_FW_SERIAL',
+          retryCount: 0,
+        },
+      } as CoreMessage)
+    ).resolves.toMatchObject({ success: true });
+
+    expect(transportMock.enumerate).toHaveBeenCalledTimes(1);
+    expect(transportMock.acquire).toHaveBeenCalledWith(
+      expect.objectContaining({ path: 'usb-1209-53c1-OneKey' })
+    );
+
+    initSpy.mockRestore();
+    getStateRunSpy.mockRestore();
+  });
+
+  test('react-native-usb reports WebUsbDeviceAccessError instead of DeviceNotFound when user denies USB permission', async () => {
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+    jest.spyOn(DataManager, 'checkAndReloadData').mockResolvedValue(undefined);
+    jest.spyOn(TransportManager, 'configure').mockResolvedValue(undefined);
+
+    const transportMock = {
+      enumerate: jest.fn().mockResolvedValue([]),
+      hasDeniedUsbPermission: jest.fn(() => true),
+      acquire: jest.fn(),
+      release: jest.fn().mockResolvedValue(undefined),
+      call: jest.fn(),
+      post: jest.fn(),
+      read: jest.fn(),
+      cancel: jest.fn().mockResolvedValue(undefined),
+      stop: jest.fn().mockResolvedValue(undefined),
+      getProtocolType: jest.fn(() => undefined),
+      configured: true,
+    };
+    TransportManager.transport = transportMock as never;
+
+    core = initCore();
+    initConnector();
+
+    await expect(
+      core.handleMessage({
+        id: 711,
+        event: IFRAME.CALL,
+        type: IFRAME.CALL,
+        payload: {
+          method: 'getDeviceState',
+          connectId: 'SN_DENIED_USB',
+          retryCount: 0,
+        },
+      } as CoreMessage)
+    ).resolves.toMatchObject({
+      success: false,
+      payload: { code: HardwareErrorCode.WebUsbDeviceAccessError },
+    });
+  });
 });

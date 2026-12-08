@@ -513,6 +513,10 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     return this.permissionWaitTotalMs;
   }
 
+  hasDeniedUsbPermission(): boolean {
+    return this.deniedHandles.size > 0;
+  }
+
   setPriorityMode(enabled: boolean): Promise<void> {
     this.priorityMode = enabled;
     return setUsbPriorityMode(enabled);

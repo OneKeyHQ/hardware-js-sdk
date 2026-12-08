@@ -33,47 +33,54 @@ class EmmcRestartStagingError extends Error {
   }
 }
 
+const normalizeHardwareSerialNo = (serialNo?: string | null): string | undefined => {
+  const trimmed = serialNo?.trim();
+  if (!trimmed || /^0+$/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+};
+
 type OriginalUsbIdentity = {
   serialNo?: string;
   deviceId?: string;
-  path?: string;
   usbHandle?: unknown;
   protocolType?: Device['originalDescriptor']['protocolType'];
 };
 
 const getOriginalUsbIdentity = (device: Device): OriginalUsbIdentity => ({
-  serialNo: device.getCurrentSerialNo?.() || undefined,
+  serialNo: normalizeHardwareSerialNo(device.getCurrentSerialNo?.()),
   deviceId: device.getCurrentDeviceId?.() || undefined,
-  path: device.originalDescriptor?.path || undefined,
   usbHandle: (device.originalDescriptor as { device?: unknown } | undefined)?.device,
   protocolType: device.originalDescriptor?.protocolType,
 });
 
-const matchesOriginalBootloaderDevice = (
+const matchesLiveBootloaderIdentity = (
   expected: OriginalUsbIdentity,
-  candidate: Device | undefined
-): candidate is Device => {
-  if (!candidate || !candidate.isBootloader()) {
+  liveFeatures: Record<string, unknown> | undefined,
+  candidateHandle: unknown
+): boolean => {
+  if (!liveFeatures?.bootloader_mode) {
     return false;
   }
-  const candidateSerialNo = candidate.getCurrentSerialNo?.() || undefined;
-  if (expected.serialNo && candidateSerialNo) {
-    return candidateSerialNo === expected.serialNo;
+  const liveSerialNo = normalizeHardwareSerialNo(
+    (liveFeatures.onekey_serial_no as string | undefined) ||
+      (liveFeatures.serial_no as string | undefined) ||
+      (liveFeatures.serialNo as string | undefined)
+  );
+  if (expected.serialNo) {
+    return liveSerialNo === expected.serialNo;
   }
-  const candidateDeviceId = candidate.getCurrentDeviceId?.() || undefined;
-  if (expected.deviceId && candidateDeviceId) {
-    return candidateDeviceId === expected.deviceId;
+  const liveDeviceId = (liveFeatures.device_id as string | undefined) || undefined;
+  if (expected.deviceId) {
+    return liveDeviceId === expected.deviceId;
   }
-  const candidatePath = candidate.originalDescriptor?.path || undefined;
-  if (expected.path && !/^0+$/.test(expected.path) && candidatePath) {
-    return candidatePath === expected.path;
-  }
-  const candidateHandle = (candidate.originalDescriptor as { device?: unknown } | undefined)
-    ?.device;
+  // When neither serialNo nor deviceId is available on the original device, never trust
+  // a synthesized or placeholder path alone; require the exact same native USB handle.
   if (expected.usbHandle !== undefined && candidateHandle !== undefined) {
     return candidateHandle === expected.usbHandle;
   }
-  // Fail closed: never stage firmware on a bootloader whose identity cannot be
+  // Fail closed: never stage firmware on a bootloader whose live identity cannot be
   // positively verified against the original target.
   return false;
 };
@@ -105,22 +112,57 @@ const reconnectOriginalBootloaderUsbDevice = async (
 ): Promise<boolean> => {
   const deviceDiff = await device.deviceConnector?.enumerate();
   const devicesDescriptor = deviceDiff?.descriptors ?? [];
-  const { deviceList } = await DevicePool.getDevices(devicesDescriptor, undefined, {
-    connectProtocol: expected.protocolType,
-  });
-  const matchedDevices = deviceList.filter(candidate =>
-    matchesOriginalBootloaderDevice(expected, candidate)
-  );
-  if (matchedDevices.length !== 1) {
+  // Require an unambiguous candidate descriptor (never guess across multiple peripherals
+  // without a unique verified match).
+  const candidateDescriptors =
+    devicesDescriptor.length === 1
+      ? devicesDescriptor
+      : devicesDescriptor.filter(d => {
+          const candidateHandle = (d as { device?: unknown }).device;
+          if (expected.usbHandle !== undefined && candidateHandle !== undefined) {
+            return candidateHandle === expected.usbHandle;
+          }
+          return Boolean(expected.serialNo && d.path === expected.serialNo);
+        });
+  if (candidateDescriptors.length !== 1) {
     return false;
   }
-  device.updateFromCache(matchedDevices[0]);
-  await device.acquire(expected.protocolType, { throwOnRunPromiseError: true });
-  if (device.commands) {
-    device.commands.disposed = false;
+  const [descriptor] = candidateDescriptors;
+  const candidateHandle = (descriptor as { device?: unknown }).device;
+  if (
+    !expected.serialNo &&
+    !expected.deviceId &&
+    (expected.usbHandle === undefined || candidateHandle !== expected.usbHandle)
+  ) {
+    return false;
   }
-  device.getCommands().mainId = device.mainId ?? '';
-  return true;
+
+  // Acquire the candidate and verify its LIVE bootloader identity via non-interactive
+  // GetFeatures on the exact session that will receive subsequent writes (no cached
+  // DevicePool features and no TOCTOU gap between probe and write sessions).
+  const previousDescriptor = device.originalDescriptor;
+  device.updateDescriptor?.(descriptor, true);
+  try {
+    await device.acquire(expected.protocolType, { throwOnRunPromiseError: true });
+    if (device.commands) {
+      device.commands.disposed = false;
+    }
+    device.getCommands().mainId = device.mainId ?? '';
+
+    const typedCall = device.getCommands().typedCall.bind(device.getCommands());
+    const liveFeaturesRes = await typedCall('GetFeatures', 'Features', {}, { timeoutMs: 5000 });
+    const liveFeatures = liveFeaturesRes?.message as Record<string, unknown> | undefined;
+    if (!matchesLiveBootloaderIdentity(expected, liveFeatures, candidateHandle)) {
+      await device.release?.().catch(() => undefined);
+      device.updateDescriptor?.(previousDescriptor, true);
+      return false;
+    }
+    return true;
+  } catch (error) {
+    await device.release?.().catch(() => undefined);
+    device.updateDescriptor?.(previousDescriptor, true);
+    throw error;
+  }
 };
 
 const Log = getLogger(LoggerNames.Method);

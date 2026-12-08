@@ -173,6 +173,11 @@ export type Transport = {
   // before the connection deadline so probing keeps its full timeout budget.
   getPermissionWaitTimeMs?: () => number;
 
+  // Optional: reports whether an attached USB device was explicitly denied
+  // permission by the user in this plug session, so Core can surface a
+  // permission error instead of DeviceNotFound.
+  hasDeniedUsbPermission?: () => boolean;
+
   // reset the session of the transport
   // used to reset the session of the transport when the session is not valid
   disconnect?: (session: string) => Promise<void>;
