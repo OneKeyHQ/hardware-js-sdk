@@ -158,6 +158,8 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
 
   private permissionTimeouts = new Map<string, () => void>();
 
+  private permissionWaitTotalMs = 0;
+
   // In-flight native requestPermission Promises, kept until they settle even after the JS timeout.
   // JS cannot dismiss the Android system dialog; starting another request would stack dialogs.
   // Kotlin promises stay until the permission broadcast, detach, or invalidate().
@@ -387,7 +389,10 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
             name: 'OneKey',
             commType: 'usb' as const,
             debug: false,
-          },
+            // Native plug-session handle used by Core to distinguish swapped USB devices
+            // that share a placeholder serial/path without probing active endpoints.
+            device: d.handle,
+          } as OneKeyDeviceInfo,
         ];
       });
     } catch (error) {
@@ -504,6 +509,10 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     return Promise.allSettled(Array.from(this.permissionRequests.values())).then(() => undefined);
   }
 
+  getPermissionWaitTimeMs(): number {
+    return this.permissionWaitTotalMs;
+  }
+
   setPriorityMode(enabled: boolean): Promise<void> {
     this.priorityMode = enabled;
     return setUsbPriorityMode(enabled);
@@ -550,7 +559,12 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     }
     const encodeBuffers = ProtocolV1.encodeMessageChunks(messages, name, data);
     await this.sendAllChunks(path, encodeBuffers);
-    const resData = await this.receiveData(path, this.getOpenDevice(path), options?.timeoutMs);
+    const resData = await this.receiveData(
+      path,
+      this.getOpenDevice(path),
+      options?.timeoutMs,
+      options?.waitForUserInteraction === true
+    );
     if (typeof resData !== 'string') {
       throw ERRORS.TypedError(HardwareErrorCode.NetworkError, 'Returning data is not string.');
     }
@@ -715,10 +729,12 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     }
 
     const native = getOneKeyUsbModule();
+    const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
 
     const cleanup = () => {
+      this.permissionWaitTotalMs += Math.max(0, Date.now() - startedAt);
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
@@ -1429,11 +1445,16 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     return this.callProtocolV2Usb(path, name, data, options);
   }
 
-  private async receiveData(path: string, _dev: OpenDevice, timeoutMs?: number): Promise<string> {
+  private async receiveData(
+    path: string,
+    _dev: OpenDevice,
+    timeoutMs?: number,
+    waitForUserInteraction = false
+  ): Promise<string> {
     const deadline = timeoutMs ? Date.now() + timeoutMs : undefined;
-    const readPacket = async () => {
+    const readPacket = async (allowIndefiniteTimeout: boolean) => {
       const transferIn = this.transferInWithRetry(path, PACKET_SIZE, {
-        waitIndefinitelyOnTimeout: true,
+        waitIndefinitelyOnTimeout: allowIndefiniteTimeout,
         deadline,
       });
       return deadline
@@ -1441,7 +1462,14 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
         : transferIn;
     };
 
-    const firstPacket = await readPacket();
+    // Only wait across native 30s USB_TIMEOUTs on the initial response packet when Core
+    // explicitly opts into unbounded user interaction (e.g. ButtonAck / PinMatrixAck)
+    // or specifies a call deadline longer than TRANSFER_TIMEOUT_MS. Non-interactive
+    // V1 calls (e.g. GetFeatures) remain finitely bounded.
+    const waitOnFirstPacketTimeout =
+      waitForUserInteraction ||
+      (deadline !== undefined && deadline - Date.now() > TRANSFER_TIMEOUT_MS);
+    const firstPacket = await readPacket(waitOnFirstPacketTimeout);
     const firstData = skipReportByte(firstPacket);
     const { length, typeId, restBuffer } = ProtocolV1.decodeFirstChunk(toArrayBuffer(firstData));
 
@@ -1466,7 +1494,9 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     }
 
     while (Number(decoded.offset) < lengthWithHeader) {
-      const packet = await readPacket();
+      // Continuation chunks of an already-started V1 response never wait for user
+      // confirmation and must remain finitely bounded.
+      const packet = await readPacket(false);
       const pktData = skipReportByte(packet);
       if (pktData.byteLength === 0) {
         throw ERRORS.TypedError(HardwareErrorCode.NetworkError, 'Empty USB packet payload');

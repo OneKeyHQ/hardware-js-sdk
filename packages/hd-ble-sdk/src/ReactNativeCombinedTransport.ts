@@ -366,6 +366,10 @@ export default class ReactNativeCombinedTransport implements Transport {
     return this.usbTransport.getPermissionWaitPromise();
   }
 
+  getPermissionWaitTimeMs(): number {
+    return this.usbTransport.getPermissionWaitTimeMs();
+  }
+
   async cancel(session?: string): Promise<void> {
     if (session) {
       const owner =

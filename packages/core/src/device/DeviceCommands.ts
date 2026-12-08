@@ -124,10 +124,12 @@ function shouldReduceDebugForCall(type: string) {
  */
 const stripInteractiveAckTimeout = (
   options?: TransportCallOptions
-): TransportCallOptions | undefined => {
-  if (!options) return options;
-  const { timeoutMs: _timeoutMs, ...rest } = options;
-  return rest;
+): TransportCallOptions => {
+  const { timeoutMs: _timeoutMs, ...rest } = options ?? {};
+  return {
+    ...rest,
+    waitForUserInteraction: true,
+  };
 };
 
 const assertType = (res: DefaultMessageResponse, resType: string | string[]) => {

@@ -1354,7 +1354,9 @@ const ensureConnected = async (
         }
       }
       let timedOut = false;
-      const armPollTimeout = () => {
+      let permissionWaitBaselineMs =
+        TransportManager.transport?.getPermissionWaitTimeMs?.() ?? 0;
+      const armPollTimeout = (delayMs = TIME_OUT) => {
         clearPollTimer();
         timer = setTimeout(() => {
           timer = null;
@@ -1363,7 +1365,7 @@ const ensureConnected = async (
           }
           // If the transport is awaiting a bounded system permission prompt
           // (e.g. Android USB Host dialog), suspend the connection timeout until
-          // the prompt settles, then budget TIME_OUT for probing/initialization.
+          // the prompt settles, then budget full TIME_OUT for probing/initialization.
           const permissionWait = TransportManager.transport?.getPermissionWaitPromise?.();
           if (permissionWait) {
             permissionWait.then(
@@ -1377,15 +1379,34 @@ const ensureConnected = async (
                   reject(ERRORS.TypedError(HardwareErrorCode.PollingStop));
                   return;
                 }
-                armPollTimeout();
+                permissionWaitBaselineMs =
+                  TransportManager.transport?.getPermissionWaitTimeMs?.() ??
+                  permissionWaitBaselineMs;
+                armPollTimeout(TIME_OUT);
               },
               () => {
                 if (pollSettled || timedOut || abort()) {
                   return;
                 }
-                armPollTimeout();
+                permissionWaitBaselineMs =
+                  TransportManager.transport?.getPermissionWaitTimeMs?.() ??
+                  permissionWaitBaselineMs;
+                armPollTimeout(TIME_OUT);
               }
             );
+            return;
+          }
+          // If permission cleared shortly before this timer fired, credit the
+          // time spent waiting on the user prompt so probing keeps its full budget.
+          const currentPermissionWaitMs =
+            TransportManager.transport?.getPermissionWaitTimeMs?.() ?? permissionWaitBaselineMs;
+          const spentInPermissionMs = Math.max(
+            0,
+            currentPermissionWaitMs - permissionWaitBaselineMs
+          );
+          if (spentInPermissionMs > 0) {
+            permissionWaitBaselineMs = currentPermissionWaitMs;
+            armPollTimeout(Math.min(spentInPermissionMs, TIME_OUT));
             return;
           }
           timedOut = true;
@@ -1393,7 +1414,7 @@ const ensureConnected = async (
           pollAbortController.abort();
           cleanupPollAbort();
           reject(ERRORS.TypedError(HardwareErrorCode.PollingTimeout));
-        }, TIME_OUT);
+        }, delayMs);
       };
       armPollTimeout();
 

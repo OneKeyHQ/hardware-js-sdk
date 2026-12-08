@@ -1327,14 +1327,15 @@ describe('ReactNativeUsbTransport', () => {
     expect(mockNativeState.closed).toContain(DEVICE_HANDLE);
   });
 
-  test('Protocol V1 reads continue across native USB timeouts without replaying the request and stop on cancel or deadline', async () => {
+  test('Protocol V1 interactive calls poll across native USB timeouts while non-interactive calls and continuation chunks remain bounded', async () => {
     mockNativeState.onTransferOut = () => {
       mockNativeState.inQueue.push(v1SuccessPacket());
     };
     const transport = createTransport();
     await transport.acquire({ path: DEVICE_SERIAL, expectedProtocol: 'V1' });
 
-    // 1. Multiple native USB_TIMEOUTs followed by a valid V1 response -> succeeds without replaying write.
+    // 1. Interactive call (waitForUserInteraction: true) polls across native USB_TIMEOUTs
+    // without replaying the request and succeeds when the user confirms.
     mockNativeState.lastOut = [];
     mockNativeState.inQueue = [];
     mockNativeState.onTransferOut = undefined;
@@ -1346,13 +1347,47 @@ describe('ReactNativeUsbTransport', () => {
       }
     };
 
-    await expect(transport.call(DEVICE_SERIAL, 'Initialize', {})).resolves.toMatchObject({
+    await expect(
+      transport.call(DEVICE_SERIAL, 'ButtonAck', {}, { waitForUserInteraction: true })
+    ).resolves.toMatchObject({
       type: 'Success',
     });
     expect(pollCount).toBe(3);
     expect(mockNativeState.lastOut).toHaveLength(1);
 
-    // 2. Explicit timeoutMs deadline still expires cleanly.
+    // 2. Non-interactive V1 call (e.g. GetFeatures) fails on the first native USB_TIMEOUT
+    // instead of polling indefinitely.
+    mockNativeState.inQueue = [];
+    let nonInteractivePolls = 0;
+    mockNativeState.onTransferInStart = () => {
+      nonInteractivePolls += 1;
+    };
+    await expect(transport.call(DEVICE_SERIAL, 'GetFeatures', {})).rejects.toThrow(/timeout/i);
+    expect(nonInteractivePolls).toBe(1);
+
+    // 3. Multi-packet V1 continuation chunk times out cleanly even on an interactive call.
+    const multiPacketFirst = new Uint8Array(64);
+    multiPacketFirst[0] = 0x3f; // '?'
+    multiPacketFirst[1] = 0x23; // '#'
+    multiPacketFirst[2] = 0x23; // '#'
+    multiPacketFirst[3] = 0x00;
+    multiPacketFirst[4] = 0x02; // typeId = 2 (Success)
+    multiPacketFirst[5] = 0x00;
+    multiPacketFirst[6] = 0x00;
+    multiPacketFirst[7] = 0x00;
+    multiPacketFirst[8] = 0x80; // length = 128 bytes (> 1 packet)
+
+    mockNativeState.inQueue = [Buffer.from(multiPacketFirst).toString('base64')];
+    let continuationPolls = 0;
+    mockNativeState.onTransferInStart = () => {
+      continuationPolls += 1;
+    };
+    await expect(
+      transport.call(DEVICE_SERIAL, 'ButtonAck', {}, { waitForUserInteraction: true })
+    ).rejects.toThrow(/timeout/i);
+    expect(continuationPolls).toBe(2);
+
+    // 4. Explicit timeoutMs deadline still expires cleanly.
     mockNativeState.inQueue = [];
     mockNativeState.onTransferInStart = undefined;
     mockNativeState.transferInDelayMs = 15;
@@ -1361,7 +1396,7 @@ describe('ReactNativeUsbTransport', () => {
     ).rejects.toThrow(/timeout/i);
     mockNativeState.transferInDelayMs = undefined;
 
-    // 3. Cancellation terminates pending V1 timeout polling immediately.
+    // 5. Cancellation terminates pending interactive V1 polling immediately.
     mockNativeState.inQueue = [];
     let cancelTriggered = false;
     mockNativeState.onTransferInStart = () => {
@@ -1370,7 +1405,9 @@ describe('ReactNativeUsbTransport', () => {
         transport.cancel();
       }
     };
-    await expect(transport.call(DEVICE_SERIAL, 'Initialize', {})).rejects.toMatchObject({
+    await expect(
+      transport.call(DEVICE_SERIAL, 'ButtonAck', {}, { waitForUserInteraction: true })
+    ).rejects.toMatchObject({
       errorCode: HardwareErrorCode.DeviceInterruptedFromOutside,
     });
   });

@@ -64,11 +64,18 @@ const isOwnedByActiveUsbRequest = (
   return false;
 };
 
-const getOwningRequestDeviceByPath = (
-  descriptor: DeviceDescriptor,
+const getUsbHandle = (descriptor?: UsbIdentityProbeDescriptor) =>
+  (descriptor as { device?: unknown } | undefined)?.device;
+
+const getOwningRequestDevice = (
+  descriptor: UsbIdentityProbeDescriptor,
   requestQueue?: RequestQueueLookup
 ) => {
   if (!requestQueue) return undefined;
+  const usbHandle = getUsbHandle(descriptor);
+  // A path alone can be shared (the all-zero bootloader path, a synthesized serial-less
+  // path), so the owner's identity is only reported for the USB handle it actually bound.
+  if (usbHandle === undefined) return undefined;
   const keys = getDescriptorKeys(descriptor);
   const candidateIds = new Set<number>(requestQueue.getRequestTasksId?.() ?? []);
   for (const key of keys) {
@@ -85,36 +92,10 @@ const getOwningRequestDeviceByPath = (
           device.mainId === key ||
           device.originalDescriptor?.path === key ||
           device.originalDescriptor?.id === key
-      )
+      ) &&
+      getUsbHandle(device.originalDescriptor) === usbHandle
     ) {
       return device;
-    }
-  }
-  return undefined;
-};
-
-const getUsbHandle = (descriptor?: UsbIdentityProbeDescriptor) =>
-  (descriptor as { device?: unknown } | undefined)?.device;
-
-const getOwningRequestDevice = (
-  descriptor: UsbIdentityProbeDescriptor,
-  requestQueue?: RequestQueueLookup
-) => {
-  if (!requestQueue) return undefined;
-  const usbHandle = getUsbHandle(descriptor);
-  // A path alone can be shared (the all-zero bootloader path, a synthesized serial-less
-  // path), so the owner's identity is only reported for the USB handle it actually bound.
-  if (usbHandle === undefined) return undefined;
-  for (const key of getDescriptorKeys(descriptor)) {
-    for (const requestId of requestQueue.getRequestTasksIdByConnectId(key)) {
-      const device = requestQueue.getTask(requestId)?.method.device;
-      if (
-        device?.features &&
-        (device.mainId === key || device.originalDescriptor?.path === key) &&
-        getUsbHandle(device.originalDescriptor) === usbHandle
-      ) {
-        return device;
-      }
     }
   }
   return undefined;
@@ -360,16 +341,21 @@ export default class SearchDevices extends BaseMethod {
         (hasActiveUsbRequest && isOwnedByActiveUsbRequest(descriptor, requestQueue)) ||
         (isReactNativeUsb && Boolean(cached?.hasDeviceAcquire()));
       if (isOwnedActiveEndpoint) {
-        const known = cached?.features
+        const descriptorHandle = getUsbHandle(descriptor);
+        // Only reuse cached state when native handle identity matches (or when no
+        // native handle is provided on either side); never reuse stale features across
+        // swapped USB devices sharing a placeholder serial/path.
+        const cachedMatchesHandle =
+          Boolean(cached?.features) &&
+          (descriptorHandle !== undefined
+            ? getUsbHandle(cached?.originalDescriptor) === descriptorHandle
+            : !isReactNativeUsb || Boolean(cached?.hasDeviceAcquire()));
+        const known = cachedMatchesHandle
           ? cached
-          : getOwningRequestDevice(descriptor, requestQueue) ??
-            (isReactNativeUsb &&
-            devicesDescriptor.filter(d => d.path === descriptor.path).length === 1
-              ? getOwningRequestDeviceByPath(descriptor, requestQueue)
-              : undefined);
+          : getOwningRequestDevice(descriptor, requestQueue);
         const message = known ? toSearchDevice(known) : null;
-        // Do not probe a path an in-flight request already owns. A cache miss is still a
-        // connected device: report the owning request's device, or the path with no identity.
+        // Do not probe a path an in-flight request already owns. A cache miss or handle
+        // mismatch is still a connected device: report the current descriptor with no stale identity.
         deviceList.push(message ?? toSearchDeviceFromDescriptor(descriptor));
       } else {
         try {

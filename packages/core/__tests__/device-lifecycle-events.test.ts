@@ -2099,4 +2099,192 @@ describe('public device lifecycle events', () => {
       getStateRunSpy.mockRestore();
     }
   );
+
+  test('credits USB permission wait time when permission clears just before the 10s deadline so probing completes', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+      jest.spyOn(DataManager, 'checkAndReloadData').mockResolvedValue(undefined);
+      jest.spyOn(TransportManager, 'configure').mockResolvedValue(undefined);
+
+      const permissionGate = createDeferred<void>();
+      const probeGate = createDeferred<void>();
+      let permissionPending = false;
+      let permissionWaitTotalMs = 0;
+      const transportMock = {
+        enumerate: jest.fn(async () => {
+          permissionPending = true;
+          await permissionGate.promise;
+          permissionPending = false;
+          permissionWaitTotalMs += 9500;
+          return [
+            {
+              id: 'SN_PERM_BUDGET',
+              path: 'SN_PERM_BUDGET',
+              name: 'OneKey Pro 2',
+              commType: 'usb',
+            },
+          ];
+        }),
+        getPermissionWaitPromise: jest.fn(() =>
+          permissionPending ? permissionGate.promise : undefined
+        ),
+        getPermissionWaitTimeMs: jest.fn(() => permissionWaitTotalMs),
+        acquire: jest.fn().mockResolvedValue('SN_PERM_BUDGET'),
+        release: jest.fn().mockResolvedValue(undefined),
+        call: jest.fn(),
+        post: jest.fn(),
+        read: jest.fn(),
+        cancel: jest.fn().mockResolvedValue(undefined),
+        stop: jest.fn().mockResolvedValue(undefined),
+        getProtocolType: jest.fn(() => 'V2'),
+        configured: true,
+      };
+      TransportManager.transport = transportMock as never;
+
+      const initSpy = jest
+        .spyOn(Device.prototype, 'initialize')
+        .mockImplementation(async function (this: Device) {
+          await probeGate.promise;
+          this.features = {
+            protocol: 'V2',
+            deviceType: EDeviceType.Pro2,
+            firmwareType: 'universal',
+            serialNo: 'SN_PERM_BUDGET',
+            mode: 'normal',
+            initialized: true,
+          } as never;
+        });
+      const getStateRunSpy = jest
+        .spyOn(GetDeviceState.prototype, 'run')
+        .mockResolvedValue({ mode: 'normal' } as never);
+
+      core = initCore();
+      initConnector();
+
+      const callPromise = core.handleMessage({
+        id: 707,
+        event: IFRAME.CALL,
+        type: IFRAME.CALL,
+        payload: {
+          method: 'getDeviceState',
+          connectId: 'SN_PERM_BUDGET',
+          retryCount: 0,
+        },
+      } as CoreMessage);
+
+      // Permission clears at 9.5s (just before the 10s deadline), then probing takes 2s (to 11.5s).
+      await jest.advanceTimersByTimeAsync(9500);
+      permissionGate.resolve();
+      await jest.advanceTimersByTimeAsync(2000);
+      probeGate.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+
+      await expect(callPromise).resolves.toMatchObject({ success: true });
+      initSpy.mockRestore();
+      getStateRunSpy.mockRestore();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('searchDevices returns descriptor-only without stale features when a swapped USB device shares a placeholder path', async () => {
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+    jest.spyOn(DataManager, 'checkAndReloadData').mockResolvedValue(undefined);
+    jest.spyOn(TransportManager, 'configure').mockResolvedValue(undefined);
+    jest.spyOn(TransportManager, 'ensureInitialized').mockResolvedValue(undefined);
+
+    const placeholderPath = '000000000000';
+    let currentHandle = '/dev/bus/usb/001/002';
+    const transportMock = {
+      enumerate: jest.fn(() =>
+        Promise.resolve([
+          {
+            id: placeholderPath,
+            path: placeholderPath,
+            name: 'OneKey',
+            commType: 'usb' as const,
+            device: currentHandle,
+          },
+        ])
+      ),
+      acquire: jest.fn().mockResolvedValue(placeholderPath),
+      release: jest.fn().mockResolvedValue(undefined),
+      call: jest.fn(),
+      post: jest.fn(),
+      read: jest.fn(),
+      cancel: jest.fn().mockResolvedValue(undefined),
+      stop: jest.fn().mockResolvedValue(undefined),
+      getProtocolType: jest.fn(() => 'V1'),
+      configured: true,
+    };
+    TransportManager.transport = transportMock as never;
+
+    const initSpy = jest
+      .spyOn(Device.prototype, 'initialize')
+      .mockImplementation(function (this: Device) {
+        this.features = {
+          protocol: 'V1',
+          deviceType: EDeviceType.Pro,
+          serialNo: 'OLD_DEVICE_SERIAL',
+          onekey_serial_no: 'OLD_DEVICE_SERIAL',
+          bootloader_mode: true,
+          initialized: true,
+        } as never;
+        return Promise.resolve();
+      });
+    const runStarted = createDeferred<void>();
+    const runGate = createDeferred<{ mode: string }>();
+    const getStateRunSpy = jest.spyOn(GetDeviceState.prototype, 'run').mockImplementation(() => {
+      runStarted.resolve();
+      return runGate.promise as never;
+    });
+
+    core = initCore();
+    initConnector();
+
+    const activeCall = core.handleMessage({
+      id: 708,
+      event: IFRAME.CALL,
+      type: IFRAME.CALL,
+      payload: {
+        method: 'getDeviceState',
+        connectId: placeholderPath,
+        retryCount: 0,
+      },
+    } as CoreMessage);
+
+    await runStarted.promise;
+    const acquireCountBeforeSearch = transportMock.acquire.mock.calls.length;
+
+    // Swap in a different USB device that shares the all-zero placeholder path on a new native handle.
+    currentHandle = '/dev/bus/usb/001/003';
+    const searchResult = await core.handleMessage({
+      id: 709,
+      event: IFRAME.CALL,
+      type: IFRAME.CALL,
+      payload: {
+        method: 'searchDevices',
+      },
+    } as CoreMessage);
+
+    // Must neither probe the active path nor leak the previous device's serialNo/features.
+    expect(transportMock.acquire).toHaveBeenCalledTimes(acquireCountBeforeSearch);
+    expect(searchResult).toMatchObject({
+      success: true,
+      payload: [
+        expect.objectContaining({
+          connectId: placeholderPath,
+          serialNo: null,
+          deviceId: null,
+        }),
+      ],
+    });
+
+    runGate.resolve({ mode: 'bootloader' });
+    await expect(activeCall).resolves.toMatchObject({ success: true });
+
+    initSpy.mockRestore();
+    getStateRunSpy.mockRestore();
+  });
 });

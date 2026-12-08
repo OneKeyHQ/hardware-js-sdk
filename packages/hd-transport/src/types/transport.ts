@@ -112,6 +112,12 @@ export type TransportCallOptions = {
    * bounds each frame write and each response instead of the whole file.
    */
   fileWritePipeline?: ProtocolV2FileWritePipeline;
+  /**
+   * Explicit opt-in from Core when waiting for unbounded on-device user interaction
+   * (e.g. ButtonAck / PinMatrixAck / PassphraseAck). Non-interactive V1 calls remain
+   * finitely bounded.
+   */
+  waitForUserInteraction?: boolean;
 };
 
 type ITransportInitFn = (
@@ -161,6 +167,11 @@ export type Transport = {
   // prompt (e.g. Android USB Host permission dialog) finishes, so Core's
   // connection timeout can budget the user prompt separately from probing.
   getPermissionWaitPromise?: () => Promise<void> | undefined;
+
+  // Optional: cumulative milliseconds spent awaiting user permission prompts,
+  // allowing Core to credit permission wait time when a prompt clears shortly
+  // before the connection deadline so probing keeps its full timeout budget.
+  getPermissionWaitTimeMs?: () => number;
 
   // reset the session of the transport
   // used to reset the session of the transport when the session is not valid
