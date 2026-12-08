@@ -909,7 +909,8 @@ describe('ReactNativeCombinedTransport', () => {
     expect(bleCancelSpy).toHaveBeenCalledTimes(1);
     expect(usbCancelSpy).not.toHaveBeenCalled();
 
-    // 3. Both have active sessions -> cancel hits only the side matching activeCommType.
+    // 3. Both have active sessions -> session-scoped cancel routes by ownership map
+    // regardless of global activeCommType / priorityMode, while unscoped cancel hits both.
     usbCancelSpy.mockClear();
     bleCancelSpy.mockClear();
     mockNativeState.devices = [
@@ -926,16 +927,73 @@ describe('ReactNativeCombinedTransport', () => {
     await ctx.transport.acquire({ path: DEVICE_SERIAL, expectedProtocol: 'V1' });
     expect(DataManager.getActiveCommType()).toBe('usb');
 
-    await ctx.transport.cancel();
-    expect(usbCancelSpy).toHaveBeenCalledTimes(1);
-    expect(bleCancelSpy).not.toHaveBeenCalled();
+    // Cancel BLE session while USB is preferred -> only BLE is cancelled with its session.
+    await ctx.transport.cancel(BLE_MAC);
+    expect(bleCancelSpy).toHaveBeenCalledTimes(1);
+    expect(bleCancelSpy).toHaveBeenCalledWith(BLE_MAC);
+    expect(usbCancelSpy).not.toHaveBeenCalled();
 
+    // Cancel USB session while BLE is preferred -> only USB is cancelled.
     usbCancelSpy.mockClear();
     bleCancelSpy.mockClear();
     DataManager.setActiveCommType('ble');
+    await ctx.transport.cancel(DEVICE_SERIAL);
+    expect(usbCancelSpy).toHaveBeenCalledTimes(1);
+    expect(bleCancelSpy).not.toHaveBeenCalled();
+
+    // Unscoped SDK-wide cancel while both are active -> cancels both transports.
+    usbCancelSpy.mockClear();
+    bleCancelSpy.mockClear();
     await ctx.transport.cancel();
+    expect(usbCancelSpy).toHaveBeenCalledTimes(1);
     expect(bleCancelSpy).toHaveBeenCalledTimes(1);
-    expect(usbCancelSpy).not.toHaveBeenCalled();
+  });
+
+  test('re-resolves an attached USB serial target even when activeCommType fell back to BLE', async () => {
+    mockNativeState.devices = [];
+    mockNativeState.onTransferOut = () => {
+      mockNativeState.inQueue.push(v1SuccessPacket());
+    };
+    const ctx = await createCombinedTransport();
+    activeTransports.push(ctx.transport);
+
+    // 1. Initial scan finds no USB -> falls back to BLE.
+    await ctx.transport.enumerate();
+    expect(DataManager.getActiveCommType()).toBe('ble');
+
+    // 2. USB device attaches without pre-granted permission -> handleUsbAttached keeps BLE active.
+    mockNativeState.devices = [
+      {
+        handle: DEVICE_HANDLE,
+        vendorId: 0x1209,
+        productId: 0x4f4c,
+        productName: 'OneKey Pro 2',
+        manufacturerName: 'OneKey',
+        serialNumber: DEVICE_SERIAL,
+      },
+    ];
+    mockNativeState.permission = new Map([[DEVICE_HANDLE, false]]);
+    mockNativeState.onRequestPermission = handle => {
+      mockNativeState.permission.set(handle, true);
+      return true;
+    };
+    mockNativeEmitter.emit('OneKeyUsbDeviceAttached', {
+      handle: DEVICE_HANDLE,
+      vendorId: 0x1209,
+      productId: 0x4f4c,
+      productName: 'OneKey Pro 2',
+      manufacturerName: 'OneKey',
+      serialNumber: DEVICE_SERIAL,
+      hasPermission: false,
+    });
+    expect(DataManager.getActiveCommType()).toBe('ble');
+
+    // 3. Core skips initDeviceList and passes BLE-style { uuid: serial } -> resolves to USB.
+    const session = await ctx.transport.acquire({ uuid: DEVICE_SERIAL, expectedProtocol: 'V1' });
+    expect(session).toBe(DEVICE_SERIAL);
+    expect(mockNativeState.requestPermissionCalls).toEqual([DEVICE_HANDLE]);
+    expect(DataManager.getActiveCommType()).toBe('usb');
+    expect(ctx.spies.bleAcquireSpy).not.toHaveBeenCalled();
   });
 
   test('USB detach prunes activeSessions and pathToTransport entries for that device', async () => {

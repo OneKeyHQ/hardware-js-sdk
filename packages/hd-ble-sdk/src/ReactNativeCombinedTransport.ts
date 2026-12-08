@@ -363,6 +363,28 @@ export default class ReactNativeCombinedTransport implements Transport {
   }
 
   async cancel(session?: string): Promise<void> {
+    if (session) {
+      const owner =
+        this.getKnownOwner(session) ??
+        (isBleIdentifierShape(session)
+          ? 'ble'
+          : isUsbIdentifierShape(session)
+          ? 'usb'
+          : undefined);
+      if (owner === 'usb') {
+        await this.runOnTargets('cancel', [['usb', this.usbTransport]], async target => {
+          await target.cancel();
+        });
+        return;
+      }
+      if (owner === 'ble') {
+        await this.runOnTargets('cancel', [['ble', this.bleTransport]], async () => {
+          await this.bleTransport.cancel(session);
+        });
+        return;
+      }
+    }
+
     const usbActive = this.hasActiveUsbSession();
     const bleActive = this.hasActiveBleSession();
 
@@ -373,19 +395,9 @@ export default class ReactNativeCombinedTransport implements Transport {
       targets = [['usb', this.usbTransport]];
     } else if (!usbActive && bleActive) {
       targets = [['ble', this.bleTransport]];
-    } else if (usbActive && bleActive) {
-      const activeCommType = DataManager.getActiveCommType();
-      if (activeCommType === 'usb' || (activeCommType === undefined && this.priorityMode)) {
-        targets = [['usb', this.usbTransport]];
-      } else if (activeCommType === 'ble') {
-        targets = [['ble', this.bleTransport]];
-      } else {
-        targets = [
-          ['usb', this.usbTransport],
-          ['ble', this.bleTransport],
-        ];
-      }
     } else {
+      // Unscoped SDK-wide cancel (no session) cancels both transports when both
+      // are active (or neither is known active) rather than guessing from global state.
       targets = [
         ['usb', this.usbTransport],
         ['ble', this.bleTransport],
@@ -625,11 +637,14 @@ export default class ReactNativeCombinedTransport implements Transport {
       return known;
     }
 
-    if (!this.priorityMode && ((input.uuid && !input.path) || isBleIdentifierShape(key))) {
+    if (!this.priorityMode && isBleIdentifierShape(key)) {
       return 'ble';
     }
 
-    const allowBleScan = !this.priorityMode;
+    // Check attached USB devices even when Core passed a BLE-style { uuid } input
+    // after an earlier scan fell back to BLE; skip BLE scanning in that case so
+    // non-USB targets fall back to BLE without an extra scan delay.
+    const allowBleScan = !this.priorityMode && !(input.uuid && !input.path);
     const discovered = await this.lookupOwnerInCurrentMaps(key, allowBleScan);
     if (discovered) {
       return discovered;

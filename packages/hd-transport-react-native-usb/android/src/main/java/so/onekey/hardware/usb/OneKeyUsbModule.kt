@@ -61,10 +61,11 @@ private class OpenConnection(
     val usbInterface: UsbInterface,
     val endpointIn: UsbEndpoint,
     val endpointOut: UsbEndpoint,
-    val executor: ExecutorService,
-    val cancelled: AtomicBoolean = AtomicBoolean(false),
+    val inExecutor: ExecutorService,
+    val outExecutor: ExecutorService,
     val closed: AtomicBoolean = AtomicBoolean(false),
-    val cancelSeq: AtomicInteger = AtomicInteger(0),
+    val inCancelSeq: AtomicInteger = AtomicInteger(0),
+    val outCancelSeq: AtomicInteger = AtomicInteger(0),
 )
 
 /**
@@ -315,7 +316,8 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
             }
         }
         var connection: UsbDeviceConnection? = null
-        var executor: ExecutorService? = null
+        var inExecutor: ExecutorService? = null
+        var outExecutor: ExecutorService? = null
         try {
             connection = usbManager.openDevice(device)
                 ?: throw IllegalStateException("openDevice returned null")
@@ -327,14 +329,19 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
                 ?: throw IllegalStateException("USB IN endpoint not found")
             val endpointOut = findEndpoint(usbInterface, UsbConstants.USB_DIR_OUT)
                 ?: throw IllegalStateException("USB OUT endpoint not found")
-            executor = Executors.newSingleThreadExecutor()
+            // Separate single-thread executors keep IN reads serialized with each other and
+            // OUT writes serialized with each other, while allowing OUT control frames (such as
+            // Cancel) to reach the device during a blocking bulkTransfer on endpointIn.
+            inExecutor = Executors.newSingleThreadExecutor()
+            outExecutor = Executors.newSingleThreadExecutor()
             val open = OpenConnection(
                 device = device,
                 connection = connection,
                 usbInterface = usbInterface,
                 endpointIn = endpointIn,
                 endpointOut = endpointOut,
-                executor = executor,
+                inExecutor = inExecutor,
+                outExecutor = outExecutor,
             )
             val inserted = synchronized(lifecycleLock) {
                 if (closingLocks.containsKey(key)) {
@@ -350,7 +357,8 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
                 throw IllegalStateException("USB device close in progress")
             }
             if (openConnections[key] !== open) {
-                executor.shutdown()
+                inExecutor.shutdown()
+                outExecutor.shutdown()
                 try {
                     connection.releaseInterface(usbInterface)
                 } catch (_: Exception) {
@@ -362,7 +370,8 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
             }
             promise.resolve(null)
         } catch (error: Exception) {
-            executor?.shutdown()
+            inExecutor?.shutdown()
+            outExecutor?.shutdown()
             try {
                 connection?.close()
             } catch (_: Exception) {
@@ -385,10 +394,11 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
             promise.reject("USB_NOT_FOUND", "USB device is not open")
             return
         }
+        val seqAtSubmit = open.outCancelSeq.get()
         try {
-            open.executor.execute {
+            open.outExecutor.execute {
                 try {
-                    if (open.closed.get() || open.cancelled.get()) {
+                    if (open.closed.get() || open.outCancelSeq.get() != seqAtSubmit) {
                         promise.reject("USB_CANCELLED", "USB transfer cancelled")
                         return@execute
                     }
@@ -396,7 +406,7 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
                     var offset = 0
                     val startMs = SystemClock.elapsedRealtime()
                     while (offset < bytes.size) {
-                        if (open.closed.get() || open.cancelled.get()) {
+                        if (open.closed.get() || open.outCancelSeq.get() != seqAtSubmit) {
                             promise.reject("USB_CANCELLED", "USB transfer cancelled")
                             return@execute
                         }
@@ -404,7 +414,13 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
                             val elapsed = SystemClock.elapsedRealtime() - startMs
                             val left = timeoutMs - elapsed
                             if (left <= 0) {
-                                rejectBulkTransferFailure(open, elapsed, timeoutMs, promise)
+                                rejectBulkTransferFailure(
+                                    open,
+                                    elapsed,
+                                    timeoutMs,
+                                    open.outCancelSeq.get() != seqAtSubmit,
+                                    promise,
+                                )
                                 return@execute
                             }
                             left.toInt()
@@ -421,15 +437,27 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
                         )
                         if (written < 0) {
                             val elapsed = SystemClock.elapsedRealtime() - transferStartMs
-                            rejectBulkTransferFailure(open, elapsed, remainingTimeoutMs, promise)
+                            rejectBulkTransferFailure(
+                                open,
+                                elapsed,
+                                remainingTimeoutMs,
+                                open.outCancelSeq.get() != seqAtSubmit,
+                                promise,
+                            )
                             return@execute
                         }
                         if (written == 0) {
                             val elapsed = SystemClock.elapsedRealtime() - startMs
-                            rejectBulkTransferFailure(open, elapsed, timeoutMs, promise)
+                            rejectBulkTransferFailure(
+                                open,
+                                elapsed,
+                                timeoutMs,
+                                open.outCancelSeq.get() != seqAtSubmit,
+                                promise,
+                            )
                             return@execute
                         }
-                        if (open.closed.get() || open.cancelled.get()) {
+                        if (open.closed.get() || open.outCancelSeq.get() != seqAtSubmit) {
                             promise.reject("USB_CANCELLED", "USB transfer cancelled")
                             return@execute
                         }
@@ -456,10 +484,11 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
             promise.reject("USB_NOT_FOUND", "USB device is not open")
             return
         }
+        val seqAtSubmit = open.inCancelSeq.get()
         try {
-            open.executor.execute {
+            open.inExecutor.execute {
                 try {
-                    if (open.closed.get() || open.cancelled.get()) {
+                    if (open.closed.get() || open.inCancelSeq.get() != seqAtSubmit) {
                         promise.reject("USB_CANCELLED", "USB transfer cancelled")
                         return@execute
                     }
@@ -474,10 +503,16 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
                     )
                     if (read < 0) {
                         val elapsed = SystemClock.elapsedRealtime() - startMs
-                        rejectBulkTransferFailure(open, elapsed, timeoutMs, promise)
+                        rejectBulkTransferFailure(
+                            open,
+                            elapsed,
+                            timeoutMs,
+                            open.inCancelSeq.get() != seqAtSubmit,
+                            promise,
+                        )
                         return@execute
                     }
-                    if (open.closed.get() || open.cancelled.get()) {
+                    if (open.closed.get() || open.inCancelSeq.get() != seqAtSubmit) {
                         promise.reject("USB_CANCELLED", "USB transfer cancelled")
                         return@execute
                     }
@@ -500,19 +535,11 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
     fun cancel(handle: String, promise: Promise) {
         val open = openConnections[handle]
         if (open != null && !open.closed.get()) {
-            val seq = open.cancelSeq.incrementAndGet()
-            open.cancelled.set(true)
-            try {
-                open.executor.execute {
-                    // One-shot cancel: reject transfers queued before this sentinel, then clear
-                    // the flag so subsequent transfers on the same open handle succeed.
-                    if (!open.closed.get() && open.cancelSeq.get() == seq) {
-                        open.cancelled.set(false)
-                    }
-                }
-            } catch (_: RejectedExecutionException) {
-                // Connection closed before sentinel could be scheduled.
-            }
+            // Generation-based one-shot cancel: transfers submitted before this call see a
+            // mismatched sequence and reject with USB_CANCELLED, while subsequent transfers
+            // (including Cancel frames sent on outExecutor) capture the new sequence and proceed.
+            open.inCancelSeq.incrementAndGet()
+            open.outCancelSeq.incrementAndGet()
         }
         promise.resolve(null)
     }
@@ -537,11 +564,12 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
         open: OpenConnection,
         elapsedMs: Long,
         timeoutMs: Int,
+        cancelled: Boolean,
         promise: Promise,
     ) {
         if (!isDeviceConnected(open.device.deviceName)) {
             promise.reject("USB_NOT_FOUND", "USB device disconnected")
-        } else if (open.closed.get() || open.cancelled.get()) {
+        } else if (open.closed.get() || cancelled) {
             promise.reject("USB_CANCELLED", "USB transfer cancelled")
         } else if (isTransferTimeout(elapsedMs, timeoutMs)) {
             promise.reject("USB_TIMEOUT", "USB transfer timeout")
@@ -562,7 +590,8 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
             open = openConnections.remove(handle)
             if (open != null) {
                 open.closed.set(true)
-                open.cancelled.set(true)
+                open.inCancelSeq.incrementAndGet()
+                open.outCancelSeq.incrementAndGet()
                 previousLatch = closingLocks.put(handle, latch)
             } else {
                 previousLatch = closingLocks[handle]
@@ -604,18 +633,23 @@ class OneKeyUsbModule(private val reactContext: ReactApplicationContext) :
                 } catch (_: Exception) {
                 }
                 try {
-                    // UsbDeviceConnection.close() unblocks any pending bulkTransfer on open.executor.
+                    // UsbDeviceConnection.close() unblocks any pending bulkTransfer on both executors.
                     open.connection.close()
                 } catch (_: Exception) {
                 }
-                open.executor.shutdown()
-                try {
-                    if (!open.executor.awaitTermination(CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                        open.executor.shutdownNow()
+                open.inExecutor.shutdown()
+                open.outExecutor.shutdown()
+                val deadlineMs = SystemClock.elapsedRealtime() + CLOSE_TIMEOUT_MS
+                for (exec in listOf(open.inExecutor, open.outExecutor)) {
+                    val remainingMs = maxOf(0L, deadlineMs - SystemClock.elapsedRealtime())
+                    try {
+                        if (!exec.awaitTermination(remainingMs, TimeUnit.MILLISECONDS)) {
+                            exec.shutdownNow()
+                        }
+                    } catch (_: InterruptedException) {
+                        exec.shutdownNow()
+                        Thread.currentThread().interrupt()
                     }
-                } catch (_: InterruptedException) {
-                    open.executor.shutdownNow()
-                    Thread.currentThread().interrupt()
                 }
             } finally {
                 synchronized(lifecycleLock) {
