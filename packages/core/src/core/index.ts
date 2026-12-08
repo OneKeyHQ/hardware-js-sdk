@@ -41,7 +41,7 @@ import {
   getActiveRequestsByDeviceInstance,
   updateRequestContext,
 } from '../utils/tracing';
-import { Device } from '../device/Device';
+import { Device, USER_CANCEL_ACTION_TIMEOUT_MS } from '../device/Device';
 import { checkLiveDeviceId } from '../device/deviceIdentity';
 import { DeviceList } from '../device/DeviceList';
 import { DevicePool } from '../device/DevicePool';
@@ -86,7 +86,9 @@ import type { BaseMethod } from '../api/BaseMethod';
 
 const Log = getLogger(LoggerNames.Core);
 const PRE_INITIALIZE_TTL_MS = 60 * 1000;
-const PRE_PENDING_CALL_TIMEOUT_MS = 5 * 1000;
+// Must exceed USER_CANCEL_ACTION_TIMEOUT_MS so waitForPendingPromise never releases
+// a queued next call while an in-flight user cancel wire action is still settling.
+export const PRE_PENDING_CALL_TIMEOUT_MS = USER_CANCEL_ACTION_TIMEOUT_MS + 2 * 1000;
 const PRO2_USB_SIGNING_COOLDOWN_MS = 1000;
 
 // Dedup/coalesce state for "pre-warm signal" methods (isPreWarmSignal),
@@ -539,9 +541,11 @@ const onCallDevice = async (
       );
     }
 
+    const pendingBarrierKey =
+      method.connectId || device.originalDescriptor?.id || device.mainId || '';
     await requestQueue.waitForTask(task, () =>
       waitForPendingPromise(
-        method.connectId ?? '',
+        pendingBarrierKey,
         getPrePendingCallPromise,
         removePrePendingCallPromise
       )
@@ -763,6 +767,10 @@ const onCallDevice = async (
         requestQueue.resolveRequest(method.responseID, messageResponse);
         completeMethodRequestContext(method);
       } catch (error) {
+        // Invalidate preInitialize cache on any operation failure so the next
+        // request always sends a real Initialize instead of skipping it on a
+        // device whose firmware FSM may still be waiting for ButtonAck/Cancel.
+        device.clearPreInitialized();
         // Device.run may release the request before transport callbacks finish after a timeout.
         // Ignore the stale callback because the caller already received the connection error.
         if (!requestQueue.getTask(method.responseID)) {
@@ -1204,6 +1212,10 @@ async function connectDeviceForBle(
     if (!canSkipInitialize(method, device)) {
       const initOptions = parseInitOptions(method);
       await device.initialize(initOptions);
+      if (abortSignal?.aborted || device.wasInterruptedByUser()) {
+        device.clearPreInitialized();
+        throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromUser);
+      }
       device.markPreInitialized({
         passphraseState: initOptions.passphraseState,
       });
@@ -1213,6 +1225,7 @@ async function connectDeviceForBle(
     }
   } catch (err) {
     if (abortSignal?.aborted || device.wasInterruptedByUser()) {
+      device.clearPreInitialized();
       throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromUser);
     }
     const requiresColdReconnect = isMissingDetectedProtocolV2Error(method, err);
@@ -1549,21 +1562,32 @@ export const cancel = (context: CoreContext, connectId?: string) => {
     if (DataManager.isBleConnect(env)) {
       Log.debug('Cancel Api all _deviceList: ');
       const canceledDevices: Device[] = [];
-      const interruptDevice = (device?: Device) => {
+      const interruptDevice = (device?: Device, deviceConnectId?: string) => {
         if (!device || canceledDevices.includes(device)) {
           return;
         }
-        device.interruptionFromUser().catch(() => undefined);
+        const resolvedConnectId =
+          deviceConnectId || device.originalDescriptor?.id || device.mainId || undefined;
+        if (resolvedConnectId) {
+          requestQueue.cancelCallbackTasks(resolvedConnectId);
+        }
+        const interruption = device.interruptionFromUser();
+        if (resolvedConnectId) {
+          setPrePendingCallPromise(resolvedConnectId, interruption);
+        } else {
+          interruption.catch(() => undefined);
+        }
         canceledDevices.push(device);
       };
       for (const requestId of requestQueue.getRequestTasksId()) {
         const task = requestQueue.getTask(requestId);
         Log.debug('Cancel Api connect task: ', getSafeLogTask(task));
         if (task) {
-          interruptDevice(task.method?.device);
-          if (task.method.connectId) {
-            interruptDevice(deviceCacheMap.get(task.method.connectId));
-            pollingManager.stop(task.method.connectId);
+          const taskConnectId = task.method?.connectId;
+          interruptDevice(task.method?.device, taskConnectId);
+          if (taskConnectId) {
+            interruptDevice(deviceCacheMap.get(taskConnectId), taskConnectId);
+            pollingManager.stop(taskConnectId);
           }
           requestQueue.rejectRequest(
             requestId,
@@ -1571,7 +1595,7 @@ export const cancel = (context: CoreContext, connectId?: string) => {
           );
         }
       }
-      deviceCacheMap.forEach(interruptDevice);
+      deviceCacheMap.forEach((device, cacheConnectId) => interruptDevice(device, cacheConnectId));
       pollingManager.stopAll();
     } else {
       _deviceList?.allDevices().forEach(device => {
