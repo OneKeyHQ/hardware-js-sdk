@@ -338,4 +338,41 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
     expect(device.acquire).not.toHaveBeenCalled();
     expect(device.updateFromCache).not.toHaveBeenCalled();
   });
+
+  it('fails closed when an all-zero placeholder bootloader has no verifiable identity match', async () => {
+    jest.spyOn(utils, 'wait').mockResolvedValue(undefined);
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+
+    const chunkSize = 128 * 1024;
+    const source: FirmwareByteSource = {
+      size: chunkSize,
+      readAt: jest.fn((_offset: number, length: number) => Promise.resolve(new ArrayBuffer(length))),
+      close: jest.fn(() => Promise.resolve()),
+    };
+
+    const typedCall = jest.fn(() =>
+      Promise.reject(ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer failed'))
+    );
+
+    const placeholderPath = '000000000000';
+    const device = createProBootloaderDevice(typedCall, '', placeholderPath);
+    device.getCurrentDeviceId = () => '';
+    (device.originalDescriptor as { device?: unknown }).device = '/dev/bus/usb/001/002';
+
+    const replacement = createProBootloaderDevice(typedCall, '', placeholderPath);
+    replacement.getCurrentDeviceId = () => '';
+    (replacement.originalDescriptor as { device?: unknown }).device = '/dev/bus/usb/001/003';
+
+    jest.spyOn(DevicePool, 'getDevices').mockResolvedValue({
+      devices: {},
+      deviceList: [replacement],
+    });
+
+    await expect(
+      uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
+    ).rejects.toMatchObject({ errorCode: HardwareErrorCode.EmmcFileWriteFirmwareError });
+
+    expect(device.acquire).not.toHaveBeenCalled();
+    expect(device.updateFromCache).not.toHaveBeenCalled();
+  });
 });

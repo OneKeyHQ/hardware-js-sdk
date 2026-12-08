@@ -37,6 +37,7 @@ type OriginalUsbIdentity = {
   serialNo?: string;
   deviceId?: string;
   path?: string;
+  usbHandle?: unknown;
   protocolType?: Device['originalDescriptor']['protocolType'];
 };
 
@@ -44,6 +45,7 @@ const getOriginalUsbIdentity = (device: Device): OriginalUsbIdentity => ({
   serialNo: device.getCurrentSerialNo?.() || undefined,
   deviceId: device.getCurrentDeviceId?.() || undefined,
   path: device.originalDescriptor?.path || undefined,
+  usbHandle: (device.originalDescriptor as { device?: unknown } | undefined)?.device,
   protocolType: device.originalDescriptor?.protocolType,
 });
 
@@ -66,7 +68,14 @@ const matchesOriginalBootloaderDevice = (
   if (expected.path && !/^0+$/.test(expected.path) && candidatePath) {
     return candidatePath === expected.path;
   }
-  return true;
+  const candidateHandle = (candidate.originalDescriptor as { device?: unknown } | undefined)
+    ?.device;
+  if (expected.usbHandle !== undefined && candidateHandle !== undefined) {
+    return candidateHandle === expected.usbHandle;
+  }
+  // Fail closed: never stage firmware on a bootloader whose identity cannot be
+  // positively verified against the original target.
+  return false;
 };
 
 const isUsbLinkFailureError = (error: unknown): boolean => {
