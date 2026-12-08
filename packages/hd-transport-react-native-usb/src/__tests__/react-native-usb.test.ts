@@ -1326,4 +1326,81 @@ describe('ReactNativeUsbTransport', () => {
     expect(mockNativeState.lastOut).toHaveLength(1);
     expect(mockNativeState.closed).toContain(DEVICE_HANDLE);
   });
+
+  test('Protocol V1 reads continue across native USB timeouts without replaying the request and stop on cancel or deadline', async () => {
+    mockNativeState.onTransferOut = () => {
+      mockNativeState.inQueue.push(v1SuccessPacket());
+    };
+    const transport = createTransport();
+    await transport.acquire({ path: DEVICE_SERIAL, expectedProtocol: 'V1' });
+
+    // 1. Multiple native USB_TIMEOUTs followed by a valid V1 response -> succeeds without replaying write.
+    mockNativeState.lastOut = [];
+    mockNativeState.inQueue = [];
+    mockNativeState.onTransferOut = undefined;
+    let pollCount = 0;
+    mockNativeState.onTransferInStart = () => {
+      pollCount += 1;
+      if (pollCount === 3) {
+        mockNativeState.inQueue.push(v1SuccessPacket());
+      }
+    };
+
+    await expect(transport.call(DEVICE_SERIAL, 'Initialize', {})).resolves.toMatchObject({
+      type: 'Success',
+    });
+    expect(pollCount).toBe(3);
+    expect(mockNativeState.lastOut).toHaveLength(1);
+
+    // 2. Explicit timeoutMs deadline still expires cleanly.
+    mockNativeState.inQueue = [];
+    mockNativeState.onTransferInStart = undefined;
+    mockNativeState.transferInDelayMs = 15;
+    await expect(
+      transport.call(DEVICE_SERIAL, 'Initialize', {}, { timeoutMs: 30 })
+    ).rejects.toThrow(/timeout/i);
+    mockNativeState.transferInDelayMs = undefined;
+
+    // 3. Cancellation terminates pending V1 timeout polling immediately.
+    mockNativeState.inQueue = [];
+    let cancelTriggered = false;
+    mockNativeState.onTransferInStart = () => {
+      if (!cancelTriggered) {
+        cancelTriggered = true;
+        transport.cancel();
+      }
+    };
+    await expect(transport.call(DEVICE_SERIAL, 'Initialize', {})).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceInterruptedFromOutside,
+    });
+  });
+
+  test('Protocol V1 rejects oversized device-supplied message length before allocating', async () => {
+    mockNativeState.onTransferOut = () => {
+      mockNativeState.inQueue.push(v1SuccessPacket());
+    };
+    const transport = createTransport();
+    await transport.acquire({ path: DEVICE_SERIAL, expectedProtocol: 'V1' });
+
+    // Craft a 64-byte V1 packet with valid '##' magic and a 2 GiB length header (0x7fffffff).
+    const malicious = new Uint8Array(64);
+    malicious[0] = 0x3f; // '?' report ID
+    malicious[1] = 0x23; // '#'
+    malicious[2] = 0x23; // '#'
+    malicious[3] = 0x00;
+    malicious[4] = 0x02; // typeId = 2 (Success)
+    malicious[5] = 0x7f;
+    malicious[6] = 0xff;
+    malicious[7] = 0xff;
+    malicious[8] = 0xff; // length = 0x7fffffff (~2 GiB)
+
+    mockNativeState.inQueue = [];
+    mockNativeState.onTransferOut = () => {
+      mockNativeState.inQueue.push(Buffer.from(malicious).toString('base64'));
+    };
+
+    await expect(transport.call(DEVICE_SERIAL, 'Initialize', {})).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.NetworkError,
+    });
+  });
 });

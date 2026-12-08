@@ -59,6 +59,7 @@ const PERMISSION_REQUEST_TIMEOUT_MS = 30000;
 const PACKET_IO_MAX_RETRIES = 3;
 const PACKET_IO_RETRY_DELAY = 300;
 const PROTOCOL_PROBE_TIMEOUT = 5000;
+const MAX_V1_MESSAGE_LENGTH = 4 * 1024 * 1024;
 const SHARED_TREZOR_PIDS = new Set([0x53c0, 0x53c1]);
 
 /**
@@ -1127,18 +1128,25 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
   private async transferInWithRetry(
     path: string,
     length: number,
-    options?: { waitIndefinitelyOnTimeout?: boolean }
+    options?: { waitIndefinitelyOnTimeout?: boolean; deadline?: number }
   ): Promise<Uint8Array> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= PACKET_IO_MAX_RETRIES; attempt++) {
       if (this.cancelled) {
         throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromOutside, 'Cancelled');
       }
+      const readTimeoutMs =
+        options?.deadline !== undefined
+          ? Math.min(TRANSFER_TIMEOUT_MS, Math.max(options.deadline - Date.now(), 1))
+          : TRANSFER_TIMEOUT_MS;
       try {
-        return await this.transferInOnce(path, length);
+        return await this.transferInOnce(path, length, readTimeoutMs);
       } catch (error) {
         lastError = error;
         if (options?.waitIndefinitelyOnTimeout && this.isUsbTransferTimeout(error)) {
+          if (options.deadline !== undefined && Date.now() >= options.deadline) {
+            throw error;
+          }
           attempt -= 1;
         } else {
           const shouldRetry = attempt < PACKET_IO_MAX_RETRIES && this.isRetryableError(error);
@@ -1424,7 +1432,10 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
   private async receiveData(path: string, _dev: OpenDevice, timeoutMs?: number): Promise<string> {
     const deadline = timeoutMs ? Date.now() + timeoutMs : undefined;
     const readPacket = async () => {
-      const transferIn = this.transferInWithRetry(path, PACKET_SIZE);
+      const transferIn = this.transferInWithRetry(path, PACKET_SIZE, {
+        waitIndefinitelyOnTimeout: true,
+        deadline,
+      });
       return deadline
         ? this.withProtocolReadTimeout(path, transferIn, Math.max(deadline - Date.now(), 1), 'V1')
         : transferIn;
@@ -1434,11 +1445,23 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     const firstData = skipReportByte(firstPacket);
     const { length, typeId, restBuffer } = ProtocolV1.decodeFirstChunk(toArrayBuffer(firstData));
 
-    const lengthWithHeader = Number(length) + Number(HEADER_LENGTH);
+    const payloadLength = Number(length);
+    if (
+      !Number.isSafeInteger(payloadLength) ||
+      payloadLength < 0 ||
+      payloadLength > MAX_V1_MESSAGE_LENGTH
+    ) {
+      throw ERRORS.TypedError(
+        HardwareErrorCode.NetworkError,
+        `Invalid Protocol V1 message length: ${payloadLength}`
+      );
+    }
+
+    const lengthWithHeader = payloadLength + Number(HEADER_LENGTH);
     const decoded = new ByteBuffer(lengthWithHeader);
     decoded.writeUint16(typeId);
-    decoded.writeUint32(Number(length));
-    if (length) {
+    decoded.writeUint32(payloadLength);
+    if (payloadLength) {
       decoded.append(restBuffer);
     }
 
