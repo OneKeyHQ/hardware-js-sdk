@@ -4,6 +4,7 @@ import EventEmitter from 'events';
 import { Device } from './Device';
 import { DEVICE } from '../events';
 import { LoggerNames, getLogger } from '../utils';
+import TransportManager from '../data-manager/TransportManager';
 
 import type { InitOptions } from './Device';
 import type { OneKeyDeviceInfo as DeviceDescriptor } from '@onekeyfe/hd-transport';
@@ -185,15 +186,38 @@ export class DevicePool extends EventEmitter {
       // Search/discovery acquires outside Device.run(). Start a new attempt so
       // a previous user cancel does not hide this device from later searches.
       device.beginConnectionAttempt?.();
+      const bleGuardOptions =
+        initOptions?.onlyConnectBleDevice !== undefined || initOptions?.abortSignal !== undefined
+          ? {
+              ...(initOptions.onlyConnectBleDevice !== undefined
+                ? { onlyConnectBleDevice: initOptions.onlyConnectBleDevice }
+                : {}),
+              ...(initOptions.abortSignal !== undefined
+                ? { abortSignal: initOptions.abortSignal }
+                : {}),
+            }
+          : undefined;
       if (forceProtocolDetection && !isNewDevice) {
-        await device.acquire(initOptions?.connectProtocol, { forceProtocolDetection: true });
+        await device.acquire(initOptions?.connectProtocol, {
+          forceProtocolDetection: true,
+          ...bleGuardOptions,
+        });
       } else {
         await device.connect(initOptions?.connectProtocol, {
           forceProtocolDetection: initOptions?.forceProtocolDetection,
+          ...bleGuardOptions,
         });
       }
       try {
-        await device.initialize(initOptions);
+        if (!initOptions?.onlyConnectBleDevice) {
+          if (initOptions?.refreshRuntimeState && !device.isProtocolV2()) {
+            // Discovery must not abort an on-device creation or recovery workflow.
+            await device.getFeatures({ timeoutMs: initOptions?.timeoutMs ?? 25 * 1000 });
+            await TransportManager.reconfigure(device.features);
+          } else {
+            await device.initialize(initOptions);
+          }
+        }
         if (initOptions?.refreshRuntimeState && device.isProtocolV2()) {
           await this._refreshProtocolV2DiscoveryState(device);
         }

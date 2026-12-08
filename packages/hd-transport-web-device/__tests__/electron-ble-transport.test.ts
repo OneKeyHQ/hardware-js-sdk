@@ -1,5 +1,11 @@
 import transport, { PROTOCOL_V2_CHANNEL_BLE_UART, bytesToHex } from '@onekeyfe/hd-transport';
-import { EBleDisconnectReason, HardwareErrorCode, createDeferred } from '@onekeyfe/hd-shared';
+import {
+  EBleDisconnectReason,
+  EOneKeyBleMessageKeys,
+  ERRORS,
+  HardwareErrorCode,
+  createDeferred,
+} from '@onekeyfe/hd-shared';
 import EventEmitter from 'events';
 
 import ElectronBleTransport from '../src/electron-ble-transport';
@@ -327,7 +333,8 @@ describe('ElectronBleTransport protocol detection', () => {
           bleTransport.call(device.id, 'Ping', { message: 'after-release' })
         ).resolves.toMatchObject({ type: 'Success' });
 
-        expect(nobleBle.connect).toHaveBeenCalledTimes(1);
+        // Reuse renews the kept-alive link in main without resubscribing.
+        expect(nobleBle.connect).toHaveBeenCalledTimes(2);
         expect(nobleBle.subscribe).toHaveBeenCalledTimes(1);
         expect(nobleBle.onNotification).toHaveBeenCalledTimes(1);
         expect(nobleBle.onMtuChanged).toHaveBeenCalledTimes(1);
@@ -340,6 +347,50 @@ describe('ElectronBleTransport protocol detection', () => {
       }
       expect(notifyCleanup).toHaveBeenCalledTimes(1);
       expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
+    }
+  );
+
+  test.each(['Pro 2', 'Neo'])(
+    'retains %s V2 subscription while forwarding keepSession=false for idle disconnect',
+    async name => {
+      const device = { id: 'retained-idle-v2-id', name };
+      const release = jest.fn().mockResolvedValue(undefined);
+      const nobleBle = { ...createNobleBle(device), release };
+      echoProtocolV2(nobleBle, device.id);
+      const bleTransport = configureTransport(nobleBle);
+      await bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' });
+      await bleTransport.call(device.id, 'Ping', { message: 'before-release' });
+      const notifyCleanup = nobleBle.onNotification.mock.results[0].value;
+
+      try {
+        await bleTransport.release(device.id, false, false, { retainLink: true });
+        expect(release).toHaveBeenCalledWith(device.id, false);
+        expect(bleTransport.getProtocolType(device.id)).toBe('V2');
+        expect(notifyCleanup).not.toHaveBeenCalled();
+
+        await expect(
+          bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' })
+        ).resolves.toMatchObject({ uuid: device.id, protocolType: 'V2' });
+        await expect(
+          bleTransport.call(device.id, 'Ping', { message: 'within-idle-window' })
+        ).resolves.toMatchObject({ type: 'Success' });
+
+        // Reuse renews the kept-alive link in main without resubscribing.
+        expect(nobleBle.connect).toHaveBeenCalledTimes(2);
+        expect(nobleBle.subscribe).toHaveBeenCalledTimes(1);
+        expect(
+          nobleBle.write.mock.calls.map(([, hex]) => Number.parseInt(hex.slice(12, 14), 16))
+        ).toEqual([1, 2, 3]);
+
+        // Once the main-process 20s idle timer drops the link, retained state is cleared.
+        await bleTransport.release(device.id, false, false, { retainLink: true });
+        const disconnectHandler = nobleBle.onDeviceDisconnected.mock.calls[0][0];
+        disconnectHandler({ ...device, reason: EBleDisconnectReason.IdleKeepAlive });
+        expect(notifyCleanup).toHaveBeenCalledTimes(1);
+        expect(bleTransport.getProtocolType(device.id)).toBeUndefined();
+      } finally {
+        await bleTransport.disconnect(device.id);
+      }
     }
   );
 
@@ -367,6 +418,35 @@ describe('ElectronBleTransport protocol detection', () => {
       await bleTransport.disconnect(device.id);
     }
   );
+
+  test('rebuilds a retained link when renewing it waits on an idle teardown', async () => {
+    const device = { id: 'retained-idle-race-id', name: 'Pro 2' };
+    const release = jest.fn().mockResolvedValue(undefined);
+    const nobleBle = { ...createNobleBle(device), release };
+    echoProtocolV2(nobleBle, device.id);
+    const bleTransport = configureTransport(nobleBle);
+    await bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' });
+    await bleTransport.release(device.id, false, false, { retainLink: true });
+    const disconnectHandler = nobleBle.onDeviceDisconnected.mock.calls[0][0];
+    const notifyCleanup = nobleBle.onNotification.mock.results[0].value;
+    // Main broadcasts the idle teardown before CONNECT returns on a fresh link.
+    nobleBle.connect.mockImplementationOnce(() => {
+      disconnectHandler({ ...device, reason: EBleDisconnectReason.IdleKeepAlive });
+      return Promise.resolve();
+    });
+
+    await expect(
+      bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' })
+    ).resolves.toMatchObject({ uuid: device.id, protocolType: 'V2' });
+    await expect(bleTransport.call(device.id, 'Ping', {})).resolves.toMatchObject({
+      type: 'Success',
+    });
+
+    expect(notifyCleanup).toHaveBeenCalledTimes(1);
+    expect(nobleBle.connect).toHaveBeenCalledTimes(3);
+    expect(nobleBle.subscribe).toHaveBeenCalledTimes(2);
+    await bleTransport.disconnect(device.id);
+  });
 
   test.each([false, true])(
     'rebuilds a retained link after a disconnect, including during lookup: %s',
@@ -837,6 +917,42 @@ describe('ElectronBleTransport protocol detection', () => {
     expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
   });
 
+  test('detects a V2-only device on first acquire without a protocol hint', async () => {
+    const device = { id: 'v2-only-no-hint-id', name: 'OneKey Pro 2' };
+    const nobleBle = createNobleBle(device);
+    let notificationHandler: ((deviceId: string, data: string) => void) | undefined;
+    let responseSeq = 0;
+    nobleBle.onNotification.mockImplementation(handler => {
+      notificationHandler = handler;
+      return jest.fn();
+    });
+    nobleBle.write.mockImplementation(() => {
+      const writeCount = nobleBle.write.mock.calls.length;
+      if (writeCount === 1) {
+        return Promise.resolve();
+      }
+      responseSeq += 1;
+      const response = ProtocolV2.encodeFrame(
+        schemas,
+        'Success',
+        { message: 'ok' },
+        { router: PROTOCOL_V2_CHANNEL_BLE_UART, seq: responseSeq }
+      );
+      setTimeout(() => notificationHandler?.(device.id, bytesToHex(response)), 0);
+      return Promise.resolve();
+    });
+    const transport = configureTransport(nobleBle);
+
+    await expect(transport.acquire({ uuid: device.id })).resolves.toMatchObject({
+      uuid: device.id,
+      protocolType: 'V2',
+    });
+    expect(nobleBle.write).toHaveBeenCalledTimes(2);
+    expect(nobleBle.connect).toHaveBeenCalledTimes(1);
+    expect(nobleBle.subscribe).toHaveBeenCalledTimes(1);
+    expect(nobleBle.disconnect).not.toHaveBeenCalled();
+  });
+
   test('keeps a first expected Protocol V2 probe miss retryable', async () => {
     const device = { id: 'first-v2-id', name: 'OneKey Pro 2' };
     const nobleBle = createNobleBle(device);
@@ -1029,6 +1145,221 @@ describe('ElectronBleTransport protocol detection', () => {
     expect(nobleBle.unsubscribe).toHaveBeenCalledWith(device.id);
     expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
   });
+
+  test.each([
+    HardwareErrorCode.BleDeviceBondError,
+    HardwareErrorCode.BleDeviceBondedCanceled,
+    HardwareErrorCode.BlePeerRemovedPairingInformation,
+    HardwareErrorCode.BleBondInvalid,
+  ])('preserves pairing-recovery error %s during undeclared Protocol V1 probe', async errorCode => {
+    const device = { id: `undeclared-v1-${errorCode}`, name: 'Unknown BLE Device' };
+    const nobleBle = createNobleBle(device);
+    nobleBle.write.mockRejectedValueOnce({
+      name: 'HardwareError',
+      message: `Pairing failure ${errorCode}`,
+      errorCode,
+    });
+    const bleTransport = configureTransport(nobleBle);
+    const probeProtocolV2 = jest.spyOn(bleTransport as any, 'probeProtocolV2');
+
+    await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({ errorCode });
+
+    expect(probeProtocolV2).not.toHaveBeenCalled();
+    expect(nobleBle.write).toHaveBeenCalledTimes(1);
+    expect(nobleBle.unsubscribe).toHaveBeenCalledWith(device.id);
+    expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
+    expect(bleTransport.getProtocolType(device.id)).toBeUndefined();
+  });
+
+  test.each([
+    [
+      'pairing_no_response',
+      HardwareErrorCode.BleDeviceBondError,
+      { phase: 'pairing', platform: 'win32', stage: 'write', reason: 'pairing_no_response' },
+    ],
+    [
+      'silence stale_bond',
+      HardwareErrorCode.BleBondInvalid,
+      { phase: 'pairing', platform: 'win32', stage: 'write', reason: 'stale_bond' },
+    ],
+  ] as const)(
+    'falls through to Protocol V2 when undeclared V1 probe hits silent Windows %s',
+    async (_label, errorCode, params) => {
+      const device = { id: `win-silent-${errorCode}`, name: 'Unknown BLE Device' };
+      const nobleBle = createNobleBle(device);
+      let notificationHandler: ((deviceId: string, data: string) => void) | undefined;
+      nobleBle.onNotification.mockImplementation(handler => {
+        notificationHandler = handler;
+        return jest.fn();
+      });
+      const probeResponse = ProtocolV2.encodeFrame(
+        schemas,
+        'Success',
+        { message: 'ok' },
+        { router: PROTOCOL_V2_CHANNEL_BLE_UART, seq: 1 }
+      );
+      nobleBle.write
+        .mockRejectedValueOnce({
+          name: 'HardwareError',
+          message: 'Silent pairing miss',
+          errorCode,
+          params,
+        })
+        .mockImplementationOnce(() => {
+          setTimeout(() => notificationHandler?.(device.id, bytesToHex(probeResponse)), 0);
+          return Promise.resolve();
+        });
+      const bleTransport = configureTransport(nobleBle);
+
+      try {
+        await expect(bleTransport.acquire({ uuid: device.id })).resolves.toMatchObject({
+          uuid: device.id,
+          protocolType: 'V2',
+        });
+        expect(nobleBle.write).toHaveBeenCalledTimes(2);
+        expect(nobleBle.disconnect).not.toHaveBeenCalled();
+      } finally {
+        await bleTransport.release(device.id);
+      }
+    }
+  );
+
+  test.each([
+    [
+      'pairing_no_response',
+      HardwareErrorCode.BleDeviceBondError,
+      { phase: 'pairing', platform: 'win32', stage: 'write', reason: 'pairing_no_response' },
+    ],
+    [
+      'silence stale_bond',
+      HardwareErrorCode.BleBondInvalid,
+      { phase: 'pairing', platform: 'win32', stage: 'write', reason: 'stale_bond' },
+    ],
+  ] as const)(
+    'preserves silent Windows %s when both undeclared probes fail',
+    async (_label, errorCode, params) => {
+      const device = { id: `win-silent-both-${errorCode}`, name: 'Unknown BLE Device' };
+      const nobleBle = createNobleBle(device);
+      const silentError = {
+        name: 'HardwareError',
+        message: 'Silent pairing miss',
+        errorCode,
+        params,
+      };
+      nobleBle.write.mockRejectedValue(silentError);
+      const bleTransport = configureTransport(nobleBle);
+
+      await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({
+        errorCode,
+        params,
+      });
+
+      expect(nobleBle.write).toHaveBeenCalledTimes(2);
+      expect(nobleBle.unsubscribe).toHaveBeenCalledWith(device.id);
+      expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
+      expect(bleTransport.getProtocolType(device.id)).toBeUndefined();
+    }
+  );
+
+  test.each([
+    [
+      HardwareErrorCode.BleDeviceBondError,
+      {
+        phase: 'pairing',
+        platform: 'win32',
+        stage: 'write',
+        reason: 'pairing_failed',
+        nativeErrorMessage: 'Access denied',
+      },
+    ],
+    [
+      HardwareErrorCode.BleBondInvalid,
+      {
+        phase: 'pairing',
+        platform: 'win32',
+        stage: 'write',
+        reason: 'stale_bond',
+        nativeErrorMessage: 'status: 3',
+      },
+    ],
+    [
+      HardwareErrorCode.BleBondInvalid,
+      {
+        phase: 'pairing',
+        platform: 'win32',
+        stage: 'subscribe',
+        reason: 'stale_bond',
+      },
+    ],
+  ] as const)(
+    'keeps confirmed Windows pairing failure %s terminal during undeclared V1 probe',
+    async (errorCode, params) => {
+      const device = {
+        id: `win-confirmed-${errorCode}-${params.stage}`,
+        name: 'Unknown BLE Device',
+      };
+      const nobleBle = createNobleBle(device);
+      nobleBle.write.mockRejectedValueOnce({
+        name: 'HardwareError',
+        message: 'Confirmed pairing failure',
+        errorCode,
+        params,
+      });
+      const bleTransport = configureTransport(nobleBle);
+      const probeProtocolV2 = jest.spyOn(bleTransport as any, 'probeProtocolV2');
+
+      await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({
+        errorCode,
+        params,
+      });
+
+      expect(probeProtocolV2).not.toHaveBeenCalled();
+      expect(nobleBle.write).toHaveBeenCalledTimes(1);
+      expect(nobleBle.unsubscribe).toHaveBeenCalledWith(device.id);
+      expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
+    }
+  );
+
+  test.each([
+    HardwareErrorCode.BleDeviceBondError,
+    HardwareErrorCode.BleDeviceBondedCanceled,
+    HardwareErrorCode.BlePeerRemovedPairingInformation,
+    HardwareErrorCode.BleBondInvalid,
+  ])(
+    'preserves pairing-recovery error %s during undeclared Protocol V2 probe after V1 miss',
+    async errorCode => {
+      const device = { id: `undeclared-v2-${errorCode}`, name: 'OneKey Pro 2' };
+      const nobleBle = createNobleBle(device);
+      let notificationHandler: ((deviceId: string, data: string) => void) | undefined;
+      nobleBle.onNotification.mockImplementation(handler => {
+        notificationHandler = handler;
+        return jest.fn();
+      });
+      if (errorCode === HardwareErrorCode.BleDeviceBondedCanceled) {
+        nobleBle.write.mockImplementationOnce(() => {
+          setTimeout(() => notificationHandler?.(device.id, 'PAIRING_REJECTED'), 0);
+          return Promise.resolve();
+        });
+      } else {
+        nobleBle.write.mockRejectedValueOnce({
+          name: 'HardwareError',
+          message: `Pairing failure ${errorCode}`,
+          errorCode,
+        });
+      }
+      const bleTransport = configureTransport(nobleBle);
+      jest
+        .spyOn(bleTransport as any, 'callProtocolV1')
+        .mockRejectedValueOnce(ERRORS.TypedError(HardwareErrorCode.BleTimeoutError));
+
+      await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({ errorCode });
+
+      expect(nobleBle.write).toHaveBeenCalledTimes(1);
+      expect(nobleBle.unsubscribe).toHaveBeenCalledWith(device.id);
+      expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
+      expect(bleTransport.getProtocolType(device.id)).toBeUndefined();
+    }
+  );
 
   test('does not take a Protocol V2 hint from the BLE name', async () => {
     const device = { id: 'named-pro2-id', name: 'OneKey Pro 2' };
@@ -1370,6 +1701,774 @@ describe('ElectronBleTransport protocol detection', () => {
       expect(nobleBle.write).toHaveBeenCalledTimes(1);
     } finally {
       await bleTransport.release(device.id);
+    }
+  });
+
+  test('stop() unsubscribes host disconnect listener and releases owned links idempotently', async () => {
+    const device = { id: 'stop-cleanup-pro2-id', name: 'OneKey Pro 2' };
+    const nobleBle = createNobleBle(device);
+    const emitter = new EventEmitter();
+    const hostDisconnectCleanup = jest.fn();
+    const notifyCleanup = jest.fn();
+    const mtuCleanup = jest.fn();
+    let disconnectHandler:
+      | ((d: { id: string; name: string; reason?: EBleDisconnectReason }) => void)
+      | undefined;
+
+    nobleBle.onDeviceDisconnected.mockImplementation(handler => {
+      disconnectHandler = handler;
+      return () => {
+        hostDisconnectCleanup();
+        disconnectHandler = undefined;
+      };
+    });
+    echoProtocolV2(nobleBle, device.id);
+    const echoOnNotification = nobleBle.onNotification.getMockImplementation();
+    nobleBle.onNotification.mockImplementation(handler => {
+      echoOnNotification?.(handler);
+      return notifyCleanup;
+    });
+    nobleBle.onMtuChanged.mockImplementation(() => mtuCleanup);
+
+    const transportDisconnect = jest.fn();
+    emitter.on('transport-device-disconnect', transportDisconnect);
+    const bleTransport = configureTransport(nobleBle, emitter);
+
+    await bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' });
+    expect(bleTransport.getProtocolType(device.id)).toBe('V2');
+
+    await bleTransport.stop();
+
+    expect(hostDisconnectCleanup).toHaveBeenCalledTimes(1);
+    expect(notifyCleanup).toHaveBeenCalledTimes(1);
+    expect(mtuCleanup).toHaveBeenCalledTimes(1);
+    expect(nobleBle.unsubscribe).toHaveBeenCalledWith(device.id);
+    expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
+    expect(bleTransport.getProtocolType(device.id)).toBeUndefined();
+
+    // Calling stop() again is a safe no-op.
+    await bleTransport.stop();
+    expect(hostDisconnectCleanup).toHaveBeenCalledTimes(1);
+    expect(nobleBle.disconnect).toHaveBeenCalledTimes(1);
+
+    // Late host disconnect events are no longer delivered to the stopped transport.
+    disconnectHandler?.({ ...device, reason: EBleDisconnectReason.DeviceDisconnected });
+    expect(transportDisconnect).not.toHaveBeenCalled();
+  });
+
+  test('stop() during getDevice() does not let retired acquire disconnect a replacement link', async () => {
+    const device = { id: 'lookup-stop-pro2-id', name: 'OneKey Pro 2' };
+    const nobleBle = createNobleBle(device);
+    let resolveGetDevice: ((value: typeof device) => void) | undefined;
+    nobleBle.getDevice.mockImplementation(
+      () =>
+        new Promise(resolve => {
+          resolveGetDevice = resolve;
+        })
+    );
+    const bleTransport = configureTransport(nobleBle);
+
+    const acquiring = bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V2' });
+    const stopping = bleTransport.stop();
+    await stopping;
+    // Clear disconnect count recorded during stopResources() so we verify the late
+    // retired acquire does not issue another disconnect against a replacement link.
+    nobleBle.disconnect.mockClear();
+
+    resolveGetDevice?.(device);
+    await expect(acquiring).rejects.toThrow(/Electron BLE transport is stopped/);
+    expect(nobleBle.connect).not.toHaveBeenCalled();
+    expect(nobleBle.disconnect).not.toHaveBeenCalled();
+  });
+
+  test('wakes a sleeping legacy V1 Classic with Initialize after silent GetFeatures without probing V2', async () => {
+    const device = { id: 'sleeping-classic-id', name: 'K8141' };
+    const nobleBle = createNobleBle(device);
+    const bleTransport = configureTransport(nobleBle);
+    const probes = bleTransport as any;
+    const probeProtocolV1 = jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    const probeProtocolV2 = jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+      type: 'Features',
+      message: {},
+    });
+
+    await expect(bleTransport.acquire({ uuid: device.id })).resolves.toMatchObject({
+      uuid: device.id,
+      protocolType: 'V1',
+    });
+
+    expect(probeProtocolV1).toHaveBeenCalledTimes(1);
+    expect(callProtocolV1).toHaveBeenCalledTimes(1);
+    expect(callProtocolV1.mock.calls[0]?.[1]).toBe('Initialize');
+    expect(probeProtocolV2).not.toHaveBeenCalled();
+  });
+
+  test('skips Initialize wake on Electron BLE when onlyConnectBleDevice is true', async () => {
+    const device = { id: 'only-connect-classic-id', name: 'K1361' };
+    const nobleBle = createNobleBle(device);
+    const bleTransport = configureTransport(nobleBle);
+    const probes = bleTransport as any;
+    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+      type: 'Features',
+      message: {},
+    });
+
+    await expect(
+      bleTransport.acquire({ uuid: device.id, onlyConnectBleDevice: true })
+    ).rejects.toBeDefined();
+    expect(callProtocolV1).not.toHaveBeenCalled();
+  });
+
+  test('propagates Windows pairing rejection from GetFeatures without consuming the wake for later reconnects', async () => {
+    const device = { id: 'win-pairing-classic-id', name: 'K8141' };
+    const nobleBle = createNobleBle(device);
+    const bleTransport = configureTransport(nobleBle);
+    const probes = bleTransport as any;
+    const probeProtocolV2 = jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+
+    // Attempt 1: host aborts GetFeatures write after Windows pairing rejection.
+    nobleBle.write.mockRejectedValueOnce(
+      ERRORS.TypedError(
+        HardwareErrorCode.BleConnectedError,
+        'Write failed with abortable error for device win-pairing-classic-id: status: 3'
+      )
+    );
+    await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleConnectedError,
+    });
+    expect(nobleBle.write).toHaveBeenCalledTimes(1);
+    expect(probeProtocolV2).not.toHaveBeenCalled();
+
+    // Attempt 2: paired successfully, GetFeatures still silent (device asleep), so the
+    // preserved wake sends a one-shot Initialize and confirms V1.
+    nobleBle.write.mockClear();
+    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValueOnce(false);
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValueOnce({
+      type: 'Features',
+      message: {},
+    });
+
+    await expect(bleTransport.acquire({ uuid: device.id })).resolves.toMatchObject({
+      uuid: device.id,
+      protocolType: 'V1',
+    });
+    expect(callProtocolV1).toHaveBeenCalledWith(
+      device.id,
+      'Initialize',
+      {},
+      { timeoutMs: 3000 },
+      { oneShot: true },
+      true
+    );
+  });
+
+  test('sends Initialize wake as a single one-shot native write and preserves wake when host proves write never started', async () => {
+    const device = { id: 'oneshot-classic-id', name: 'K1361' };
+    const nobleBle = createNobleBle(device);
+    const bleTransport = configureTransport(nobleBle);
+    const probes = bleTransport as any;
+    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+
+    // Attempt 1: host rejects Initialize before submitting a GATT write.
+    nobleBle.write.mockRejectedValueOnce(
+      ERRORS.TypedError(
+        HardwareErrorCode.BleCharacteristicNotFound,
+        'Device oneshot-classic-id not connected or characteristics not available'
+      )
+    );
+    await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleCharacteristicNotFound,
+    });
+    expect(nobleBle.write).toHaveBeenCalledTimes(1);
+    expect(nobleBle.write.mock.calls[0]?.[2]).toEqual({ oneShot: true });
+
+    // Attempt 2: wake is still armed and executes one native write with { oneShot: true }.
+    nobleBle.write.mockClear();
+    let notifyHandler: ((id: string, hex: string) => void) | undefined;
+    nobleBle.onNotification.mockImplementation(handler => {
+      notifyHandler = handler;
+      return jest.fn();
+    });
+    nobleBle.write.mockImplementationOnce((id: string) => {
+      const reply = ProtocolV1.encodeTransportPackets(schemas.protocolV1, 'Success', {
+        message: 'ok',
+      });
+      const packetHex = reply[0].toString('hex');
+      const payloadLen = parseInt(packetHex.slice(10, 18), 16);
+      notifyHandler?.(id, packetHex.slice(0, (9 + payloadLen) * 2));
+      return Promise.resolve();
+    });
+
+    await expect(bleTransport.acquire({ uuid: device.id })).resolves.toMatchObject({
+      uuid: device.id,
+      protocolType: 'V1',
+    });
+    expect(nobleBle.write).toHaveBeenCalledTimes(1);
+    expect(nobleBle.write.mock.calls[0]?.[2]).toEqual({ oneShot: true });
+  });
+
+  test('sends initial V1 GetFeatures probe with oneShot and rethrows TransportCallInProgress without waking', async () => {
+    const device = { id: 'oneshot-getfeatures-id', name: 'K8141' };
+    const nobleBle = createNobleBle(device);
+    let notifyHandler: ((id: string, hex: string) => void) | undefined;
+    nobleBle.onNotification.mockImplementation(handler => {
+      notifyHandler = handler;
+      return jest.fn();
+    });
+    nobleBle.write.mockImplementationOnce((id: string) => {
+      const reply = ProtocolV1.encodeTransportPackets(schemas.protocolV1, 'Success', {
+        message: 'ok',
+      });
+      const packetHex = reply[0].toString('hex');
+      const payloadLen = parseInt(packetHex.slice(10, 18), 16);
+      notifyHandler?.(id, packetHex.slice(0, (9 + payloadLen) * 2));
+      return Promise.resolve();
+    });
+    const bleTransport = configureTransport(nobleBle);
+
+    await expect(bleTransport.acquire({ uuid: device.id })).resolves.toMatchObject({
+      uuid: device.id,
+      protocolType: 'V1',
+    });
+    expect(nobleBle.write).toHaveBeenCalledTimes(1);
+    expect(nobleBle.write.mock.calls[0]?.[2]).toEqual({ oneShot: true });
+
+    await bleTransport.release(device.id);
+
+    const probes = bleTransport as any;
+    const inProgressErr = ERRORS.TypedError(HardwareErrorCode.TransportCallInProgress);
+    const callSpy = jest.spyOn(probes, 'callProtocolV1').mockRejectedValueOnce(inProgressErr);
+    const wakeSpy = jest.spyOn(probes, 'wakeSilentProtocolV1Device');
+
+    await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.TransportCallInProgress,
+    });
+    expect(callSpy).toHaveBeenCalledTimes(1);
+    expect(wakeSpy).not.toHaveBeenCalled();
+  });
+
+  test('skips Electron Initialize wake if abortSignal aborts during probe state reset', async () => {
+    const device = { id: 'abort-reset-classic-id', name: 'K8141' };
+    const nobleBle = createNobleBle(device);
+    const bleTransport = configureTransport(nobleBle);
+    const probes = bleTransport as any;
+    const abortController = new AbortController();
+    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    jest.spyOn(probes, 'resetProbeStateAfterProtocolProbe').mockImplementation(() => {
+      abortController.abort();
+      return Promise.resolve();
+    });
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1');
+
+    await expect(
+      bleTransport.acquire({ uuid: device.id, abortSignal: abortController.signal })
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceInterruptedFromUser,
+    });
+    expect(callProtocolV1).not.toHaveBeenCalled();
+  });
+
+  test('does not send Initialize wake when GetFeatures fails from an ordinary GATT write error', async () => {
+    const device = { id: 'gatt-write-err-classic-id', name: 'K8141' };
+    const nobleBle = createNobleBle(device);
+    const bleTransport = configureTransport(nobleBle);
+    const probes = bleTransport as any;
+    const wakeSpy = jest.spyOn(probes, 'wakeSilentProtocolV1Device');
+    jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+    nobleBle.write.mockRejectedValueOnce(new Error('GATT write error'));
+
+    await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.TransportProtocolProbeFailed,
+    });
+    expect(wakeSpy).not.toHaveBeenCalled();
+  });
+
+  test('prevents a canceled acquire whose getDevice settles late from disconnecting a replacement acquire', async () => {
+    const device = { id: 'superseded-acquire-id', name: 'K8141' };
+    const nobleBle = createNobleBle(device);
+    let resolveFirstGetDevice: ((d: typeof device) => void) | undefined;
+    nobleBle.getDevice
+      .mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            resolveFirstGetDevice = resolve;
+          })
+      )
+      .mockResolvedValue(device);
+    const bleTransport = configureTransport(nobleBle);
+    const abortA = new AbortController();
+
+    const acquireA = bleTransport.acquire({
+      uuid: device.id,
+      expectedProtocol: 'V1',
+      abortSignal: abortA.signal,
+    });
+    abortA.abort();
+
+    // Acquire B succeeds while acquire A is still waiting on getDevice.
+    await expect(
+      bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V1' })
+    ).resolves.toMatchObject({ uuid: device.id, protocolType: 'V1' });
+    nobleBle.disconnect.mockClear();
+    nobleBle.unsubscribe.mockClear();
+
+    // Acquire A resumes when its delayed lookup settles; it must not tear down B's link.
+    resolveFirstGetDevice?.(device);
+    await expect(acquireA).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceInterruptedFromUser,
+    });
+    expect(nobleBle.unsubscribe).not.toHaveBeenCalled();
+    expect(nobleBle.disconnect).not.toHaveBeenCalled();
+    expect(bleTransport.getProtocolType(device.id)).toBe('V1');
+  });
+
+  test('restores wake eligibility when Windows rejects the Initialize wake write with writeRejected', async () => {
+    const device = { id: 'win-wake-reject-id', name: 'K8141' };
+    const nobleBle = createNobleBle(device);
+    const bleTransport = configureTransport(nobleBle);
+    const probes = bleTransport as any;
+    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+
+    nobleBle.write.mockRejectedValueOnce(
+      ERRORS.TypedError(HardwareErrorCode.BleDeviceBondError, 'Bluetooth pairing failed', {
+        phase: 'pairing',
+        platform: 'win32',
+        stage: 'write',
+        reason: 'pairing_failed',
+        writeRejected: true,
+        nativeErrorMessage: 'GATT operation failed, status: 3',
+      })
+    );
+    await expect(bleTransport.acquire({ uuid: device.id })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleDeviceBondError,
+    });
+
+    // After pairing succeeds on the next acquire, Initialize wake must still run.
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValueOnce({
+      type: 'Features',
+      message: {},
+    });
+    await expect(bleTransport.acquire({ uuid: device.id })).resolves.toMatchObject({
+      uuid: device.id,
+      protocolType: 'V1',
+    });
+    expect(callProtocolV1).toHaveBeenCalledTimes(1);
+    expect(callProtocolV1.mock.calls[0]?.[1]).toBe('Initialize');
+  });
+
+  test('disconnects an ordinary 3000ms Initialize call on timeout instead of treating it as a probe', async () => {
+    const device = { id: 'ordinary-init-3s-id', name: 'OneKey Classic' };
+    const nobleBle = createNobleBle(device);
+    nobleBle.onNotification.mockImplementation(() => jest.fn());
+    nobleBle.write.mockImplementation(() => Promise.resolve());
+    const bleTransport = configureTransport(nobleBle);
+
+    await bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V1' });
+    jest.useFakeTimers({ doNotFake: ['performance'] });
+    try {
+      const pending = bleTransport.call(device.id, 'Initialize', {}, { timeoutMs: 3000 });
+      const expectation = expect(pending).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.BleTimeoutError,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      jest.advanceTimersByTime(3000);
+      await expectation;
+    } finally {
+      jest.useRealTimers();
+    }
+
+    expect(nobleBle.disconnect).toHaveBeenCalledWith(device.id);
+    expect(bleTransport.getProtocolType(device.id)).toBeUndefined();
+  });
+
+  test('uses the post-connect device name for Electron legacy V1 wake when initial lookup has a placeholder name', async () => {
+    const placeholder = { id: 'cold-classic-id', name: 'OneKey Device' };
+    const connected = { id: 'cold-classic-id', name: 'K8141', mtu: 247 };
+    const nobleBle = createNobleBle(placeholder);
+    nobleBle.getDevice.mockResolvedValueOnce(placeholder).mockResolvedValueOnce(connected);
+    const bleTransport = configureTransport(nobleBle);
+    const probes = bleTransport as any;
+    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    const probeProtocolV2 = jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+      type: 'Features',
+      message: {},
+    });
+
+    await expect(bleTransport.acquire({ uuid: placeholder.id })).resolves.toMatchObject({
+      uuid: placeholder.id,
+      name: 'K8141',
+      protocolType: 'V1',
+    });
+    expect(callProtocolV1).toHaveBeenCalledTimes(1);
+    expect(callProtocolV1.mock.calls[0]?.[1]).toBe('Initialize');
+    expect(probeProtocolV2).not.toHaveBeenCalled();
+  });
+
+  test('rejects an already-aborted acquire without releasing an existing Electron BLE link', async () => {
+    const device = { id: 'existing-link-id', name: 'OneKey Classic' };
+    const nobleBle = createNobleBle(device);
+    const bleTransport = configureTransport(nobleBle);
+    await bleTransport.acquire({ uuid: device.id, expectedProtocol: 'V1' });
+
+    const aborted = new AbortController();
+    aborted.abort();
+    const releaseSpy = jest.spyOn(bleTransport, 'release');
+    nobleBle.disconnect.mockClear();
+
+    await expect(
+      bleTransport.acquire({
+        uuid: device.id,
+        expectedProtocol: 'V1',
+        abortSignal: aborted.signal,
+      })
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceInterruptedFromUser,
+    });
+    expect(releaseSpy).not.toHaveBeenCalled();
+    expect(nobleBle.disconnect).not.toHaveBeenCalled();
+    expect(bleTransport.getProtocolType(device.id)).toBe('V1');
+  });
+});
+
+describe('ElectronBleTransport Windows write-loop protocol detection integration', () => {
+  const originalPlatform = process.platform;
+
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+    delete (global as any).window;
+    jest.useRealTimers();
+    jest.resetModules();
+    jest.clearAllMocks();
+  });
+
+  const setupWindowsIntegration = async (options?: { writeErrorOnV1?: Error }) => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    jest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const notificationListeners = new Set<(deviceId: string, data: string) => void>();
+    const disconnectListeners = new Set<
+      (device: { id: string; name: string; reason?: EBleDisconnectReason }) => void
+    >();
+    const mtuListeners = new Set<(device: { id: string; mtu: number }) => void>();
+
+    const webContents = {
+      isDestroyed: jest.fn(() => false),
+      on: jest.fn(),
+      send: jest.fn((channel: string, ...args: unknown[]) => {
+        if (channel === EOneKeyBleMessageKeys.NOBLE_BLE_NOTIFICATION) {
+          const [deviceId, data] = args as [string, string];
+          notificationListeners.forEach(listener => listener(deviceId, data));
+        } else if (channel === EOneKeyBleMessageKeys.BLE_DEVICE_DISCONNECTED) {
+          const [payload] = args as [{ id: string; name: string; reason?: EBleDisconnectReason }];
+          disconnectListeners.forEach(listener => listener(payload));
+        } else if (channel === EOneKeyBleMessageKeys.NOBLE_BLE_MTU_CHANGED) {
+          const [payload] = args as [{ id: string; mtu: number }];
+          mtuListeners.forEach(listener => listener(payload));
+        }
+      }),
+    };
+
+    const ipcMain = {
+      handle: jest.fn((channel: string, handler: (...args: unknown[]) => unknown) => {
+        handlers.set(channel, handler);
+      }),
+      removeHandler: jest.fn((channel: string) => {
+        handlers.delete(channel);
+      }),
+    };
+
+    const deviceId = 'win-v2-only-device';
+    let responseSeq = 0;
+
+    const notifyCharacteristic = Object.assign(new EventEmitter(), {
+      uuid: '0003',
+      unsubscribe: jest.fn((callback: (error?: Error) => void) => callback()),
+      subscribe: jest.fn((callback: (error?: Error) => void) => callback()),
+    });
+
+    const writeCharacteristic = Object.assign(new EventEmitter(), {
+      uuid: '0002',
+      write: jest.fn(
+        (buffer: Buffer, _withoutResponse: boolean, callback: (error?: Error) => void) => {
+          if (buffer[0] === 0x5a) {
+            // Emit synchronously so attemptWindowsWriteUntilPaired observes
+            // pairedDevices before it starts another silent retry.
+            notifyCharacteristic.emit('data', Buffer.alloc(0));
+            callback();
+            return;
+          }
+          if (options?.writeErrorOnV1) {
+            callback(options.writeErrorOnV1);
+            return;
+          }
+          // Healthy V2-only device ignores V1 GetFeatures silently without native errors.
+          callback();
+        }
+      ),
+    });
+
+    const service = {
+      uuid: '0001',
+      discoverCharacteristics: jest.fn(
+        (
+          _characteristicUuids: string[],
+          callback: (error: Error | null, value: unknown[]) => void
+        ) => callback(null, [writeCharacteristic, notifyCharacteristic])
+      ),
+    };
+
+    const peripheral = Object.assign(new EventEmitter(), {
+      id: deviceId,
+      state: 'disconnected',
+      advertisement: {
+        localName: 'Unknown BLE Device',
+        serviceUuids: ['0001', 'fffd'],
+      },
+      connect: jest.fn((callback: (error?: Error) => void) => {
+        peripheral.state = 'connected';
+        callback();
+      }),
+      disconnect: jest.fn((callback: () => void) => {
+        peripheral.state = 'disconnected';
+        callback();
+      }),
+      discoverServices: jest.fn(
+        (_serviceUuids: string[], callback: (error: Error | null, value: unknown[]) => void) =>
+          callback(null, [service])
+      ),
+    });
+
+    const noble = Object.assign(new EventEmitter(), {
+      state: 'poweredOn',
+      startScanning: jest.fn((_services, _duplicates, callback) => {
+        callback?.();
+        noble.emit('discover', peripheral);
+      }),
+      stopScanning: jest.fn(callback => callback?.()),
+      stop: jest.fn(),
+    });
+
+    jest.resetModules();
+    jest.doMock('@stoprocent/noble', () => noble);
+    jest.doMock(
+      'electron',
+      () => ({
+        ipcMain,
+        webContents: { getAllWebContents: () => [webContents] },
+      }),
+      { virtual: true }
+    );
+    jest.doMock('electron-log', () => ({
+      info: jest.fn(),
+      debug: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+    }));
+
+    const sdk = await import('@onekeyfe/hd-transport-electron/src/noble-ble-handler');
+    const TransportCtor = (await import('../src/electron-ble-transport')).default;
+    sdk.setupNobleBleHandlers(webContents as any);
+
+    const invoke = (channel: string, ...args: unknown[]) => {
+      const handler = handlers.get(channel);
+      if (!handler) {
+        throw new Error(`Missing IPC handler for ${channel}`);
+      }
+      return Promise.resolve(handler(undefined, ...args));
+    };
+
+    const nobleBle = {
+      enumerate: () => invoke(EOneKeyBleMessageKeys.NOBLE_BLE_ENUMERATE),
+      getDevice: (id: string) => invoke(EOneKeyBleMessageKeys.NOBLE_BLE_GET_DEVICE, id),
+      connect: (id: string) => invoke(EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT, id),
+      disconnect: (id: string) => invoke(EOneKeyBleMessageKeys.NOBLE_BLE_DISCONNECT, id),
+      subscribe: (id: string) => invoke(EOneKeyBleMessageKeys.NOBLE_BLE_SUBSCRIBE, id),
+      unsubscribe: (id: string) => invoke(EOneKeyBleMessageKeys.NOBLE_BLE_UNSUBSCRIBE, id),
+      write: async (id: string, hex: string, writeOptions?: unknown) => {
+        const result = await invoke(EOneKeyBleMessageKeys.NOBLE_BLE_WRITE, id, hex, writeOptions);
+        // The native Windows write loop may emit a notification before the
+        // renderer has started readFrame. Deliver the V2 Success after the
+        // write IPC settles, matching the renderer-level V2-only tests.
+        if (hex.startsWith('5a')) {
+          responseSeq += 1;
+          const response = ProtocolV2.encodeFrame(
+            schemas,
+            'Success',
+            { message: 'ok' },
+            { router: PROTOCOL_V2_CHANNEL_BLE_UART, seq: responseSeq }
+          );
+          setTimeout(() => {
+            notificationListeners.forEach(listener => listener(id, bytesToHex(response)));
+          }, 0);
+        }
+        return result;
+      },
+      release: (id: string, keepSession?: boolean) =>
+        invoke(EOneKeyBleMessageKeys.NOBLE_BLE_RELEASE, id, keepSession),
+      onNotification: (listener: (id: string, data: string) => void) => {
+        notificationListeners.add(listener);
+        return () => notificationListeners.delete(listener);
+      },
+      onDeviceDisconnected: (
+        listener: (device: { id: string; name: string; reason?: EBleDisconnectReason }) => void
+      ) => {
+        disconnectListeners.add(listener);
+        return () => disconnectListeners.delete(listener);
+      },
+      onMtuChanged: (listener: (device: { id: string; mtu: number }) => void) => {
+        mtuListeners.add(listener);
+        return () => mtuListeners.delete(listener);
+      },
+      checkAvailability: () => invoke(EOneKeyBleMessageKeys.BLE_AVAILABILITY_CHECK),
+    };
+
+    (global as any).window = {
+      desktopApi: {
+        nobleBle,
+      },
+    };
+
+    const logger = createLogger();
+    const bleTransport = new TransportCtor();
+    bleTransport.init(logger);
+    bleTransport.configure(protocolV1Schema);
+    bleTransport.configureProtocolV2(protocolV2Schema);
+
+    const driveTimersUntilSettled = async <T>(promise: Promise<T>): Promise<T> => {
+      let settled = false;
+      promise.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        }
+      );
+      for (let step = 0; step < 60 && !settled; step += 1) {
+        for (let flush = 0; flush < 5 && !settled; flush += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise<void>(resolve => {
+            setImmediate(resolve);
+          });
+        }
+        if (settled) break;
+        jest.advanceTimersByTime(2000);
+      }
+      return promise;
+    };
+
+    return {
+      sdk,
+      logger,
+      webContents,
+      bleTransport,
+      nobleBle,
+      peripheral,
+      writeCharacteristic,
+      driveTimersUntilSettled,
+    };
+  };
+
+  test('detects a V2-only device on Windows through real attemptWindowsWriteUntilPaired V1 silence (first acquire and wasBonded reconnect)', async () => {
+    const {
+      sdk,
+      bleTransport,
+      nobleBle,
+      peripheral,
+      writeCharacteristic,
+      driveTimersUntilSettled,
+    } = await setupWindowsIntegration();
+
+    try {
+      await driveTimersUntilSettled(nobleBle.enumerate());
+
+      // First acquire, no protocol hint: V1 write loop hits 15 silent attempts (715
+      // pairing_no_response), keeps GATT link, and falls through to V2 Ping.
+      await expect(
+        driveTimersUntilSettled(bleTransport.acquire({ uuid: peripheral.id }))
+      ).resolves.toMatchObject({
+        uuid: peripheral.id,
+        protocolType: 'V2',
+      });
+
+      const firstAcquireFirstBytes = writeCharacteristic.write.mock.calls.map(([buf]) => buf[0]);
+      expect(firstAcquireFirstBytes[0]).toBe(0x3f);
+      expect(firstAcquireFirstBytes[1]).toBe(0x5a);
+      expect(firstAcquireFirstBytes).toHaveLength(2);
+      // Cold setup force-reconnects once. V1 silence must not abort the GATT link
+      // before the V2 probe runs.
+      expect(peripheral.disconnect).toHaveBeenCalledTimes(1);
+
+      // Disconnect so pairedDevices clears while bondedDevices retains peripheral.id.
+      await bleTransport.disconnect(peripheral.id);
+      writeCharacteristic.write.mockClear();
+      peripheral.disconnect.mockClear();
+
+      // Clear renderer hint so the next acquire probes V1 first again with wasBonded=true.
+      (bleTransport as any).deviceProtocolHints.delete(peripheral.id);
+
+      // wasBonded + silence on V1 produces BleBondInvalid (724) with reason: 'stale_bond'
+      // and no nativeErrorMessage; healthy V2 device still falls through to V2.
+      await expect(
+        driveTimersUntilSettled(bleTransport.acquire({ uuid: peripheral.id }))
+      ).resolves.toMatchObject({
+        uuid: peripheral.id,
+        protocolType: 'V2',
+      });
+
+      const secondAcquireFirstBytes = writeCharacteristic.write.mock.calls.map(([buf]) => buf[0]);
+      expect(secondAcquireFirstBytes[0]).toBe(0x3f);
+      expect(secondAcquireFirstBytes[1]).toBe(0x5a);
+      expect(secondAcquireFirstBytes).toHaveLength(2);
+      // After mockClear, only the next cold-setup force-reconnect should run.
+      expect(peripheral.disconnect).toHaveBeenCalledTimes(1);
+
+      await bleTransport.disconnect(peripheral.id);
+    } finally {
+      await sdk.disposeNobleBleSupport();
+    }
+  });
+
+  test('keeps confirmed Windows native status: 3 terminal during undeclared V1 probe', async () => {
+    const {
+      sdk,
+      bleTransport,
+      nobleBle,
+      peripheral,
+      writeCharacteristic,
+      driveTimersUntilSettled,
+    } = await setupWindowsIntegration({
+      writeErrorOnV1: new Error('GATT operation failed, status: 3'),
+    });
+
+    try {
+      await driveTimersUntilSettled(nobleBle.enumerate());
+
+      await expect(
+        driveTimersUntilSettled(bleTransport.acquire({ uuid: peripheral.id }))
+      ).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.BleDeviceBondError,
+        params: {
+          phase: 'pairing',
+          platform: 'win32',
+          stage: 'write',
+          reason: 'pairing_failed',
+          nativeErrorMessage: 'GATT operation failed, status: 3',
+        },
+      });
+
+      expect(writeCharacteristic.write).toHaveBeenCalledTimes(1);
+      expect(peripheral.disconnect).toHaveBeenCalled();
+    } finally {
+      await sdk.disposeNobleBleSupport();
     }
   });
 });

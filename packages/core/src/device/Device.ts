@@ -107,6 +107,8 @@ export type InitOptions = {
    * short value so an unanswered probe settles before the next poll tick.
    */
   timeoutMs?: number;
+  onlyConnectBleDevice?: boolean;
+  abortSignal?: AbortSignal;
 };
 
 export type RunOptions = {
@@ -120,6 +122,14 @@ const parseRunOptions = (options?: RunOptions): RunOptions => {
 };
 
 const Log = getLogger(LoggerNames.Device);
+
+/**
+ * Upper-bound backstop for how long Device.release() and interruptionFromUser()
+ * wait for an in-flight wire cancel (Initialize/Cancel) before proceeding with
+ * teardown. Exceeds ReactNativeBleTransport's 10s per-packet write watchdog plus
+ * its 5s post-write response wait so a slow BLE write is not cut off mid-flight.
+ */
+export const USER_CANCEL_ACTION_TIMEOUT_MS = 15_000;
 
 const isProtocolV2DeviceStatusUnsupportedError = (error: unknown) => {
   if (error instanceof HardwareError) {
@@ -306,6 +316,9 @@ export class Device extends EventEmitter {
 
   private userInterruption?: { attempt: number; promise: Promise<void> };
 
+  /** Resolves when an active user-cancel wire action (Initialize/Cancel) finishes or times out. */
+  private pendingCancelAction?: { attempt: number; promise: Promise<void> };
+
   externalState: string[] = [];
 
   unavailableCapabilities: UnavailableCapabilities = {};
@@ -425,7 +438,11 @@ export class Device extends EventEmitter {
    */
   connect(
     connectProtocol?: HardwareConnectProtocol,
-    options?: { forceProtocolDetection?: boolean }
+    options?: {
+      forceProtocolDetection?: boolean;
+      onlyConnectBleDevice?: boolean;
+      abortSignal?: AbortSignal;
+    }
   ) {
     // eslint-disable-next-line no-async-promise-executor
     return new Promise<boolean>(async (resolve, reject) => {
@@ -462,7 +479,12 @@ export class Device extends EventEmitter {
 
   async acquire(
     expectedProtocol?: HardwareConnectProtocol,
-    options?: { throwOnRunPromiseError?: boolean; forceProtocolDetection?: boolean }
+    options?: {
+      throwOnRunPromiseError?: boolean;
+      forceProtocolDetection?: boolean;
+      onlyConnectBleDevice?: boolean;
+      abortSignal?: AbortSignal;
+    }
   ) {
     const attempt = this.connectionAttempt;
     this.throwIfInterruptedByUser();
@@ -482,6 +504,14 @@ export class Device extends EventEmitter {
         // session, such as an interrupted probe or firmware-update reboot, and would
         // otherwise block the new session. Device cannot distinguish recovery from a
         // regular acquire, so BLE always clears it intentionally.
+        const hasBleOptions =
+          options?.onlyConnectBleDevice !== undefined || options?.abortSignal !== undefined;
+        const bleOptions = hasBleOptions
+          ? {
+              onlyConnectBleDevice: options?.onlyConnectBleDevice,
+              abortSignal: options?.abortSignal,
+            }
+          : undefined;
         acquireResult =
           env === 'react-native-combined'
             ? await this.deviceConnector?.acquire(
@@ -492,7 +522,19 @@ export class Device extends EventEmitter {
                 undefined,
                 options?.forceProtocolDetection,
                 undefined,
+                bleOptions,
                 this.originalDescriptor.commType
+              )
+            : hasBleOptions
+            ? await this.deviceConnector?.acquire(
+                this.originalDescriptor.id || this.originalDescriptor.path,
+                undefined,
+                true,
+                strictProtocol,
+                undefined,
+                options?.forceProtocolDetection,
+                undefined,
+                bleOptions
               )
             : await this.deviceConnector?.acquire(
                 this.originalDescriptor.id || this.originalDescriptor.path,
@@ -503,6 +545,14 @@ export class Device extends EventEmitter {
                 options?.forceProtocolDetection
               );
       } else {
+        const hasBleOptions =
+          options?.onlyConnectBleDevice !== undefined || options?.abortSignal !== undefined;
+        const bleOptions = hasBleOptions
+          ? {
+              onlyConnectBleDevice: options?.onlyConnectBleDevice,
+              abortSignal: options?.abortSignal,
+            }
+          : undefined;
         acquireResult =
           env === 'react-native-combined'
             ? await this.deviceConnector?.acquire(
@@ -513,6 +563,7 @@ export class Device extends EventEmitter {
                 undefined,
                 options?.forceProtocolDetection,
                 undefined,
+                bleOptions,
                 this.originalDescriptor.commType
               )
             : await this.deviceConnector?.acquire(
@@ -613,6 +664,8 @@ export class Device extends EventEmitter {
   }
 
   async release() {
+    const releaseAttempt = this.connectionAttempt;
+    const releaseCommands = this.commands;
     const env = DataManager.getSettings('env');
     const isBle = this.isBleConnection();
     if ((this.isUsedHere() && !this.keepSession && this.mainId) || (this.mainId && isBle)) {
@@ -629,41 +682,76 @@ export class Device extends EventEmitter {
         }
       }
 
-      if (this.commands) {
-        this.commands.dispose(false);
-        if (this.commands.callPromise) {
+      // Wait for an active user-cancel wire action (e.g. Initialize/Cancel on Classic 1S)
+      // to finish before disposing commands or releasing the transport link. Otherwise,
+      // superseding the in-flight ButtonAck with Initialize rejects the active run with
+      // BleForceCleanRunPromise and lets release() tear down the BLE link mid-write,
+      // preventing Initialize from reaching the device.
+      if (this.pendingCancelAction?.attempt === releaseAttempt) {
+        try {
+          Log.debug('Waiting for active user cancel action to complete before releasing device');
+          await this.pendingCancelAction.promise;
+        } catch (error) {
+          Log.debug('Error waiting for active user cancel action in release method:', error);
+        }
+      }
+
+      // If a newer connection attempt started while release() was parked, abort
+      // stale teardown so we never dispose or release the newer attempt's link.
+      if (this.connectionAttempt !== releaseAttempt) {
+        return;
+      }
+
+      if (releaseCommands && this.commands === releaseCommands) {
+        // A call still in flight must be cancelled on this session, or the
+        // await below waits for the device to answer it.
+        releaseCommands.dispose(Boolean(releaseCommands.callPromise));
+        if (releaseCommands.callPromise) {
           try {
-            await this.commands.callPromise;
+            await releaseCommands.callPromise;
           } catch (error) {
-            this.commands.callPromise = undefined;
+            releaseCommands.callPromise = undefined;
           }
         }
       }
+      if (this.connectionAttempt !== releaseAttempt) {
+        return;
+      }
       try {
         const deviceType = this.getCurrentDeviceType();
-        const keepBleConnection =
+        const retainBleLink =
           (env === 'react-native' ||
             env === 'desktop-web-ble' ||
             (env === 'react-native-combined' && isBle)) &&
           this.isProtocolV2() &&
           (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo);
-        // BLE releases even when keepSession is set, so forward the intent.
-        await this.deviceConnector?.release(
-          this.mainId,
-          false,
-          this.keepSession || keepBleConnection
-        );
-        this.releasedBleConnection = keepBleConnection;
+        // Separate reusable Protocol V2 subscription retention from keepSession so
+        // ordinary desktop BLE releases pass keepSession=false (20s idle disconnect)
+        // instead of arming the long busy backstop.
+        if (retainBleLink) {
+          await this.deviceConnector?.release(this.mainId, false, this.keepSession, {
+            retainLink: true,
+          });
+        } else {
+          await this.deviceConnector?.release(this.mainId, false, this.keepSession);
+        }
+        if (this.connectionAttempt === releaseAttempt) {
+          this.releasedBleConnection = retainBleLink;
+        }
       } catch (err) {
         Log.error('[Device] release error: ', err);
       } finally {
-        // Core no longer owns a logical transport session after release starts,
-        // even if native cleanup must be retried by the transport.
-        this.updateDescriptor({ session: null } as DeviceDescriptor);
-        this.needReloadDevice = true;
+        if (this.connectionAttempt === releaseAttempt) {
+          // Core no longer owns a logical transport session after release starts,
+          // even if native cleanup must be retried by the transport.
+          this.updateDescriptor({ session: null } as DeviceDescriptor);
+          this.needReloadDevice = true;
+        }
       }
     }
-    this.deviceAcquired = false;
+    if (this.connectionAttempt === releaseAttempt) {
+      this.deviceAcquired = false;
+    }
   }
 
   /**
@@ -1141,15 +1229,21 @@ export class Device extends EventEmitter {
     }
   }
 
-  async getFeatures() {
+  async getFeatures(options?: { timeoutMs?: number }) {
     if (this.isProtocolV2()) {
       const deviceInfo = await requestProtocolV2DeviceInfo({
         commands: this.commands,
+        timeoutMs: options?.timeoutMs,
       });
-      return this.probeProtocolV2RuntimeState(deviceInfo);
+      return this.probeProtocolV2RuntimeState(deviceInfo, options?.timeoutMs);
     }
 
-    const { message } = await this.commands.typedCall('GetFeatures', 'Features', {});
+    const { message } = await this.commands.typedCall(
+      'GetFeatures',
+      'Features',
+      {},
+      options?.timeoutMs ? { timeoutMs: options.timeoutMs } : undefined
+    );
     this._updateFeatures(message);
     return this.features;
   }
@@ -1439,6 +1533,7 @@ export class Device extends EventEmitter {
   markTransportDisconnected() {
     this.deviceAcquired = false;
     this.releasedBleConnection = false;
+    this.clearPreInitialized();
     this.invalidateProtocolV2RuntimeState();
   }
 
@@ -1586,15 +1681,13 @@ export class Device extends EventEmitter {
       }
     };
 
-    const env = DataManager.getSettings('env');
-    const isReactNativeBle =
-      env === 'react-native' || (env === 'react-native-combined' && this.isBleConnection());
-    if (options.forceProtocolDetection && !isReactNativeBle && this.isUsedHere()) {
+    const isBle = this.isBleConnection();
+    if (options.forceProtocolDetection && !isBle && this.isUsedHere()) {
       await this.release();
     }
 
     if (options.forceProtocolDetection || !this.isUsedHere() || this.commands.disposed) {
-      if (!isReactNativeBle) {
+      if (!isBle) {
         try {
           await this.acquire(options.connectProtocol, {
             forceProtocolDetection: options.forceProtocolDetection,
@@ -1627,7 +1720,9 @@ export class Device extends EventEmitter {
           return;
         }
       } else if (this.commands) {
-        // TODO: implement react-native acquire
+        // BLE transports (react-native, desktop-web-ble, lowlevel, and BLE devices in
+        // react-native-combined) already ran acquire and protocol detection in
+        // connectDeviceForBle with the request's abortSignal.
         // cancel input pin or passphrase on device request, then the following requests will report an error
         this.commands.disposed = false;
       }
@@ -1641,6 +1736,7 @@ export class Device extends EventEmitter {
       try {
         await fn();
       } catch (e) {
+        this.clearPreInitialized();
         runPromise.reject(e);
 
         if (
@@ -1673,8 +1769,9 @@ export class Device extends EventEmitter {
   }
 
   async interruptionFromOutside() {
+    this.clearPreInitialized();
     if (this.commands) {
-      await this.commands.dispose(false);
+      await this.commands.dispose(true);
     }
     if (this.runPromise) {
       this.runPromise.reject(ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromOutside));
@@ -1688,18 +1785,54 @@ export class Device extends EventEmitter {
     }
     const error = ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromUser);
     this.interruptedAttempt = attempt;
+    this.clearPreInitialized();
     const cleanupPromise = this.runCleanupPromise;
     const { cancelableAction, commands, runPromise, deviceConnector, mainId } = this;
     const sendFallbackCancel = this.shouldSendFallbackProtocolCancel();
     const acquired = this.hasDeviceAcquire();
-    const promise = (async () => {
-      try {
-        if (cancelableAction) {
-          await cancelableAction(error);
-        } else if (sendFallbackCancel) {
-          await commands?.cancelDevice?.().catch(cancelError => {
+    let runWireCancel: (() => Promise<void>) | undefined;
+    if (cancelableAction) {
+      runWireCancel = () => cancelableAction(error).then(() => undefined);
+    } else if (sendFallbackCancel) {
+      runWireCancel = () =>
+        Promise.resolve(commands?.cancelDevice?.())
+          .then(() => undefined)
+          .catch(cancelError => {
             Log.debug('Protocol V2 fallback cancel error', cancelError);
           });
+    }
+    let cancelActionDone: (() => void) | undefined;
+    let pendingCancelEntry: { attempt: number; promise: Promise<void> } | undefined;
+    if (runWireCancel) {
+      const cancelActionPromise = new Promise<void>(resolve => {
+        cancelActionDone = resolve;
+      });
+      pendingCancelEntry = { attempt, promise: cancelActionPromise };
+      this.pendingCancelAction = pendingCancelEntry;
+    }
+    const promise = (async () => {
+      try {
+        if (runWireCancel) {
+          let cancelActionTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const actionPromise = Promise.resolve(runWireCancel());
+            actionPromise.catch(() => undefined);
+            await Promise.race([
+              actionPromise,
+              new Promise<void>(resolve => {
+                cancelActionTimer = setTimeout(() => {
+                  Log.debug('User cancel wire action timed out; proceeding with teardown');
+                  resolve();
+                }, USER_CANCEL_ACTION_TIMEOUT_MS);
+              }),
+            ]);
+          } finally {
+            if (cancelActionTimer) clearTimeout(cancelActionTimer);
+            cancelActionDone?.();
+            if (this.pendingCancelAction === pendingCancelEntry) {
+              this.pendingCancelAction = undefined;
+            }
+          }
         } else if (!acquired && !this.releasedBleConnection) {
           // Abort setup without acquiring a session just to send Cancel.
           if (mainId && deviceConnector?.disconnect) {
@@ -1714,16 +1847,26 @@ export class Device extends EventEmitter {
           }
           if (this.connectionAttempt === attempt) this.markTransportDisconnected();
         }
-        await commands?.cancel();
+        const commandsStillOwnedByAttempt =
+          this.connectionAttempt === attempt || this.commands !== commands;
+        if (commandsStillOwnedByAttempt) {
+          await commands?.cancel();
+        }
       } catch (cleanupError) {
         Log.warn('User cancellation cleanup failed; disconnecting device', cleanupError);
-        if (mainId && deviceConnector?.disconnect) {
-          await deviceConnector.disconnect(mainId).catch(disconnectError => {
-            Log.debug('User cancellation fallback disconnect failed', disconnectError);
-          });
+        if (this.connectionAttempt === attempt) {
+          if (mainId && deviceConnector?.disconnect) {
+            await deviceConnector.disconnect(mainId).catch(disconnectError => {
+              Log.debug('User cancellation fallback disconnect failed', disconnectError);
+            });
+          }
+          this.markTransportDisconnected();
         }
-        if (this.connectionAttempt === attempt) this.markTransportDisconnected();
       } finally {
+        cancelActionDone?.();
+        if (this.pendingCancelAction === pendingCancelEntry) {
+          this.pendingCancelAction = undefined;
+        }
         runPromise?.reject(error);
         if (this.runPromise === runPromise) this.runPromise = null;
         await cleanupPromise?.catch(() => undefined);

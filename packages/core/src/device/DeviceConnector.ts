@@ -15,6 +15,7 @@ import type {
   OneKeyDeviceInfo as DeviceDescriptor,
   OneKeyDeviceCommType,
   Transport,
+  TransportReleaseOptions,
 } from '@onekeyfe/hd-transport';
 
 const Log = getLogger(LoggerNames.DeviceConnector);
@@ -131,6 +132,10 @@ export default class DeviceConnector {
     protocolHint?: HardwareConnectProtocol,
     forceProtocolDetection?: boolean,
     skipProtocolProbe?: boolean,
+    bleOptions?: {
+      onlyConnectBleDevice?: boolean;
+      abortSignal?: AbortSignal;
+    },
     commType?: OneKeyDeviceCommType
   ) {
     Log.debug('acquire', path, session, expectedProtocol, protocolHint);
@@ -148,6 +153,8 @@ export default class DeviceConnector {
             protocolHint,
             forceProtocolDetection,
             skipProtocolProbe,
+            onlyConnectBleDevice: bleOptions?.onlyConnectBleDevice,
+            abortSignal: bleOptions?.abortSignal,
           };
           res = await transport.acquire(acquireInput);
         } else {
@@ -177,6 +184,8 @@ export default class DeviceConnector {
           protocolHint,
           forceProtocolDetection,
           skipProtocolProbe,
+          onlyConnectBleDevice: bleOptions?.onlyConnectBleDevice,
+          abortSignal: bleOptions?.abortSignal,
         });
       } else if (DataManager.isBleConnect(env)) {
         const acquireInput: Parameters<Transport['acquire']>[0] = {
@@ -186,6 +195,8 @@ export default class DeviceConnector {
           protocolHint,
           forceProtocolDetection,
           skipProtocolProbe,
+          onlyConnectBleDevice: bleOptions?.onlyConnectBleDevice,
+          abortSignal: bleOptions?.abortSignal,
         };
         res = await transport.acquire(acquireInput);
       } else {
@@ -226,9 +237,18 @@ export default class DeviceConnector {
     }
   }
 
-  async release(session: string, onclose: boolean, keepSession?: boolean) {
+  async release(
+    session: string,
+    onclose: boolean,
+    keepSession?: boolean,
+    options?: TransportReleaseOptions
+  ) {
     try {
-      const res = await this.getActiveTransport().release(session, onclose, keepSession);
+      const transport = this.getActiveTransport();
+      const res =
+        options !== undefined
+          ? await transport.release(session, onclose, keepSession, options)
+          : await transport.release(session, onclose, keepSession);
       return res;
     } catch (error) {
       safeThrowError(error);

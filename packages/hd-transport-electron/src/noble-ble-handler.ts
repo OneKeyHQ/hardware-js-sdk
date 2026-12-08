@@ -47,18 +47,257 @@ let windowCleanup: Promise<void> | undefined;
 let removeIpcHandlers: (() => void) | undefined;
 const pendingCancellations = new Set<() => void>();
 const pendingEnumerations = new Set<() => Promise<void>>();
-const nativeConnections = new Set<{ cancel: () => void; settled: Promise<void> }>();
 
-function trackNativeConnection(operation: Promise<unknown>, cancel: () => void): void {
-  const connection = {
-    cancel,
-    settled: operation.then(
+type NativeConnectKind = 'direct' | 'peripheral';
+
+type NativeConnectRequest = {
+  deviceId: string;
+  attemptId: number;
+  kind: NativeConnectKind;
+  peripheral?: Peripheral;
+  cancelled: boolean;
+  settled: Promise<void>;
+  cancel: (disconnectError?: Error) => void;
+};
+
+let nextNativeConnectAttemptId = 0;
+const nativeConnectRequests = new Map<string, Map<number, NativeConnectRequest>>();
+const lateConnectGuards = new Map<string, { attemptId: number; cleanup: () => void }>();
+
+function clearLateConnectGuard(deviceId: string): void {
+  const existing = lateConnectGuards.get(deviceId);
+  if (!existing) return;
+  lateConnectGuards.delete(deviceId);
+  existing.cleanup();
+}
+
+function clearAllLateConnectGuards(): void {
+  for (const id of Array.from(lateConnectGuards.keys())) {
+    clearLateConnectGuard(id);
+  }
+}
+
+/**
+ * Noble's cancelConnect() consumes the exclusive connect listener immediately.
+ * If the OS still delivers a racing didConnectPeripheral after cancellation,
+ * catch it on the event emitter and tear it down by peripheral or by device ID.
+ */
+function armLateConnectGuard(deviceId: string, attemptId: number, peripheral?: Peripheral): void {
+  clearLateConnectGuard(deviceId);
+  if (disposing || nativeReleased) return;
+  const nobleInstance = noble;
+  const connectEvent = `connect:${deviceId}` as const;
+
+  let active = true;
+  const cleanup = () => {
+    if (!active) return;
+    active = false;
+    if (lateConnectGuards.get(deviceId)?.attemptId === attemptId) {
+      lateConnectGuards.delete(deviceId);
+    }
+    if (nobleInstance && typeof nobleInstance.removeListener === 'function') {
+      nobleInstance.removeListener(connectEvent, onLateConnect);
+    }
+    if (peripheral && typeof peripheral.removeListener === 'function') {
+      peripheral.removeListener('connect', onLateConnect);
+    }
+  };
+
+  const onLateConnect = (error?: Error | null) => {
+    if (!active) return;
+    if (error) return;
+    cleanup();
+    // Defer by a microtask so Noble's _onConnect finishes updating peripheral.state
+    // to 'connected' before we invoke peripheral.disconnect().
+    Promise.resolve()
+      .then(() => {
+        if (nativeReleased || disposing) return undefined;
+        if (connectedDevices.has(deviceId) || hasNewerActiveConnectAttempt(deviceId, attemptId)) {
+          return undefined;
+        }
+        const resolvedPeripheral =
+          peripheral ??
+          discoveredDevices.get(deviceId) ??
+          nobleInstance?._peripherals?.get(deviceId);
+        return disconnectOrphanedNativeConnection(
+          deviceId,
+          resolvedPeripheral,
+          'late-cancelled-connect',
+          Boolean(resolvedPeripheral)
+        );
+      })
+      .catch(() => undefined);
+  };
+
+  if (nobleInstance && typeof nobleInstance.on === 'function') {
+    nobleInstance.on(connectEvent, onLateConnect);
+  }
+  if (peripheral && typeof peripheral.on === 'function') {
+    peripheral.on('connect', onLateConnect);
+  }
+  lateConnectGuards.set(deviceId, { attemptId, cleanup });
+}
+
+function cancelNativeConnect(deviceId: string, peripheral?: Peripheral): void {
+  if (nativeReleased) return;
+  let peripheralCancelled = false;
+  if (peripheral && typeof peripheral.cancelConnect === 'function') {
+    try {
+      // Real Noble Peripheral.cancelConnect() only delegates to _noble.cancelConnect
+      // while peripheral.state === 'connecting'. Fall back to noble.cancelConnect(id)
+      // if state diverged so OS-level cancellation is never skipped.
+      const wasConnecting = peripheral.state === 'connecting';
+      peripheral.cancelConnect();
+      peripheralCancelled = wasConnecting || typeof noble?.cancelConnect !== 'function';
+    } catch (error) {
+      logger?.warn('[NobleBLE] Peripheral cancelConnect failed', {
+        deviceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  if (!peripheralCancelled && typeof noble?.cancelConnect === 'function') {
+    try {
+      noble.cancelConnect(deviceId);
+    } catch (error) {
+      logger?.warn('[NobleBLE] Noble cancelConnect failed', {
+        deviceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
+
+function disconnectNativeById(deviceId: string, reason: string): void {
+  if (nativeReleased) return;
+  if (typeof noble?.disconnect === 'function') {
+    try {
+      logger?.info('[NobleBLE] Disconnecting native BLE link by ID', { deviceId, reason });
+      noble.disconnect(deviceId);
+      return;
+    } catch (error) {
+      logger?.warn('[NobleBLE] Noble disconnect by ID failed', {
+        deviceId,
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  if (typeof noble?.cancelConnect === 'function') {
+    try {
+      logger?.info('[NobleBLE] Falling back to cancelConnect by ID for disconnect', {
+        deviceId,
+        reason,
+      });
+      noble.cancelConnect(deviceId);
+    } catch (error) {
+      logger?.warn('[NobleBLE] Noble cancelConnect fallback failed', {
+        deviceId,
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
+
+function trackNativeConnection(
+  deviceId: string,
+  kind: NativeConnectKind,
+  operation: Promise<unknown>,
+  cancelNative: (disconnectError?: Error) => void,
+  peripheral?: Peripheral
+): NativeConnectRequest {
+  const attemptId = ++nextNativeConnectAttemptId;
+  const request: NativeConnectRequest = {
+    deviceId,
+    attemptId,
+    kind,
+    peripheral,
+    cancelled: false,
+    settled: Promise.resolve(),
+    cancel: (disconnectError?: Error) => {
+      if (request.cancelled) return;
+      request.cancelled = true;
+      cancelNative(disconnectError);
+    },
+  };
+  let deviceRequests = nativeConnectRequests.get(deviceId);
+  if (!deviceRequests) {
+    deviceRequests = new Map<number, NativeConnectRequest>();
+    nativeConnectRequests.set(deviceId, deviceRequests);
+  }
+  deviceRequests.set(attemptId, request);
+  request.settled = operation
+    .then(
       () => undefined,
       () => undefined
-    ),
-  };
-  nativeConnections.add(connection);
-  connection.settled = connection.settled.finally(() => nativeConnections.delete(connection));
+    )
+    .finally(() => {
+      const current = nativeConnectRequests.get(deviceId);
+      current?.delete(attemptId);
+      if (current && current.size === 0) {
+        nativeConnectRequests.delete(deviceId);
+      }
+    });
+  return request;
+}
+
+function getAllNativeConnectRequests(): NativeConnectRequest[] {
+  const all: NativeConnectRequest[] = [];
+  for (const deviceRequests of nativeConnectRequests.values()) {
+    for (const request of deviceRequests.values()) {
+      all.push(request);
+    }
+  }
+  return all;
+}
+
+function hasNativeConnectRequests(deviceId: string): boolean {
+  const deviceRequests = nativeConnectRequests.get(deviceId);
+  return Boolean(deviceRequests && deviceRequests.size > 0);
+}
+
+function hasUnsettledDirectNativeConnect(deviceId: string): boolean {
+  const deviceRequests = nativeConnectRequests.get(deviceId);
+  if (!deviceRequests) return false;
+  for (const request of deviceRequests.values()) {
+    if (request.kind === 'direct') return true;
+  }
+  return false;
+}
+
+function hasNewerActiveConnectAttempt(deviceId: string, attemptId: number): boolean {
+  const deviceRequests = nativeConnectRequests.get(deviceId);
+  if (!deviceRequests) return false;
+  for (const request of deviceRequests.values()) {
+    if (!request.cancelled && request.attemptId > attemptId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasActiveNativeConnectAttempt(deviceId: string): boolean {
+  const deviceRequests = nativeConnectRequests.get(deviceId);
+  if (!deviceRequests) return false;
+  for (const request of deviceRequests.values()) {
+    if (!request.cancelled) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cancelNativeConnectRequests(deviceId: string, disconnectError?: Error): void {
+  const deviceRequests = nativeConnectRequests.get(deviceId);
+  if (!deviceRequests) return;
+  for (const request of Array.from(deviceRequests.values())) {
+    try {
+      request.cancel(disconnectError);
+    } catch (error) {
+      logger?.warn('[NobleBLE] Native connect cancellation failed', { deviceId, error });
+    }
+  }
 }
 
 function assertBleActive(): void {
@@ -72,8 +311,36 @@ type NobleBleNativeError = Error & {
   nativeErrorDomain?: string;
 };
 
+/**
+ * CoreBluetooth error 14, "Peer removed pairing information", means the host
+ * still holds a bond the device no longer has. It is the only structured
+ * signal macOS gives us for a device that was reset; without it the App sees a
+ * generic connection failure and never offers the re-pair guidance.
+ *
+ * Some Noble builds surface the domain and code as fields, others only keep
+ * the domain in the message. Match the structured fields first and use the
+ * narrow domain:code fallback only when no field is present.
+ */
+function isCoreBluetoothPeerRemovedPairingError(error: NobleBleNativeError): boolean {
+  if (error.nativeErrorCode === 14 && error.nativeErrorDomain === 'CBErrorDomain') {
+    return true;
+  }
+  return error.nativeErrorCode === undefined && /CBErrorDomain:\s*14\b/i.test(error.message);
+}
+
 export function createNobleBleConnectionError(error: NobleBleNativeError, messagePrefix = '') {
   const errorMessage = error.message;
+  if (isCoreBluetoothPeerRemovedPairingError(error)) {
+    return ERRORS.TypedError(
+      HardwareErrorCode.BlePeerRemovedPairingInformation,
+      HardwareErrorCodeMessage[HardwareErrorCode.BlePeerRemovedPairingInformation],
+      {
+        phase: 'connect',
+        reason: 'peer_removed_pairing_information',
+        nativeErrorMessage: `${messagePrefix}${errorMessage}`,
+      }
+    );
+  }
   return ERRORS.TypedError(HardwareErrorCode.BleConnectedError, `${messagePrefix}${errorMessage}`);
 }
 
@@ -155,13 +422,6 @@ function connectPeripheralWithCancellation(
       settler();
       return true;
     };
-    const pendingConnection: PendingDeviceConnection = {
-      peripheral,
-      generation,
-      cancel: error => {
-        settle(() => reject(error));
-      },
-    };
     connectingDevices
       .get(deviceId)
       ?.cancel(
@@ -170,18 +430,31 @@ function connectPeripheralWithCancellation(
           `Device ${deviceId} connect attempt was superseded`
         )
       );
-    connectingDevices.set(deviceId, pendingConnection);
 
     let completeNative!: () => void;
-    trackNativeConnection(
-      new Promise<void>(resolve => {
-        completeNative = resolve;
+    clearLateConnectGuard(deviceId);
+    const nativeRequest = trackNativeConnection(
+      deviceId,
+      'peripheral',
+      new Promise<void>(resolveNative => {
+        completeNative = resolveNative;
       }),
       () => {
-        if (typeof peripheral.cancelConnect === 'function') peripheral.cancelConnect();
-        else noble?.cancelConnect?.(deviceId);
-      }
+        cancelNativeConnect(deviceId, peripheral);
+        armLateConnectGuard(deviceId, nativeRequest.attemptId, peripheral);
+      },
+      peripheral
     );
+    const pendingConnection: PendingDeviceConnection = {
+      peripheral,
+      generation,
+      cancel: error => {
+        settle(() => reject(error));
+        nativeRequest.cancel();
+      },
+    };
+    connectingDevices.set(deviceId, pendingConnection);
+
     const onConnect = (error?: Error | null) => {
       if (nativeReleased) {
         completeNative();
@@ -200,19 +473,16 @@ function connectPeripheralWithCancellation(
         })
       ) {
         const activeConnection = connectingDevices.get(deviceId);
-        if (!activeConnection || activeConnection.peripheral !== peripheral) {
-          try {
-            peripheral.removeAllListeners('disconnect');
-            runBleCallbackOperation(callback => peripheral.disconnect(() => callback()), {
-              timeoutMs: BLE_DISCONNECT_CONFIRM_TIMEOUT_MS,
-              timeoutBehavior: 'resolve',
-            })
-              .catch(() => undefined)
-              .finally(completeNative);
-            return;
-          } catch {
-            // Best-effort cleanup for a stale native callback.
-          }
+        const activeConnected = connectedDevices.get(deviceId);
+        const ownedByNewerAttempt =
+          (activeConnection && activeConnection.peripheral === peripheral) ||
+          activeConnected === peripheral ||
+          hasNewerActiveConnectAttempt(deviceId, nativeRequest.attemptId);
+        if (!ownedByNewerAttempt) {
+          disconnectOrphanedNativeConnection(deviceId, peripheral, 'late-peripheral-connect', true)
+            .catch(() => undefined)
+            .finally(completeNative);
+          return;
         }
       }
       completeNative();
@@ -226,6 +496,22 @@ function connectPeripheralWithCancellation(
   });
 }
 const pairedDevices = new Set<string>(); // Windows BLE device pairing status tracking
+/**
+ * Devices that completed at least one encrypted link in this process. Unlike
+ * pairedDevices this survives an ordinary teardown: after a device wipe the
+ * host still holds the old bond, so the next pairing failure is the stale-bond
+ * case rather than a first-time pairing attempt.
+ */
+const bondedDevices = new Set<string>();
+/**
+ * Devices whose onboarding pairing the user explicitly cancelled. Kept until
+ * the next connect so an in-flight Windows write loop can report cancellation
+ * instead of a generic disconnect.
+ */
+const pairingCanceledDevices = new Set<string>();
+// A direct connect that timed out or errored is skipped briefly; a pairing
+// cancel must clear it or the retry loses its fast path for no reason.
+const directConnectCooldownUntil = new Map<string, number>();
 const deviceCharacteristics = new Map<string, CharacteristicPair>();
 const notificationCallbacks = new Map<string, (data: string) => void>();
 const subscribedDevices = new Map<string, boolean>(); // Track subscription status
@@ -262,7 +548,9 @@ const BLE_CLEANUP_TIMEOUT = 250;
 // A physical teardown must actually reach the OS before the device can return
 // to a clean state; 250ms routinely declared success while CoreBluetooth was
 // still disconnecting, leaving no trace when the teardown never completed.
-const BLE_DISCONNECT_CONFIRM_TIMEOUT_MS = 3000;
+export const BLE_DISCONNECT_CONFIRM_TIMEOUT_MS = 3000;
+export const BLE_DISCONNECT_RETRY_MAX_ATTEMPTS = 3;
+export const BLE_DISCONNECT_RETRY_BASE_DELAY_MS = 1000;
 // Renderer release is logical only; this timer physically frees the device.
 // Keep it SHORT: the Classic 1S goes protocol-deaf when a link is dropped
 // after sitting idle for minutes (field logs 2026-08-19: every deaf window
@@ -270,9 +558,12 @@ const BLE_DISCONNECT_CONFIRM_TIMEOUT_MS = 3000;
 // have never produced one across 6.5.0's per-call teardown history). A hot
 // disconnect ~20s after the last operation stays inside the proven-safe
 // pattern and also shrinks the window in which phones cannot see the device.
-const BLE_IDLE_DISCONNECT_MS = 20_000;
+export const BLE_IDLE_DISCONNECT_MS = 20_000;
 // Ceiling while a call is in flight: no outstanding write, but not forever.
-const BLE_BUSY_BACKSTOP_MS = 10 * 60_000;
+export const BLE_BUSY_BACKSTOP_MS = 10 * 60_000;
+// Absolute ceiling for a single physical BLE connection so repeated timer resets
+// cannot keep the device occupied indefinitely.
+export const BLE_BUSY_BACKSTOP_MAX_MS = 30 * 60_000;
 
 // Write-related constants
 const BLE_PACKET_SIZE_FALLBACK = 192;
@@ -280,14 +571,121 @@ const BLE_PACKET_SIZE_MAXIMUM = 244;
 const DEFAULT_WRITE_PACING_DELAY_MS = 5;
 const RETRY_CONFIG = { MAX_ATTEMPTS: 15, WRITE_TIMEOUT: 2000 } as const;
 const IS_WINDOWS = process.platform === 'win32';
-const ABORTABLE_WRITE_ERROR_PATTERNS = [
-  /status:\s*3/i, // Windows pairing cancelled / GATT write failed
+/**
+ * Pairing-specific WinRT / GATT authentication failures that always indicate a
+ * pairing failure regardless of connection state.
+ */
+const WINDOWS_PAIRING_FAILURE_PATTERNS = [
+  /access\s+denied/i,
+  /protocol\s+error/i,
+  /insufficient\s+authentication/i,
+  /insufficient\s+encryption/i,
+  /gatt_insuf/i,
 ];
+/**
+ * WinRT reports both a cancelled system pairing prompt and a stale host bond as
+ * `AsyncStatus::Error` ("status: 3"), which is also used for generic GATT errors
+ * after pairing. Only treat a bare `status: 3` as a pairing failure while in
+ * pairing context (before the device is paired).
+ */
+const WINDOWS_ASYNC_STATUS_ERROR_PATTERN = /status:\s*3\b/i;
 
 export function resolveNobleBleWritePacingDelay(options?: NobleBleWriteOptions) {
   return typeof options?.pacingDelayMs === 'number' && Number.isFinite(options.pacingDelayMs)
     ? Math.min(Math.max(Math.floor(options.pacingDelayMs), 0), 1000)
     : DEFAULT_WRITE_PACING_DELAY_MS;
+}
+
+function nativeBleErrorText(error: unknown): string {
+  if (!error || typeof error !== 'object') {
+    return typeof error === 'string' ? error : '';
+  }
+  const candidate = error as { message?: unknown; reason?: unknown };
+  return [candidate.reason, candidate.message]
+    .filter((value): value is string => typeof value === 'string')
+    .join(' ');
+}
+
+export function isWindowsPairingFailureText(text: string): boolean {
+  return WINDOWS_PAIRING_FAILURE_PATTERNS.some(pattern => pattern.test(text));
+}
+
+export function isWindowsPairingFailureInContext(text: string, pairingContext: boolean): boolean {
+  return (
+    isWindowsPairingFailureText(text) ||
+    (pairingContext && WINDOWS_ASYNC_STATUS_ERROR_PATTERN.test(text))
+  );
+}
+
+function isWindowsPairingFailure(error: unknown, options: { pairingContext: boolean }): boolean {
+  return (
+    IS_WINDOWS &&
+    isWindowsPairingFailureInContext(nativeBleErrorText(error), options.pairingContext)
+  );
+}
+
+/**
+ * A cancelled system prompt is a user abort: retryable, and no re-pair dialog.
+ * A pairing failure on a device this process had already paired with is the
+ * stale host bond left behind by a device wipe. Any other authentication
+ * failure is a pairing failure the user can retry.
+ */
+export function resolveWindowsPairingErrorCode(options: {
+  wasBonded: boolean;
+  canceled: boolean;
+}): (typeof HardwareErrorCode)[keyof typeof HardwareErrorCode] {
+  if (options.canceled) return HardwareErrorCode.BleDeviceBondedCanceled;
+  if (options.wasBonded) return HardwareErrorCode.BleBondInvalid;
+  return HardwareErrorCode.BleDeviceBondError;
+}
+
+function createWindowsPairingError(
+  deviceId: string,
+  error: unknown,
+  stage: 'subscribe' | 'write'
+): ReturnType<typeof ERRORS.TypedError> {
+  const canceled = pairingCanceledDevices.has(deviceId);
+  const wasBonded = bondedDevices.has(deviceId);
+  const code = resolveWindowsPairingErrorCode({ wasBonded, canceled });
+  const nativeErrorMessage = nativeBleErrorText(error).slice(0, 240);
+  let reason = 'pairing_failed';
+  if (canceled) reason = 'canceled';
+  else if (wasBonded) reason = 'stale_bond';
+  return ERRORS.TypedError(code, HardwareErrorCodeMessage[code], {
+    phase: 'pairing',
+    platform: 'win32',
+    stage,
+    reason,
+    // Native write rejections leave the peripheral untouched; ElectronBleTransport
+    // relies on writeRejected to keep Protocol V1 wake retry eligibility intact.
+    ...(stage === 'write' ? { writeRejected: true } : {}),
+    ...(nativeErrorMessage ? { nativeErrorMessage } : {}),
+  });
+}
+
+/**
+ * A pairing that never produced a notification is a failure, not a silent
+ * success: the Windows write returns before the OS has finished pairing and
+ * WinRT can report success for a write the device rejected. A device that was
+ * bonded before is the stale-bond case; otherwise pairing simply failed.
+ */
+export function resolveWindowsNoResponseErrorCode(
+  wasBonded: boolean
+): (typeof HardwareErrorCode)[keyof typeof HardwareErrorCode] {
+  return wasBonded ? HardwareErrorCode.BleBondInvalid : HardwareErrorCode.BleDeviceBondError;
+}
+
+function createWindowsPairingNoResponseError(
+  deviceId: string
+): ReturnType<typeof ERRORS.TypedError> {
+  const wasBonded = bondedDevices.has(deviceId);
+  const code = resolveWindowsNoResponseErrorCode(wasBonded);
+  return ERRORS.TypedError(code, HardwareErrorCodeMessage[code], {
+    phase: 'pairing',
+    platform: 'win32',
+    stage: 'write',
+    reason: wasBonded ? 'stale_bond' : 'pairing_no_response',
+  });
 }
 
 function isOneKeyPeripheral(peripheral: Peripheral) {
@@ -372,12 +770,21 @@ function setupPersistentStateListener(): void {
       }
 
       // Clear discovery and subscription-related states to ensure next connect starts from state-1
+      clearAllLateConnectGuards();
+      for (const id of Array.from(pendingDisconnectCleanups.keys())) {
+        clearPendingDisconnectCleanup(id);
+      }
+      busyBackstopDeadlines.clear();
       discoveredDevices.clear();
       deviceCharacteristics.clear();
       subscribedDevices.clear();
       notificationCallbacks.clear();
       subscriptionOperations.clear();
       pairedDevices.clear();
+      // The adapter was reset, so no host bond evidence survives either.
+      bondedDevices.clear();
+      pairingCanceledDevices.clear();
+      directConnectCooldownUntil.clear();
 
       // Best-effort stop scanning
       if (noble) {
@@ -556,9 +963,256 @@ interface DeviceCleanupOptions {
 // One timer per device, in the main process so a reload cannot orphan a link.
 const idleDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+// Absolute busy-backstop deadline per active physical link, cleared only on physical teardown.
+const busyBackstopDeadlines = new Map<string, number>();
+
 // A fired timer cannot be cancelled; connect awaits its disconnect or the fast
 // path hands back a link torn down a moment later (BleTimeoutError 713).
 const idleDisconnectInFlight = new Map<string, Promise<void>>();
+
+type PendingDisconnectCleanup = {
+  deviceId: string;
+  peripheral?: Peripheral;
+  attempts: number;
+  timer?: ReturnType<typeof setTimeout>;
+  inFlight?: Promise<void>;
+  onDisconnect?: () => void;
+};
+
+const pendingDisconnectCleanups = new Map<string, PendingDisconnectCleanup>();
+const orphanDisconnectInFlight = new Map<string, Promise<void>>();
+
+async function awaitOrphanDisconnect(deviceId: string): Promise<void> {
+  const pending = orphanDisconnectInFlight.get(deviceId);
+  if (pending) await pending.catch(() => undefined);
+}
+
+function clearPendingDisconnectCleanup(deviceId: string): void {
+  const entry = pendingDisconnectCleanups.get(deviceId);
+  if (!entry) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
+  }
+  if (entry.peripheral && entry.onDisconnect) {
+    entry.peripheral.removeListener('disconnect', entry.onDisconnect);
+    entry.onDisconnect = undefined;
+  }
+  pendingDisconnectCleanups.delete(deviceId);
+}
+
+async function settlePendingDisconnectCleanupForConnect(deviceId: string): Promise<void> {
+  const entry = pendingDisconnectCleanups.get(deviceId);
+  if (!entry) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
+  }
+  const { inFlight } = entry;
+  clearPendingDisconnectCleanup(deviceId);
+  if (inFlight) {
+    await inFlight.catch(() => undefined);
+  }
+}
+
+async function disconnectPeripheralWithConfirmation(
+  deviceId: string,
+  peripheral: Peripheral
+): Promise<boolean> {
+  if (nativeReleased) return true;
+  let confirmed = false;
+  try {
+    await runBleCallbackOperation(
+      callback => {
+        peripheral.disconnect(() => {
+          confirmed = true;
+          callback();
+        });
+      },
+      {
+        timeoutMs: BLE_DISCONNECT_CONFIRM_TIMEOUT_MS,
+        timeoutBehavior: 'resolve',
+      }
+    );
+  } catch (error) {
+    logger?.warn('[NobleBLE] Peripheral disconnect threw', {
+      deviceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return confirmed || peripheral.state === 'disconnected';
+}
+
+function scheduleNextPendingDisconnectRetry(entry: PendingDisconnectCleanup): void {
+  if (disposing || nativeReleased) {
+    clearPendingDisconnectCleanup(entry.deviceId);
+    return;
+  }
+  if (entry.attempts >= BLE_DISCONNECT_RETRY_MAX_ATTEMPTS) {
+    logger?.warn('[NobleBLE] Physical disconnect remained unconfirmed after max retries', {
+      deviceId: entry.deviceId,
+      attempts: entry.attempts,
+      peripheralState: entry.peripheral?.state,
+    });
+    clearPendingDisconnectCleanup(entry.deviceId);
+    return;
+  }
+  const delayMs = BLE_DISCONNECT_RETRY_BASE_DELAY_MS * 2 ** entry.attempts;
+  entry.timer = setTimeout(() => {
+    entry.timer = undefined;
+    if (pendingDisconnectCleanups.get(entry.deviceId) !== entry) return;
+    if (disposing || nativeReleased) {
+      clearPendingDisconnectCleanup(entry.deviceId);
+      return;
+    }
+    if (
+      connectedDevices.has(entry.deviceId) ||
+      connectingDevices.has(entry.deviceId) ||
+      hasNativeConnectRequests(entry.deviceId)
+    ) {
+      clearPendingDisconnectCleanup(entry.deviceId);
+      return;
+    }
+
+    entry.attempts += 1;
+    const { deviceId, peripheral } = entry;
+    logger?.info('[NobleBLE] Retrying unconfirmed physical disconnect', {
+      deviceId,
+      attempt: entry.attempts,
+      maxAttempts: BLE_DISCONNECT_RETRY_MAX_ATTEMPTS,
+      peripheralState: peripheral?.state,
+    });
+
+    const retryPromise = (async () => {
+      if (peripheral) {
+        if (peripheral.state === 'disconnected') {
+          clearPendingDisconnectCleanup(deviceId);
+          return;
+        }
+        const confirmed = await disconnectPeripheralWithConfirmation(deviceId, peripheral);
+        if (confirmed) {
+          logger?.info('[NobleBLE] Pending physical disconnect confirmed on retry', {
+            deviceId,
+            attempt: entry.attempts,
+          });
+          if (pendingDisconnectCleanups.get(deviceId) === entry) {
+            clearPendingDisconnectCleanup(deviceId);
+          }
+          return;
+        }
+      }
+      // The confirmation wait can outlive this entry: a new link may own the ID now.
+      if (pendingDisconnectCleanups.get(deviceId) !== entry) return;
+      if (
+        connectedDevices.has(deviceId) ||
+        connectingDevices.has(deviceId) ||
+        hasNativeConnectRequests(deviceId)
+      ) {
+        clearPendingDisconnectCleanup(deviceId);
+        return;
+      }
+      disconnectNativeById(deviceId, `pending-disconnect-retry-${entry.attempts}`);
+      if (pendingDisconnectCleanups.get(deviceId) === entry) {
+        scheduleNextPendingDisconnectRetry(entry);
+      }
+    })()
+      .catch(error => {
+        logger?.warn('[NobleBLE] Pending disconnect retry failed', {
+          deviceId,
+          attempt: entry.attempts,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        if (pendingDisconnectCleanups.get(deviceId) === entry) {
+          scheduleNextPendingDisconnectRetry(entry);
+        }
+      })
+      .finally(() => {
+        if (entry.inFlight === retryPromise) {
+          entry.inFlight = undefined;
+        }
+      });
+    entry.inFlight = retryPromise;
+  }, delayMs);
+}
+
+function schedulePendingDisconnectCleanup(deviceId: string, peripheral?: Peripheral): void {
+  if (disposing || nativeReleased) return;
+  if (peripheral?.state === 'disconnected') {
+    clearPendingDisconnectCleanup(deviceId);
+    return;
+  }
+  clearPendingDisconnectCleanup(deviceId);
+  const entry: PendingDisconnectCleanup = {
+    deviceId,
+    peripheral,
+    attempts: 0,
+  };
+  if (peripheral) {
+    const onDisconnect = () => {
+      if (pendingDisconnectCleanups.get(deviceId) === entry) {
+        logger?.info('[NobleBLE] Pending physical disconnect confirmed asynchronously', {
+          deviceId,
+        });
+        clearPendingDisconnectCleanup(deviceId);
+      }
+    };
+    entry.onDisconnect = onDisconnect;
+    peripheral.once('disconnect', onDisconnect);
+  }
+  pendingDisconnectCleanups.set(deviceId, entry);
+  scheduleNextPendingDisconnectRetry(entry);
+}
+
+function disconnectOrphanedNativeConnection(
+  deviceId: string,
+  peripheral: Peripheral | undefined,
+  reason: string,
+  forcePeripheralDisconnect = false
+): Promise<void> {
+  if (nativeReleased) return Promise.resolve();
+
+  const previous = orphanDisconnectInFlight.get(deviceId);
+  const isActivelyOwned = () =>
+    connectedDevices.has(deviceId) ||
+    connectingDevices.has(deviceId) ||
+    hasActiveNativeConnectAttempt(deviceId);
+
+  // Register the teardown in per-device tracking before issuing any native
+  // disconnect so a new acquire waits for all teardown calls to finish first.
+  const teardown = (previous ? previous.catch(() => undefined) : Promise.resolve())
+    .then(async () => {
+      if (nativeReleased || isActivelyOwned()) return;
+      if (peripheral && (forcePeripheralDisconnect || peripheral.state === 'connected')) {
+        try {
+          peripheral.removeAllListeners('disconnect');
+          const confirmed = await disconnectPeripheralWithConfirmation(deviceId, peripheral);
+          if (nativeReleased || isActivelyOwned()) return;
+          if (!confirmed) {
+            logger?.warn('[NobleBLE] Late physical disconnect did not confirm in time', {
+              deviceId,
+              reason,
+              peripheralState: peripheral.state,
+            });
+            disconnectNativeById(deviceId, `${reason}-unconfirmed`);
+            schedulePendingDisconnectCleanup(deviceId, peripheral);
+          }
+          return;
+        } catch {
+          if (nativeReleased || isActivelyOwned()) return;
+          // Fall through to ID-based native disconnect.
+        }
+      }
+      disconnectNativeById(deviceId, reason);
+    })
+    .finally(() => {
+      if (orphanDisconnectInFlight.get(deviceId) === teardown) {
+        orphanDisconnectInFlight.delete(deviceId);
+      }
+    });
+
+  orphanDisconnectInFlight.set(deviceId, teardown);
+  return teardown;
+}
 
 function clearIdleDisconnect(deviceId: string): void {
   const timer = idleDisconnectTimers.get(deviceId);
@@ -595,12 +1249,39 @@ function armIdleDisconnect(
 ): void {
   clearIdleDisconnect(deviceId);
   if (disposing) return;
+  const now = Date.now();
+  let effectiveMs = ms;
+  let effectiveReason: 'idle' | 'busy-backstop' | 'busy-backstop-max' = reason;
+  if (reason === 'busy-backstop') {
+    let deadline = busyBackstopDeadlines.get(deviceId);
+    if (deadline === undefined) {
+      deadline = now + BLE_BUSY_BACKSTOP_MAX_MS;
+      busyBackstopDeadlines.set(deviceId, deadline);
+    }
+    const remainingMs = Math.max(0, deadline - now);
+    if (remainingMs <= ms) {
+      effectiveMs = remainingMs;
+      effectiveReason = 'busy-backstop-max';
+    }
+  } else {
+    const deadline = busyBackstopDeadlines.get(deviceId);
+    if (deadline !== undefined) {
+      const remainingMs = Math.max(0, deadline - now);
+      if (remainingMs < effectiveMs) {
+        effectiveMs = remainingMs;
+        effectiveReason = 'busy-backstop-max';
+      }
+    }
+  }
   idleDisconnectTimers.set(
     deviceId,
     setTimeout(() => {
       idleDisconnectTimers.delete(deviceId);
       if (!connectedDevices.has(deviceId)) return;
-      logger?.info('[NobleBLE] Keep-alive timeout, disconnecting device', { deviceId, reason });
+      logger?.info('[NobleBLE] Keep-alive timeout, disconnecting device', {
+        deviceId,
+        reason: effectiveReason,
+      });
       const peripheral = connectedDevices.get(deviceId);
       const deviceName = peripheral?.advertisement?.localName || 'Unknown Device';
       // Unsubscribe CCCD before dropping the link, matching every other
@@ -639,7 +1320,7 @@ function armIdleDisconnect(
           }
         });
       idleDisconnectInFlight.set(deviceId, pending);
-    }, ms)
+    }, effectiveMs)
   );
 }
 
@@ -648,7 +1329,7 @@ function armIdleDisconnect(
  */
 function cleanupDevice(
   deviceId: string,
-  webContents?: WebContents,
+  _webContents?: WebContents,
   options: DeviceCleanupOptions = {}
 ): void {
   const {
@@ -670,6 +1351,7 @@ function cleanupDevice(
   });
 
   clearIdleDisconnect(deviceId);
+  directConnectCooldownUntil.delete(deviceId);
 
   // Get device info before cleanup
   const peripheral = connectedDevices.get(deviceId);
@@ -677,14 +1359,16 @@ function cleanupDevice(
 
   // 1. Clean up connection state
   if (cleanupConnection) {
-    connectingDevices
-      .get(deviceId)
-      ?.cancel(
-        ERRORS.TypedError(
-          HardwareErrorCode.BleDeviceDisconnected,
-          `Device ${deviceId} disconnected while connecting`
-        )
-      );
+    busyBackstopDeadlines.delete(deviceId);
+    clearPendingDisconnectCleanup(deviceId);
+    const cancelError = ERRORS.TypedError(
+      HardwareErrorCode.BleDeviceDisconnected,
+      `Device ${deviceId} disconnected while connecting`
+    );
+    // Settle pending peripheral connection before native cancel so synchronous
+    // Noble cancelConnect callbacks cannot overwrite BleDeviceDisconnected.
+    connectingDevices.get(deviceId)?.cancel(cancelError);
+    cancelNativeConnectRequests(deviceId, cancelError);
     const disconnectEntry = deviceDisconnectListeners.get(deviceId);
     if (disconnectEntry) {
       disconnectEntry.peripheral.removeListener('disconnect', disconnectEntry.listener);
@@ -807,6 +1491,24 @@ async function writeCharacteristicWithoutResponse(
   });
 }
 
+/**
+ * Return every Windows pairing transient to its initial state so the next
+ * acquire opens a fresh link and can trigger the system pairing flow again.
+ * Deliberately keeps bondedDevices: that is what identifies a stale host bond
+ * on the attempt that follows a device wipe.
+ */
+async function abortWindowsPairing(deviceId: string): Promise<void> {
+  await unsubscribeNotifications(deviceId).catch(() => undefined);
+  await disconnectDevice(deviceId).catch(() => undefined);
+  discoveredDevices.delete(deviceId);
+  deviceCharacteristics.delete(deviceId);
+  notificationCallbacks.delete(deviceId);
+  subscribedDevices.delete(deviceId);
+  subscriptionOperations.set(deviceId, 'idle');
+  pairedDevices.delete(deviceId);
+  directConnectCooldownUntil.delete(deviceId);
+}
+
 async function attemptWindowsWriteUntilPaired(
   deviceId: string,
   doGetWriteCharacteristic: () => Characteristic | null | undefined,
@@ -815,6 +1517,11 @@ async function attemptWindowsWriteUntilPaired(
 ): Promise<void> {
   const timeoutMs = RETRY_CONFIG.WRITE_TIMEOUT;
   for (let attempt = 1; attempt <= RETRY_CONFIG.MAX_ATTEMPTS; attempt++) {
+    // The user cancelled while a write or the inter-attempt wait was running.
+    // This is an abort, not a link loss: Core must not retry it automatically.
+    if (pairingCanceledDevices.has(deviceId)) {
+      throw createPairingCanceledError();
+    }
     // If disconnected, abort
     if (!connectedDevices.has(deviceId)) {
       throw ERRORS.TypedError(
@@ -847,18 +1554,17 @@ async function attemptWindowsWriteUntilPaired(
         context: contextLabel,
         error: errorMessage,
       });
-      // Abort immediately on known error patterns (e.g., status: 3)
-      if (ABORTABLE_WRITE_ERROR_PATTERNS.some(p => p.test(errorMessage))) {
-        await unsubscribeNotifications(deviceId).catch(() => {});
-        await disconnectDevice(deviceId).catch(() => {});
-        discoveredDevices.delete(deviceId);
-        subscriptionOperations.set(deviceId, 'idle');
-        logger?.info('[NobleBLE] Deep cleanup to reset device state to initial', { deviceId });
-        // Reset subscription operation state to avoid entering intermediate states
-        throw ERRORS.TypedError(
-          HardwareErrorCode.BleConnectedError,
-          `Write failed with abortable error for device ${deviceId}: ${errorMessage}`
-        );
+      // Abort immediately on a Windows pairing/authentication failure. It is
+      // never repaired by another write: either the user cancelled the system
+      // prompt or the host bond no longer matches the device.
+      if (isWindowsPairingFailure(e, { pairingContext: !pairedDevices.has(deviceId) })) {
+        const pairingError = createWindowsPairingError(deviceId, e, 'write');
+        await abortWindowsPairing(deviceId);
+        logger?.info('[NobleBLE] Windows pairing failed, reset link state', {
+          deviceId,
+          code: pairingError.errorCode,
+        });
+        throw pairingError;
       }
     }
 
@@ -894,6 +1600,8 @@ async function attemptWindowsWriteUntilPaired(
         subscriptionOperations,
         subscribedDevices,
         pairedDevices,
+        bondedDevices,
+        pairingCanceledDevices,
         onNotificationData: emitRawNotification,
         logger,
       });
@@ -904,10 +1612,14 @@ async function attemptWindowsWriteUntilPaired(
     }
   }
 
-  throw ERRORS.TypedError(
-    HardwareErrorCode.DeviceNotFound,
-    `No response observed after ${RETRY_CONFIG.MAX_ATTEMPTS} writes: ${deviceId}`
-  );
+  if (pairingCanceledDevices.has(deviceId)) {
+    throw createPairingCanceledError();
+  }
+
+  // No notification arrived. Keep the GATT link: a Protocol V1 probe miss on a
+  // healthy V2 device takes this path, and the following V2 probe still needs
+  // the same characteristics. Confirmed pairing failures abort above.
+  throw createWindowsPairingNoResponseError(deviceId);
 }
 
 async function transmitHexDataToDevice(
@@ -935,8 +1647,8 @@ async function transmitHexDataToDevice(
   );
   const pacingDelayMs = resolveNobleBleWritePacingDelay(options);
 
-  if (!IS_WINDOWS || pairedDevices.has(deviceId)) {
-    // macOS / Linux or already paired on Windows: direct write
+  if (!IS_WINDOWS || pairedDevices.has(deviceId) || options?.oneShot) {
+    // macOS / Linux, already paired on Windows, or explicit one-shot write: direct write
     const writeCharacteristic = doGetWriteCharacteristic();
     if (!writeCharacteristic) {
       throw ERRORS.TypedError(
@@ -944,9 +1656,25 @@ async function transmitHexDataToDevice(
         `Write characteristic not available for ${deviceId}`
       );
     }
+    const writeOnePacket = async (target: Characteristic, chunk: Buffer) => {
+      try {
+        await writeCharacteristicWithoutResponse(deviceId, target, chunk);
+      } catch (e) {
+        if (isWindowsPairingFailure(e, { pairingContext: !pairedDevices.has(deviceId) })) {
+          const pairingError = createWindowsPairingError(deviceId, e, 'write');
+          await abortWindowsPairing(deviceId);
+          logger?.info('[NobleBLE] Windows one-shot write pairing failed, reset link state', {
+            deviceId,
+            code: pairingError.errorCode,
+          });
+          throw pairingError;
+        }
+        throw e;
+      }
+    };
     if (toBuffer.length <= packetCapacity) {
       if (pacingDelayMs > 0) await wait(pacingDelayMs);
-      await writeCharacteristicWithoutResponse(deviceId, writeCharacteristic, toBuffer);
+      await writeOnePacket(writeCharacteristic, toBuffer);
       return;
     }
     // chunked
@@ -961,7 +1689,7 @@ async function transmitHexDataToDevice(
           `Write characteristic not available for ${deviceId}`
         );
       }
-      await writeCharacteristicWithoutResponse(deviceId, latest, chunk);
+      await writeOnePacket(latest, chunk);
       if (offset < toBuffer.length && pacingDelayMs > 0) {
         await wait(pacingDelayMs);
       }
@@ -1548,6 +2276,12 @@ async function freshScanAndDiscover(
   // Update device maps with fresh peripheral
   discoveredDevices.set(deviceId, freshPeripheral);
 
+  // The live-link drop above may have left an unconfirmed disconnect retry; settle
+  // it first so its ID-based disconnect cannot tear down this recovery link.
+  await awaitOrphanDisconnect(deviceId);
+  await settlePendingDisconnectCleanupForConnect(deviceId);
+  assertBleActive();
+
   // Connect to fresh peripheral
   await connectPeripheralWithCancellation(
     freshPeripheral,
@@ -1637,6 +2371,17 @@ async function discoverServicesAndCharacteristicsWithRetry(
   );
 }
 
+function shouldRethrowConnectionSetupError(error: unknown): boolean {
+  const code = (error as { errorCode?: unknown })?.errorCode;
+  return (
+    code === HardwareErrorCode.BleDeviceDisconnected ||
+    code === HardwareErrorCode.BleDeviceBondError ||
+    code === HardwareErrorCode.BleDeviceBondedCanceled ||
+    code === HardwareErrorCode.BlePeerRemovedPairingInformation ||
+    code === HardwareErrorCode.BleBondInvalid
+  );
+}
+
 /**
  * Setup connection and discover services for a peripheral.
  * Common logic extracted from connectDevice to avoid duplication.
@@ -1661,9 +2406,7 @@ async function setupConnectionAndDiscoverServices(
   try {
     await forceReconnectPeripheral(peripheral, deviceId);
   } catch (resetError) {
-    if (
-      (resetError as { errorCode?: unknown })?.errorCode === HardwareErrorCode.BleDeviceDisconnected
-    ) {
+    if (shouldRethrowConnectionSetupError(resetError)) {
       throw resetError;
     }
     // A failed reset must not abort the attempt: discovery on the existing
@@ -1671,11 +2414,20 @@ async function setupConnectionAndDiscoverServices(
     logger?.error('[NobleBLE] Connection reset before discovery failed, continuing', resetError);
   }
   assertBleActive();
+  if (pairingCanceledDevices.has(deviceId)) {
+    throw createPairingCanceledError();
+  }
   setupDisconnectListener(peripheral, deviceId, webContents);
 
   try {
     return await discoverServicesAndCharacteristicsWithRetry(peripheral, deviceId);
   } catch (discoveryError) {
+    if (pairingCanceledDevices.has(deviceId)) {
+      throw createPairingCanceledError();
+    }
+    if (shouldRethrowConnectionSetupError(discoveryError)) {
+      throw discoveryError;
+    }
     // A connected peripheral does not advertise, so the fresh scan below would
     // only run out its timeout. Drop the link first, then rescan: the cold
     // reconnect is what recovers a device whose stack stopped serving its
@@ -1702,9 +2454,23 @@ async function setupConnectionAndDiscoverServices(
 const DIRECT_CONNECT_TIMEOUT_MS = 2000;
 // Floor after a timeout: do not pay the probe on every attempt.
 const DIRECT_CONNECT_COOLDOWN_MS = 15_000;
-const directConnectCooldownUntil = new Map<string, number>();
-const pendingDirectNativeConnections = new Set<string>();
+type PendingDirectNativeConnection = {
+  abort: (error: unknown) => void;
+};
+const pendingDirectNativeConnections = new Map<string, PendingDirectNativeConnection>();
 const deviceConnectionPromises = new Map<string, Promise<void>>();
+
+function createPairingCanceledError() {
+  return ERRORS.TypedError(HardwareErrorCode.BleDeviceBondedCanceled, 'Bluetooth pairing canceled');
+}
+
+function isPairingCanceledError(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    (error as { errorCode?: unknown }).errorCode === HardwareErrorCode.BleDeviceBondedCanceled
+  );
+}
 
 /**
  * Connect straight by id, skipping the ~650ms targeted scan. Both native
@@ -1716,65 +2482,110 @@ const deviceConnectionPromises = new Map<string, Promise<void>>();
  */
 async function tryDirectConnectById(deviceId: string): Promise<Peripheral | undefined> {
   assertBleActive();
-  const nobleInstance = noble as
-    | (typeof noble & {
-        connectAsync?: (id: string) => Promise<Peripheral | undefined>;
-      })
-    | null;
+  await awaitOrphanDisconnect(deviceId);
+  await settlePendingDisconnectCleanupForConnect(deviceId);
+  assertBleActive();
+  const nobleInstance = noble;
   if (!nobleInstance?.connectAsync) return undefined;
 
   // Retain the original listener and late cleanup until the native attempt settles.
-  if (pendingDirectNativeConnections.has(deviceId)) return undefined;
+  if (hasUnsettledDirectNativeConnect(deviceId)) return undefined;
   const cooldownUntil = directConnectCooldownUntil.get(deviceId) ?? 0;
   if (Date.now() < cooldownUntil) return undefined;
 
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let cancel: (() => void) | undefined;
+  let cancelRace: ((disconnectError?: Error) => void) | undefined;
   let abandoned = false;
+  let explicitCancelError: Error | undefined;
   try {
     // The late-orphan guard must attach to THIS pending connect.
+    clearLateConnectGuard(deviceId);
     const directPromise = nobleInstance.connectAsync(deviceId);
-    pendingDirectNativeConnections.add(deviceId);
-    trackNativeConnection(
+    const racePromise = new Promise<'timeout' | { cancelled: Error }>(resolve => {
+      cancelRace = (disconnectError?: Error) => {
+        abandoned = true;
+        resolve(disconnectError !== undefined ? { cancelled: disconnectError } : 'timeout');
+      };
+    });
+    const nativeRequest = trackNativeConnection(
+      deviceId,
+      'direct',
       directPromise
         .then(async late => {
-          if ((!abandoned && !disposing) || nativeReleased) return;
-          const peripheral = late ?? discoveredDevices.get(deviceId);
-          if (peripheral?.state === 'connected' && !connectedDevices.has(deviceId)) {
-            peripheral.removeAllListeners('disconnect');
-            await runBleCallbackOperation(callback => peripheral.disconnect(() => callback()), {
-              timeoutMs: BLE_DISCONNECT_CONFIRM_TIMEOUT_MS,
-              timeoutBehavior: 'resolve',
-            });
+          if ((!abandoned && !nativeRequest.cancelled && !disposing) || nativeReleased) return;
+          if (
+            connectedDevices.has(deviceId) ||
+            hasNewerActiveConnectAttempt(deviceId, nativeRequest.attemptId)
+          ) {
+            return;
           }
+          const peripheral =
+            late ?? discoveredDevices.get(deviceId) ?? nobleInstance._peripherals?.get(deviceId);
+          await disconnectOrphanedNativeConnection(deviceId, peripheral, 'late-direct-connect');
         })
         .finally(() => pendingDirectNativeConnections.delete(deviceId)),
-      () => nobleInstance.cancelConnect?.(deviceId)
+      (disconnectError?: Error) => {
+        abandoned = true;
+        if (disconnectError !== undefined && explicitCancelError === undefined) {
+          explicitCancelError = disconnectError;
+        }
+        cancelRace?.(disconnectError);
+        cancelNativeConnect(deviceId);
+        armLateConnectGuard(deviceId, nativeRequest.attemptId);
+      }
     );
-    const raced = await Promise.race([
-      directPromise,
-      new Promise<'timeout'>(resolve => {
-        cancel = () => {
-          abandoned = true;
-          resolve('timeout');
-        };
-        pendingCancellations.add(cancel);
-        timer = setTimeout(cancel, DIRECT_CONNECT_TIMEOUT_MS);
-      }),
-    ]);
-    if (raced === 'timeout' || disposing) {
-      directConnectCooldownUntil.set(deviceId, Date.now() + DIRECT_CONNECT_COOLDOWN_MS);
-      logger?.info('[NobleBLE] Direct connect-by-id timed out, falling back to scan', {
+    pendingDirectNativeConnections.set(deviceId, {
+      abort: error => {
+        nativeRequest.cancel(error instanceof Error ? error : createPairingCanceledError());
+      },
+    });
+    const onAbortOrTimeout = () => {
+      nativeRequest.cancel();
+    };
+    pendingCancellations.add(onAbortOrTimeout);
+    timer = setTimeout(onAbortOrTimeout, DIRECT_CONNECT_TIMEOUT_MS);
+    try {
+      const raced = await Promise.race([directPromise, racePromise]);
+      if (pairingCanceledDevices.has(deviceId)) {
+        throw createPairingCanceledError();
+      }
+      if (explicitCancelError !== undefined) {
+        throw explicitCancelError;
+      }
+      if (raced === 'timeout' || disposing) {
+        nativeRequest.cancel();
+        directConnectCooldownUntil.set(deviceId, Date.now() + DIRECT_CONNECT_COOLDOWN_MS);
+        logger?.info('[NobleBLE] Direct connect-by-id timed out, falling back to scan', {
+          deviceId,
+          attemptId: nativeRequest.attemptId,
+        });
+        return undefined;
+      }
+      if (typeof raced === 'object' && raced !== null && 'cancelled' in raced) {
+        throw raced.cancelled;
+      }
+      // Backends emit `discover` as a side effect, so the cache may hold it.
+      const peripheral = raced ?? discoveredDevices.get(deviceId);
+      if (!peripheral || peripheral.state !== 'connected') return undefined;
+      logger?.info('[NobleBLE] Direct connect-by-id succeeded', {
         deviceId,
+        attemptId: nativeRequest.attemptId,
       });
-      return undefined;
+      return peripheral;
+    } finally {
+      pendingCancellations.delete(onAbortOrTimeout);
     }
-    // Backends emit `discover` as a side effect, so the cache may hold it.
-    const peripheral = raced ?? discoveredDevices.get(deviceId);
-    if (!peripheral || peripheral.state !== 'connected') return undefined;
-    logger?.info('[NobleBLE] Direct connect-by-id succeeded', { deviceId });
-    return peripheral;
   } catch (error) {
+    if (isPairingCanceledError(error) || pairingCanceledDevices.has(deviceId)) {
+      throw isPairingCanceledError(error) ? error : createPairingCanceledError();
+    }
+    if (explicitCancelError !== undefined) {
+      throw explicitCancelError;
+    }
+    const nativeError = error as NobleBleNativeError;
+    if (isCoreBluetoothPeerRemovedPairingError(nativeError)) {
+      throw createNobleBleConnectionError(nativeError);
+    }
     logger?.info('[NobleBLE] Direct connect-by-id failed, falling back to scan', {
       deviceId,
       error: String(error),
@@ -1783,7 +2594,6 @@ async function tryDirectConnectById(deviceId: string): Promise<Peripheral | unde
     return undefined;
   } finally {
     clearTimeout(timer);
-    if (cancel) pendingCancellations.delete(cancel);
   }
 }
 
@@ -1800,9 +2610,12 @@ function connectDevice(deviceId: string, webContents: WebContents): Promise<void
 }
 
 async function connectDeviceOnce(deviceId: string, webContents: WebContents): Promise<void> {
+  // A new acquire is a fresh pairing attempt: deliver the previous cancel's
+  // error to the flow that owned it, not to this one.
+  pairingCanceledDevices.delete(deviceId);
   await initializeNoble();
+  // Renewal sends CONNECT on every reuse; keep peripheral IDs out of routine INFO logs.
   logger?.info('[NobleBLE] Connect device request:', {
-    deviceId,
     hasDiscovered: discoveredDevices.has(deviceId),
     hasConnected: connectedDevices.has(deviceId),
     hasCharacteristics: deviceCharacteristics.has(deviceId),
@@ -1858,10 +2671,16 @@ async function connectDeviceOnce(deviceId: string, webContents: WebContents): Pr
     };
 
     peripheral = byIdFirst ? await connectById() : await scanForPeripheral();
+    if (pairingCanceledDevices.has(deviceId)) {
+      throw createPairingCanceledError();
+    }
     if (!peripheral) {
       // The preferred route came up empty: not advertising (held elsewhere, or
       // silent), or not reachable by id. Try the other one before giving up.
       peripheral = byIdFirst ? await scanForPeripheral() : await connectById();
+    }
+    if (pairingCanceledDevices.has(deviceId)) {
+      throw createPairingCanceledError();
     }
   }
 
@@ -1875,7 +2694,7 @@ async function connectDeviceOnce(deviceId: string, webContents: WebContents): Pr
   // service UUIDs and therefore never reaches handleDeviceDiscovered.
   rememberBleName(deviceId, peripheral.advertisement?.localName);
 
-  logger?.info('[NobleBLE] Connecting to device:', deviceId);
+  logger?.info('[NobleBLE] Connecting to device');
 
   // Check if device is already connected
   if (peripheral.state === 'connected') {
@@ -1952,6 +2771,8 @@ async function connectDeviceOnce(deviceId: string, webContents: WebContents): Pr
   }
 
   const connectedPeripheral = peripheral;
+  await awaitOrphanDisconnect(deviceId);
+  await settlePendingDisconnectCleanupForConnect(deviceId);
   await connectPeripheralWithCancellation(connectedPeripheral, deviceId);
   logger?.info('[NobleBLE] Connected to device:', deviceId);
 
@@ -1976,17 +2797,39 @@ async function connectDeviceOnce(deviceId: string, webContents: WebContents): Pr
 async function disconnectDevice(deviceId: string): Promise<void> {
   if (nativeReleased) return;
   const pendingConnection = connectingDevices.get(deviceId);
-  const peripheral = connectedDevices.get(deviceId) ?? pendingConnection?.peripheral;
+  const pendingCleanup = pendingDisconnectCleanups.get(deviceId);
+  const hadNativeConnectRequests = hasNativeConnectRequests(deviceId);
+  const peripheral =
+    connectedDevices.get(deviceId) ?? pendingConnection?.peripheral ?? pendingCleanup?.peripheral;
+
+  const cancelError = ERRORS.TypedError(
+    HardwareErrorCode.BleDeviceDisconnected,
+    `Device ${deviceId} connection cancelled`
+  );
+  // Settle the pending peripheral connection before cancelling native work so a
+  // synchronous Noble cancelConnect callback cannot reject with BleConnectedError.
+  pendingConnection?.cancel(cancelError);
+  cancelNativeConnectRequests(deviceId, cancelError);
+
   if (!peripheral) {
+    if (hadNativeConnectRequests || pendingCleanup) {
+      disconnectNativeById(deviceId, 'manual-disconnect-without-peripheral');
+      clearPendingDisconnectCleanup(deviceId);
+    }
+    // A cancelled pairing can leave no link at all while pairedDevices,
+    // subscriptions, or a write-loop flag still hold the device. Clean those
+    // up so the next acquire starts from a known state.
+    cleanupDevice(deviceId, undefined, {
+      cleanupConnection: true,
+      cleanupDiscoveredCache: false,
+      sendDisconnectEvent: false,
+      cancelOperations: true,
+      reason: 'manual-disconnect-no-link',
+    });
     return;
   }
 
-  pendingConnection?.cancel(
-    ERRORS.TypedError(
-      HardwareErrorCode.BleDeviceDisconnected,
-      `Device ${deviceId} connection cancelled`
-    )
-  );
+  clearPendingDisconnectCleanup(deviceId);
 
   const disconnectEntry = deviceDisconnectListeners.get(deviceId);
   if (disconnectEntry) {
@@ -1994,12 +2837,12 @@ async function disconnectDevice(deviceId: string): Promise<void> {
     deviceDisconnectListeners.delete(deviceId);
   }
 
-  await runBleCallbackOperation(callback => peripheral.disconnect(() => callback()), {
-    timeoutMs: BLE_DISCONNECT_CONFIRM_TIMEOUT_MS,
-    timeoutBehavior: 'resolve',
-  });
-  if (peripheral.state === 'connected') {
-    logger?.warn('[NobleBLE] Physical disconnect did not confirm in time', { deviceId });
+  const confirmed = await disconnectPeripheralWithConfirmation(deviceId, peripheral);
+  if (!confirmed) {
+    logger?.warn('[NobleBLE] Physical disconnect did not confirm in time', {
+      deviceId,
+      peripheralState: peripheral.state,
+    });
   }
   cleanupDevice(deviceId, undefined, {
     cleanupConnection: true,
@@ -2011,6 +2854,9 @@ async function disconnectDevice(deviceId: string): Promise<void> {
     cancelOperations: true,
     reason: 'manual-disconnect',
   });
+  if (!confirmed) {
+    schedulePendingDisconnectCleanup(deviceId, peripheral);
+  }
 }
 
 // Unsubscribe from notifications
@@ -2140,11 +2986,19 @@ async function subscribeNotifications(
 
     assertBleActive();
     notifyCharacteristic.on('data', (data: Buffer) => {
-      // Windows BLE pairing detection: receiving any data means device is paired
+      // A user abort stays attached until the write loop observes it. A
+      // notification during that window must not look like a successful pair.
+      if (pairingCanceledDevices.has(deviceId)) {
+        emitRawNotification(deviceId, data);
+        return;
+      }
+      // Windows BLE pairing detection: receiving any data means the link is
+      // encrypted, i.e. the device and the host share a valid bond.
       if (!pairedDevices.has(deviceId)) {
         pairedDevices.add(deviceId);
         logger?.info('[NobleBLE] Device paired successfully', { deviceId });
       }
+      bondedDevices.add(deviceId);
 
       emitRawNotification(deviceId, data);
     });
@@ -2161,6 +3015,11 @@ async function subscribeNotifications(
     });
   } catch (error) {
     const nativeError = error as NobleBleNativeError;
+    if (isWindowsPairingFailure(nativeError, { pairingContext: !pairedDevices.has(deviceId) })) {
+      const pairingError = createWindowsPairingError(deviceId, nativeError, 'subscribe');
+      await abortWindowsPairing(deviceId);
+      throw pairingError;
+    }
     if (
       nativeError.nativeErrorCode === 15 &&
       nativeError.nativeErrorDomain === 'CBATTErrorDomain'
@@ -2249,7 +3108,6 @@ export function setupNobleBleHandlers(webContents: WebContents): void {
       EOneKeyBleMessageKeys.NOBLE_BLE_CONNECT,
       async (_event: IpcMainInvokeEvent, deviceId: string) => {
         logger?.info('[NobleBLE] IPC CONNECT request received:', {
-          deviceId,
           hasPeripheral: connectedDevices.has(deviceId),
           hasCharacteristics: deviceCharacteristics.has(deviceId),
           totalConnectedDevices: connectedDevices.size,
@@ -2258,6 +3116,8 @@ export function setupNobleBleHandlers(webContents: WebContents): void {
         clearIdleDisconnect(deviceId);
         // A fired timer must settle first, or the fast path returns a dying link.
         await awaitIdleDisconnect(deviceId);
+        await awaitOrphanDisconnect(deviceId);
+        await settlePendingDisconnectCleanupForConnect(deviceId);
         try {
           await connectDevice(deviceId, webContents);
         } finally {
@@ -2326,25 +3186,48 @@ export function setupNobleBleHandlers(webContents: WebContents): void {
       }
     );
 
-    // Handle cancel pairing: cleanup all connected devices
+    // Handle cancel pairing. The OS prompt belongs to an operation that may
+    // still be connecting, so a connected-only sweep leaves the pending native
+    // connect (and every pairing transient) alive until the app restarts.
     handle(EOneKeyBleMessageKeys.NOBLE_BLE_CANCEL_PAIRING, async () => {
-      const deviceIds = Array.from(connectedDevices.keys());
+      const deviceIds = new Set<string>([
+        ...connectedDevices.keys(),
+        ...connectingDevices.keys(),
+        ...pairedDevices,
+        ...pendingDirectNativeConnections.keys(),
+        ...deviceConnectionPromises.keys(),
+      ]);
       logger?.info('[NobleBLE] Cancel pairing invoked', {
         platform: process.platform,
-        deviceCount: deviceIds.length,
+        deviceCount: deviceIds.size,
       });
 
       for (const deviceId of deviceIds) {
         try {
-          // Unsubscribe and disconnect (disconnectDevice calls cleanupDevice internally)
+          pairingCanceledDevices.add(deviceId);
+          clearIdleDisconnect(deviceId);
+          const pairingCanceled = createPairingCanceledError();
+          // Both abort() and cancel() invoke trackNativeConnection's cancel
+          // hook, which calls cancelNativeConnect() once with error handling.
+          const pendingDirect = pendingDirectNativeConnections.get(deviceId);
+          pendingDirect?.abort(pairingCanceled);
+          const pendingConnection = connectingDevices.get(deviceId);
+          pendingConnection?.cancel(pairingCanceled);
+          // A fired keep-alive teardown must settle before this one touches the
+          // same native link.
+          await awaitIdleDisconnect(deviceId);
           await unsubscribeNotifications(deviceId).catch(() => {});
           await disconnectDevice(deviceId).catch(() => {});
-
-          // disconnectDevice already completed all cleanup, no need to call cleanupDevice again
+          discoveredDevices.delete(deviceId);
+          pairedDevices.delete(deviceId);
+          directConnectCooldownUntil.delete(deviceId);
         } catch (e) {
           logger?.error('[NobleBLE] Cancel pairing cleanup failed', { deviceId, error: e });
         }
       }
+      // Nothing may survive a user abort; a leaked entry here is what made the
+      // next attempt skip the Windows pairing loop.
+      pairedDevices.clear();
     });
 
     // Handle Bluetooth availability check request
@@ -2419,8 +3302,23 @@ export function disposeNobleBleSupport(
   disposing = true;
   removeIpcHandlers?.();
   const instance = noble;
-  const deviceIds = new Set([...connectedDevices.keys(), ...connectingDevices.keys()]);
-  const pendingPeripherals = Array.from(connectingDevices.values(), pending => pending.peripheral);
+  const deviceIds = new Set([
+    ...connectedDevices.keys(),
+    ...connectingDevices.keys(),
+    ...pendingDisconnectCleanups.keys(),
+  ]);
+  const pendingPeripherals = Array.from(
+    new Set([
+      ...Array.from(connectingDevices.values(), pending => pending.peripheral),
+      ...Array.from(pendingDisconnectCleanups.values())
+        .map(entry => entry.peripheral)
+        .filter((peripheral): peripheral is Peripheral => Boolean(peripheral)),
+    ])
+  );
+  for (const id of Array.from(pendingDisconnectCleanups.keys())) {
+    clearPendingDisconnectCleanup(id);
+  }
+  clearAllLateConnectGuards();
   for (const cancel of pendingCancellations) cancel();
   for (const id of idleDisconnectTimers.keys()) clearIdleDisconnect(id);
   for (const pending of connectingDevices.values()) {
@@ -2428,7 +3326,7 @@ export function disposeNobleBleSupport(
       ERRORS.TypedError(HardwareErrorCode.BleDeviceDisconnected, 'Noble BLE is shutting down')
     );
   }
-  const connections = Array.from(nativeConnections);
+  const connections = getAllNativeConnectRequests();
   for (const connection of connections) {
     try {
       connection.cancel();
@@ -2443,6 +3341,7 @@ export function disposeNobleBleSupport(
         Promise.allSettled([
           windowCleanup,
           ...connections.map(connection => connection.settled),
+          ...orphanDisconnectInFlight.values(),
           stopScanning(),
           ...pendingPeripherals.map(peripheral =>
             runBleCallbackOperation(callback => peripheral.disconnect(() => callback()), {
@@ -2472,8 +3371,15 @@ export function disposeNobleBleSupport(
         persistentStateListener = null;
       }
       for (const id of deviceIds) cleanupDevice(id);
+      clearAllLateConnectGuards();
+      for (const id of Array.from(pendingDisconnectCleanups.keys())) {
+        clearPendingDisconnectCleanup(id);
+      }
+      busyBackstopDeadlines.clear();
       discoveredDevices.clear();
       directConnectCooldownUntil.clear();
+      bondedDevices.clear();
+      pairingCanceledDevices.clear();
       if (instance) releaseNoble(instance);
       logger?.info('[NobleBLE] Process dispose completed');
     }

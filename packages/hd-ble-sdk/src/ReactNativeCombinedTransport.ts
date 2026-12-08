@@ -18,6 +18,7 @@ import type {
   Transport,
   TransportCallOptions,
   TransportDeviceDisconnectEvent,
+  TransportReleaseOptions,
 } from '@onekeyfe/hd-transport';
 import type {
   NativeUsbDeviceEvent,
@@ -314,11 +315,18 @@ export default class ReactNativeCombinedTransport implements Transport {
     }
   }
 
-  async release(session: string, onclose = false, keepSession = false): Promise<void> {
+  async release(
+    session: string,
+    onclose = false,
+    keepSession = false,
+    options?: TransportReleaseOptions
+  ): Promise<void> {
     const owner = await this.resolveOwnerForSession(session);
     try {
       if (owner === 'usb') {
         await this.usbTransport.release(session, onclose);
+      } else if (options !== undefined) {
+        await this.bleTransport.release(session, onclose, keepSession, options);
       } else {
         await this.bleTransport.release(session, onclose, keepSession);
       }
@@ -354,7 +362,7 @@ export default class ReactNativeCombinedTransport implements Transport {
     return this.usbTransport.getProtocolType(path) ?? this.bleTransport.getProtocolType(path);
   }
 
-  async cancel(): Promise<void> {
+  async cancel(session?: string): Promise<void> {
     const usbActive = this.hasActiveUsbSession();
     const bleActive = this.hasActiveBleSession();
 
@@ -385,7 +393,11 @@ export default class ReactNativeCombinedTransport implements Transport {
     }
 
     await this.runOnTargets('cancel', targets, async target => {
-      await target.cancel();
+      if (session !== undefined && target === this.bleTransport) {
+        await this.bleTransport.cancel(session);
+      } else {
+        await target.cancel();
+      }
     });
   }
 

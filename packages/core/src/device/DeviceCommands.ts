@@ -56,6 +56,36 @@ const DEVICE_SESSION_CALLS = new Set([
   'DeviceSessionAskPin',
   'DeviceSessionAskPassphrase',
 ]);
+const EIP712_TYPED_DATA_CALLS = new Set([
+  'EthereumSignTypedData',
+  'EthereumSignTypedDataOneKey',
+  'EthereumTypedDataStructAck',
+  'EthereumTypedDataStructAckOneKey',
+  'EthereumTypedDataValueAck',
+  'EthereumTypedDataValueAckOneKey',
+]);
+const TYPED_DATA_OVERFLOW_FAILURE_CODES = new Set([
+  'Failure_DataError',
+  'Failure_FirmwareError',
+  'Failure_ProcessError',
+]);
+const TYPED_DATA_OVERFLOW_PATTERNS = [
+  /invalid length,\s*bigger than\s+\d+/i,
+  /not enough memory/i,
+  /out of memory/i,
+  /memory\s*error/i,
+  /memory allocation failed/i,
+];
+
+export function isFirmwareTypedDataOverflowError(error: unknown): boolean {
+  if (!(error instanceof HardwareError)) return false;
+  return (
+    error.errorCode === HardwareErrorCode.RuntimeError &&
+    error.params?.typedDataOverflow === true &&
+    typeof error.params?.failureCode === 'string' &&
+    TYPED_DATA_OVERFLOW_FAILURE_CODES.has(error.params.failureCode)
+  );
+}
 const DEVICE_CONTROL_CALLS = new Set([
   'DeviceReboot',
   'DeviceSettingsGet',
@@ -222,10 +252,12 @@ export class DeviceCommands {
     Log.debug(`[DeviceCommands] Created: ${this.instanceId}, device: ${this.device.instanceId}`);
   }
 
-  async dispose(_cancelRequest: boolean) {
+  async dispose(cancelRequest: boolean) {
     this.disposed = true;
     this.disposalToken = {};
-    await this.transport.cancel?.();
+    if (cancelRequest) {
+      await this.transport.cancel?.(this.mainId);
+    }
   }
 
   checkDisposed() {
@@ -329,8 +361,10 @@ export class DeviceCommands {
       );
     }
 
+    let activeCall: Promise<DefaultMessageResponse> | undefined;
     try {
       const promise = this.transport.call(this.mainId, type, msg ?? {}, options) as any;
+      activeCall = promise;
       this.callPromise = promise;
       const res = await promise;
       return res;
@@ -374,6 +408,11 @@ export class DeviceCommands {
         } as any;
       }
       throw error;
+    } finally {
+      // Only an unsettled call may be cancelled or awaited by release().
+      if (activeCall && this.callPromise === activeCall) {
+        this.callPromise = undefined;
+      }
     }
   }
 
@@ -686,6 +725,22 @@ export class DeviceCommands {
 
       if (error) {
         return Promise.reject(error);
+      }
+
+      const failureCodeStr = typeof code === 'string' ? code : '';
+      if (
+        EIP712_TYPED_DATA_CALLS.has(callType) &&
+        TYPED_DATA_OVERFLOW_FAILURE_CODES.has(failureCodeStr) &&
+        typeof message === 'string' &&
+        TYPED_DATA_OVERFLOW_PATTERNS.some(pattern => pattern.test(message))
+      ) {
+        return Promise.reject(
+          ERRORS.TypedError(HardwareErrorCode.RuntimeError, `${failureCodeStr},${message}`, {
+            failureCode: failureCodeStr,
+            firmwareMessage: message,
+            typedDataOverflow: true,
+          })
+        );
       }
 
       return Promise.reject(

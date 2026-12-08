@@ -135,6 +135,7 @@ describe('DeviceConnector protocol validation', () => {
       undefined,
       undefined,
       undefined,
+      undefined,
       'ble'
     );
     expect(acquire).toHaveBeenLastCalledWith(
@@ -151,6 +152,7 @@ describe('DeviceConnector protocol validation', () => {
       null,
       undefined,
       'V2',
+      undefined,
       undefined,
       undefined,
       undefined,

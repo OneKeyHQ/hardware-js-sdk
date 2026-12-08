@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { BleErrorCode } from 'react-native-ble-plx';
 import transportPackage, {
   PROTOCOL_V2_CHANNEL_BLE_UART,
   ProtocolV2,
@@ -33,6 +34,7 @@ jest.mock('react-native-ble-plx', () => ({
     DeviceDisconnected: 201,
     DeviceMTUChangeFailed: 206,
     OperationCancelled: 2,
+    OperationStartFailed: 4,
     CharacteristicNotFound: 404,
   },
   BleManager: jest.fn(),
@@ -41,6 +43,7 @@ jest.mock('react-native-ble-plx', () => ({
 }));
 
 jest.mock('../BleManager', () => ({
+  getBondedDevices: jest.fn(() => Promise.resolve([])),
   getConnectedDeviceIds: jest.fn(() => Promise.resolve([])),
   onDeviceBondState: jest.fn(() => Promise.resolve()),
   pairDevice: jest.fn(() => Promise.resolve({ bonded: true, bonding: false })),
@@ -299,6 +302,9 @@ const createV1Harness = ({
     device,
     bleManager,
     writeCharacteristic,
+    emitMonitorError(error: Error & { reason?: string; iosErrorCode?: number }) {
+      notifyCallback?.(error, null);
+    },
     notifySubscriptionRemovers,
     disconnectSubscriptionRemovers,
   };
@@ -526,14 +532,127 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
 
     device.connect = jest.fn().mockResolvedValue(device);
     pairDeviceMock.mockClear();
-    pairDeviceMock.mockResolvedValueOnce({ bonded: false, bonding: false });
+    pairDeviceMock
+      .mockResolvedValueOnce({ bonded: false, bonding: false })
+      .mockResolvedValueOnce({ bonded: false, bonding: false })
+      .mockResolvedValueOnce({ bonded: false, bonding: false });
 
     await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).rejects.toMatchObject({
       errorCode: HardwareErrorCode.BleDeviceNotBonded,
     });
+    // One initial attempt plus two bounded retries; the device was never bonded.
+    expect(pairDeviceMock).toHaveBeenCalledTimes(3);
     expect(device.connect).not.toHaveBeenCalled();
     expect(bleManager.devices).not.toHaveBeenCalled();
     expect(bleManager.cancelDeviceConnection).toHaveBeenCalledWith(uuid);
+  });
+
+  test('skips createBond when the Android bonded list already has the device', async () => {
+    setPlatformOS('android');
+    const { transport, uuid } = createHarness();
+    const getBondedDevicesMock = jest.requireMock('../BleManager').getBondedDevices as jest.Mock;
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    // Same address with different case and separators must still match.
+    getBondedDevicesMock.mockResolvedValueOnce([
+      {
+        id: 'RN:PRO2:ID',
+        advertising: {},
+        bondState: { state: 'BOND_BONDED', preState: 'BOND_NONE' },
+      },
+    ]);
+    pairDeviceMock.mockClear();
+
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).resolves.toEqual({
+      uuid,
+      protocolType: 'V2',
+    });
+    expect(pairDeviceMock).not.toHaveBeenCalled();
+    await transport.release(uuid, true);
+  });
+
+  test('falls back to pairDevice when the Android bonded list query fails', async () => {
+    setPlatformOS('android');
+    const { transport, uuid } = createHarness();
+    const getBondedDevicesMock = jest.requireMock('../BleManager').getBondedDevices as jest.Mock;
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    getBondedDevicesMock.mockRejectedValueOnce(new Error('native bonded list failed'));
+    pairDeviceMock.mockClear();
+
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).resolves.toEqual({
+      uuid,
+      protocolType: 'V2',
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+    await transport.release(uuid, true);
+  });
+
+  test('retries createBond before connecting when the first attempt fails to start', async () => {
+    setPlatformOS('android');
+    const { transport, uuid, device } = createHarness();
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    pairDeviceMock.mockClear();
+    pairDeviceMock
+      .mockResolvedValueOnce({ bonded: false, bonding: false })
+      .mockResolvedValueOnce({ bonded: true, bonding: false });
+    device.isConnected.mockResolvedValueOnce(false);
+    device.connect = jest.fn().mockResolvedValue(device);
+
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).resolves.toEqual({
+      uuid,
+      protocolType: 'V2',
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(2);
+    expect(device.connect).toHaveBeenCalled();
+    await transport.release(uuid, true);
+  });
+
+  test('reports a re-pairing error when a previously bonded device cannot restart bonding', async () => {
+    setPlatformOS('android');
+    const { transport, uuid } = createHarness();
+    const getBondedDevicesMock = jest.requireMock('../BleManager').getBondedDevices as jest.Mock;
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+
+    // First pass: the device is already in the bonded list, which records it as known.
+    getBondedDevicesMock.mockResolvedValueOnce([
+      { id: uuid, advertising: {}, bondState: { state: 'BOND_BONDED', preState: 'BOND_NONE' } },
+    ]);
+    pairDeviceMock.mockClear();
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).resolves.toEqual({
+      uuid,
+      protocolType: 'V2',
+    });
+    expect(pairDeviceMock).not.toHaveBeenCalled();
+    await transport.release(uuid, true);
+
+    // Second pass: the host no longer holds the bond and createBond never starts.
+    getBondedDevicesMock.mockResolvedValue([]);
+    pairDeviceMock
+      .mockResolvedValueOnce({ bonded: false, bonding: false })
+      .mockResolvedValueOnce({ bonded: false, bonding: false })
+      .mockResolvedValueOnce({ bonded: false, bonding: false });
+
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleDeviceBondError,
+      params: { phase: 'bond', reason: 'peer_removed_pairing' },
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(3);
+  });
+
+  test('never queries the Android bonded list or pairs on iOS', async () => {
+    setPlatformOS('ios');
+    const { transport, uuid } = createHarness();
+    const getBondedDevicesMock = jest.requireMock('../BleManager').getBondedDevices as jest.Mock;
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    pairDeviceMock.mockClear();
+    getBondedDevicesMock.mockClear();
+
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).resolves.toEqual({
+      uuid,
+      protocolType: 'V2',
+    });
+    expect(getBondedDevicesMock).not.toHaveBeenCalled();
+    expect(pairDeviceMock).not.toHaveBeenCalled();
+    await transport.release(uuid, true);
   });
 
   test('checks that Android GATT is connected after bonding and reconnecting', async () => {
@@ -550,7 +669,7 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
   });
 
   test.each([
-    ['ios', 'OneKey Neo', { iosErrorCode: 14, reason: 'Native connection failed' }],
+    ['ios', 'OneKey Neo', { iosErrorCode: 6, reason: 'Native connection failed' }],
     ['android', 'OneKey Pro 2', { androidErrorCode: 5, reason: 'Native connection failed' }],
   ] as const)(
     'keeps a %s %s native connect failure generic before protocol detection',
@@ -590,6 +709,293 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
     expect(bleManager.cancelDeviceConnection).toHaveBeenCalledWith(uuid);
     expect(bleManager.devices).not.toHaveBeenCalled();
     expect(device.isConnected).not.toHaveBeenCalled();
+  });
+
+  test('does not retry pairDevice after stop during Android bond delay', async () => {
+    setPlatformOS('android');
+    const { transport, uuid, device } = createHarness();
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    pairDeviceMock.mockClear();
+    pairDeviceMock.mockResolvedValueOnce({ bonded: false, bonding: false });
+    device.connect = jest.fn().mockResolvedValue(device);
+
+    const acquiring = transport.acquire({ uuid, expectedProtocol: 'V2' });
+    const rejection = expect(acquiring).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleDeviceDisconnected,
+    });
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+
+    await transport.stop();
+    await rejection;
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+    expect(device.connect).not.toHaveBeenCalled();
+  });
+
+  test('does not retry pairDevice after cancel during Android bond delay and allows the next acquire to bond', async () => {
+    setPlatformOS('android');
+    const { transport, uuid, device } = createHarness();
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    pairDeviceMock.mockClear();
+    pairDeviceMock
+      .mockResolvedValueOnce({ bonded: false, bonding: false })
+      .mockResolvedValueOnce({ bonded: true, bonding: false });
+    device.connect = jest.fn().mockResolvedValue(device);
+
+    const acquiring = transport.acquire({ uuid, expectedProtocol: 'V2' });
+    const rejection = acquiring.catch(error => error);
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+
+    await transport.cancel();
+    const error = await rejection;
+    expect(error).toMatchObject({
+      errorCode: HardwareErrorCode.BleDeviceDisconnected,
+    });
+    expect([
+      HardwareErrorCode.BleDeviceNotBonded,
+      HardwareErrorCode.BleDeviceBondError,
+      HardwareErrorCode.BlePeerRemovedPairingInformation,
+      HardwareErrorCode.BleBondInvalid,
+    ]).not.toContain(error.errorCode);
+    await new Promise(resolve => {
+      setTimeout(resolve, 350);
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+    expect(device.connect).not.toHaveBeenCalled();
+
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).resolves.toEqual({
+      uuid,
+      protocolType: 'V2',
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(2);
+    await transport.release(uuid, true);
+  });
+
+  test('does not retry pairDevice after cancel while pairDevice is pending', async () => {
+    setPlatformOS('android');
+    const { transport, uuid, device } = createHarness();
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    const pendingBond = createDeferred<{ bonded: boolean; bonding: boolean }>();
+    pairDeviceMock.mockClear();
+    pairDeviceMock
+      .mockImplementationOnce(() => pendingBond.promise)
+      .mockResolvedValueOnce({ bonded: true, bonding: false });
+    device.connect = jest.fn().mockResolvedValue(device);
+
+    const acquiring = transport.acquire({ uuid, expectedProtocol: 'V2' });
+    const rejection = expect(acquiring).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleDeviceDisconnected,
+    });
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+
+    const cancelling = transport.cancel();
+    pendingBond.resolve({ bonded: false, bonding: false });
+    await cancelling;
+    await rejection;
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+    expect(device.connect).not.toHaveBeenCalled();
+
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).resolves.toEqual({
+      uuid,
+      protocolType: 'V2',
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(2);
+    await transport.release(uuid, true);
+  });
+
+  test('does not retry pairDevice after disconnect during Android bond delay', async () => {
+    setPlatformOS('android');
+    const { transport, uuid, device } = createHarness();
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    pairDeviceMock.mockClear();
+    pairDeviceMock
+      .mockResolvedValueOnce({ bonded: false, bonding: false })
+      .mockResolvedValueOnce({ bonded: true, bonding: false });
+    device.connect = jest.fn().mockResolvedValue(device);
+
+    const acquiring = transport.acquire({ uuid, expectedProtocol: 'V2' });
+    const rejection = expect(acquiring).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleDeviceDisconnected,
+    });
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+
+    await transport.disconnect(uuid);
+    await rejection;
+    expect(pairDeviceMock).toHaveBeenCalledTimes(1);
+    expect(device.connect).not.toHaveBeenCalled();
+
+    await expect(transport.acquire({ uuid, expectedProtocol: 'V2' })).resolves.toEqual({
+      uuid,
+      protocolType: 'V2',
+    });
+    expect(pairDeviceMock).toHaveBeenCalledTimes(2);
+    await transport.release(uuid, true);
+  });
+
+  test('scopes explicit transport.cancel(uuid) so another device waiting on Android bonding succeeds', async () => {
+    setPlatformOS('android');
+    const uuidA = 'rn-pro2-a';
+    const uuidB = 'rn-pro2-b';
+    const { transport } = createHarness();
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    const onDeviceBondStateMock = jest.requireMock('../BleManager').onDeviceBondState as jest.Mock;
+    pairDeviceMock.mockClear();
+    onDeviceBondStateMock.mockClear();
+
+    const makeDevice = (uuid: string) => {
+      let notifyCallback:
+        | ((error: Error | null, characteristic: { value: string } | null) => void)
+        | undefined;
+      const notifyCharacteristic = {
+        uuid: '0003',
+        deviceID: uuid,
+        isNotifiable: true,
+        monitor: jest.fn(callback => {
+          notifyCallback = callback;
+          return { remove: jest.fn() };
+        }),
+      };
+      const handleWrite = () => {
+        const response = ProtocolV2.encodeFrame(
+          schemas,
+          'Success',
+          { message: 'ok' },
+          { router: PROTOCOL_V2_CHANNEL_BLE_UART, seq: 1 }
+        );
+        notifyCallback?.(null, { value: Buffer.from(response).toString('base64') });
+        return Promise.resolve();
+      };
+      const writeCharacteristic = {
+        uuid: '0002',
+        deviceID: uuid,
+        isWritableWithResponse: true,
+        isWritableWithoutResponse: true,
+        writeWithResponse: jest.fn(handleWrite),
+        writeWithoutResponse: jest.fn(handleWrite),
+      };
+      const device = {
+        id: uuid,
+        name: 'OneKey Pro 2',
+        localName: 'OneKey Pro 2',
+        mtu: 247,
+        serviceUUIDs: ['00000001-0000-1000-8000-00805f9b34fb'],
+        isConnected: jest.fn(() => Promise.resolve(true)),
+        cancelConnection: jest.fn(() => Promise.resolve()),
+        connect: jest.fn(),
+        onDisconnected: jest.fn(() => ({ remove: jest.fn() })),
+      } as any;
+      device.connect.mockResolvedValue(device);
+      device.requestMTU = jest.fn(() => Promise.resolve(device));
+      device.requestConnectionPriority = jest.fn(() => Promise.resolve(device));
+      return { device, writeCharacteristic, notifyCharacteristic };
+    };
+
+    const devA = makeDevice(uuidA);
+    const devB = makeDevice(uuidB);
+    const devicesById = new Map([
+      [uuidA, devA],
+      [uuidB, devB],
+    ]);
+    transport.blePlxManager = {
+      devices: jest.fn((ids: string[]) =>
+        Promise.resolve(ids.map(id => devicesById.get(id)?.device).filter(Boolean))
+      ),
+      connectedDevices: jest.fn(() => Promise.resolve([])),
+      cancelTransaction: jest.fn(() => Promise.resolve()),
+      cancelDeviceConnection: jest.fn(() => Promise.resolve()),
+      destroy: jest.fn(),
+    } as any;
+    transport.resolveCharacteristics = jest.fn((device: { id: string }) => {
+      const entry = devicesById.get(device.id);
+      if (!entry) throw new Error(`Unknown device ${device.id}`);
+      return Promise.resolve({
+        writeCharacteristic: entry.writeCharacteristic,
+        notifyCharacteristic: entry.notifyCharacteristic,
+      });
+    });
+
+    const bondA = createDeferred<void>();
+    const bondB = createDeferred<void>();
+    pairDeviceMock.mockImplementation((id: string) =>
+      Promise.resolve({ bonded: false, bonding: true, initiated: id === uuidB })
+    );
+    onDeviceBondStateMock.mockImplementation((id: string, signal?: AbortSignal) => {
+      const deferred = id === uuidA ? bondA : bondB;
+      return new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(ERRORS.TypedError(HardwareErrorCode.BleDeviceDisconnected));
+          return;
+        }
+        const onAbort = () => reject(ERRORS.TypedError(HardwareErrorCode.BleDeviceDisconnected));
+        signal?.addEventListener('abort', onAbort, { once: true });
+        deferred.promise.then(
+          () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          err => {
+            signal?.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        );
+      });
+    });
+
+    const acquiringA = transport.acquire({ uuid: uuidA, expectedProtocol: 'V2' });
+    const acquiringB = transport.acquire({ uuid: uuidB, expectedProtocol: 'V2' });
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+
+    await transport.cancel(uuidA);
+    await expect(acquiringA).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleDeviceDisconnected,
+    });
+
+    bondB.resolve();
+    await expect(acquiringB).resolves.toEqual({
+      uuid: uuidB,
+      protocolType: 'V2',
+    });
+    await transport.release(uuidB, true);
+  });
+
+  test('does not call pairDevice when stop happens before the first Android bond attempt', async () => {
+    setPlatformOS('android');
+    const { transport, uuid, device } = createHarness();
+    const getBondedDevicesMock = jest.requireMock('../BleManager').getBondedDevices as jest.Mock;
+    const pairDeviceMock = jest.requireMock('../BleManager').pairDevice as jest.Mock;
+    const bondedList = createDeferred<unknown[]>();
+    getBondedDevicesMock.mockImplementationOnce(() => bondedList.promise);
+    pairDeviceMock.mockClear();
+    device.connect = jest.fn().mockResolvedValue(device);
+
+    const acquiring = transport.acquire({ uuid, expectedProtocol: 'V2' });
+    const rejection = expect(acquiring).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleDeviceDisconnected,
+    });
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+    expect(pairDeviceMock).not.toHaveBeenCalled();
+
+    const stopping = transport.stop();
+    bondedList.resolve([]);
+    await rejection;
+    await stopping;
+    expect(pairDeviceMock).not.toHaveBeenCalled();
+    expect(device.connect).not.toHaveBeenCalled();
   });
 
   test('does not connect after stop while Android bonding is pending', async () => {
@@ -1061,8 +1467,11 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
     async protocol => {
       for (const errorCode of [
         HardwareErrorCode.BleDeviceNotBonded,
+        HardwareErrorCode.BleDeviceBondError,
         HardwareErrorCode.BleDeviceBondedCanceled,
+        HardwareErrorCode.BlePeerRemovedPairingInformation,
         HardwareErrorCode.BleDeviceDisconnected,
+        HardwareErrorCode.BleBondInvalid,
         HardwareErrorCode.BleCharacteristicNotifyError,
         HardwareErrorCode.BleCharacteristicNotifyChangeFailure,
         HardwareErrorCode.BleWriteCharacteristicError,
@@ -1085,6 +1494,32 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
       }
     }
   );
+
+  test('preserves iOS stale bond from the V2 notification monitor during undeclared protocol probe', async () => {
+    setPlatformOS('ios');
+    const harness = createHarness();
+    const { transport, uuid, writeCharacteristic } = harness;
+    harness.setShouldRespond(false);
+    jest
+      .spyOn(transport as any, 'callProtocolV1')
+      .mockRejectedValueOnce(ERRORS.TypedError(HardwareErrorCode.BleTimeoutError));
+    writeCharacteristic.writeWithoutResponse.mockImplementationOnce(() => {
+      setTimeout(() => {
+        harness.emitMonitorError(
+          Object.assign(new Error('Device was disconnected'), {
+            iosErrorCode: 14,
+            reason: 'Peer removed pairing information',
+          })
+        );
+      }, 0);
+      return Promise.resolve();
+    });
+
+    await expect(transport.acquire({ uuid })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BlePeerRemovedPairingInformation,
+    });
+    expect(transport.getProtocolType(uuid)).toBeUndefined();
+  });
 
   test.each(['V1', 'V2'] as const)(
     'still falls back after a silent %s probe timeout',
@@ -1250,7 +1685,7 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
     device.connect.mockRejectedValueOnce(
       Object.assign(new BleErrorMock('Native connection failed'), {
         errorCode: 200,
-        iosErrorCode: 14,
+        iosErrorCode: 6,
       })
     );
 
@@ -1675,57 +2110,286 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
     });
   });
 
-  test('spends one Initialize wake on the detection after a fully silent one', async () => {
+  test.each(['android', 'ios'] as const)(
+    'spends one Initialize wake on %s after a fully silent detection, trying GetFeatures first on the new link',
+    async platform => {
+      setPlatformOS(platform);
+      const { transport, uuid } = createHarness();
+      const probes = transport as any;
+      const probeProtocolV1 = jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+      jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+      const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({});
+
+      // Nothing has gone silent yet, so the device keeps whatever session it has.
+      await expect(transport.acquire({ uuid })).rejects.toBeDefined();
+      expect(callProtocolV1).not.toHaveBeenCalled();
+
+      // The previous detection answered on no protocol: probe GetFeatures first on the
+      // new link, then spend one Initialize wake only because GetFeatures stayed silent.
+      probeProtocolV1.mockClear();
+      await expect(transport.acquire({ uuid })).rejects.toBeDefined();
+      expect(callProtocolV1).toHaveBeenCalledTimes(1);
+      expect(callProtocolV1.mock.calls[0]?.[1]).toBe('Initialize');
+      expect(probeProtocolV1).toHaveBeenCalledTimes(2);
+
+      // Still silent: the wake is not repeated, so a device that is simply away is not
+      // pushed into a fresh wallet session on every poll.
+      callProtocolV1.mockClear();
+      probeProtocolV1.mockClear();
+      await expect(transport.acquire({ uuid })).rejects.toBeDefined();
+      expect(callProtocolV1).not.toHaveBeenCalled();
+      expect(probeProtocolV1).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test.each(['android', 'ios'] as const)(
+    'skips the Initialize wake on %s retry when GetFeatures already succeeds on the new link',
+    async platform => {
+      setPlatformOS(platform);
+      const { transport, uuid } = createHarness();
+      const probes = transport as any;
+      const probeProtocolV1 = jest
+        .spyOn(probes, 'probeProtocolV1')
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true);
+      jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+      const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+        type: 'Features',
+        message: {},
+      });
+
+      await expect(transport.acquire({ uuid })).rejects.toBeDefined();
+      await expect(transport.acquire({ uuid })).resolves.toEqual({ uuid, protocolType: 'V1' });
+
+      expect(probeProtocolV1).toHaveBeenCalledTimes(2);
+      expect(callProtocolV1).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each(['android', 'ios'] as const)(
+    'wakes a sleeping legacy V1 Classic on %s in the first attempt without probing V2 Ping',
+    async platform => {
+      setPlatformOS(platform);
+      const { transport, uuid } = createHarness({ deviceName: 'K8141' });
+      const probes = transport as any;
+      const probeProtocolV1 = jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+      const probeProtocolV2 = jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+      const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+        type: 'Features',
+        message: {},
+      });
+
+      await expect(transport.acquire({ uuid })).resolves.toEqual({ uuid, protocolType: 'V1' });
+
+      expect(probeProtocolV1).toHaveBeenCalledTimes(1);
+      expect(callProtocolV1).toHaveBeenCalledTimes(1);
+      expect(callProtocolV1.mock.calls[0]?.[1]).toBe('Initialize');
+      expect(probeProtocolV2).not.toHaveBeenCalled();
+    }
+  );
+
+  test('confirms Protocol V1 immediately when Classic 1S Initialize wake replies Failure(ActionCancelled)', async () => {
     setPlatformOS('android');
-    const { transport, uuid } = createHarness();
+    const { transport, uuid } = createHarness({ deviceName: 'K1361' });
     const probes = transport as any;
-    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
-    jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
-    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({});
+    const probeProtocolV1 = jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    const probeProtocolV2 = jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+      type: 'Failure',
+      message: { code: 'Failure_ActionCancelled' },
+    });
 
-    // Nothing has gone silent yet, so the device keeps whatever session it has.
-    await expect(transport.acquire({ uuid })).rejects.toBeDefined();
-    expect(callProtocolV1).not.toHaveBeenCalled();
+    await expect(transport.acquire({ uuid })).resolves.toEqual({ uuid, protocolType: 'V1' });
 
-    // The previous detection answered on no protocol, which is what a sleeping Classic
-    // looks like, so this one wakes on the fresh link before probing.
-    await expect(transport.acquire({ uuid })).rejects.toBeDefined();
+    expect(probeProtocolV1).toHaveBeenCalledTimes(1);
     expect(callProtocolV1).toHaveBeenCalledTimes(1);
     expect(callProtocolV1.mock.calls[0]?.[1]).toBe('Initialize');
-
-    // Still silent: the wake is not repeated, so a device that is simply away is not
-    // pushed into a fresh wallet session on every poll.
-    callProtocolV1.mockClear();
-    await expect(transport.acquire({ uuid })).rejects.toBeDefined();
-    expect(callProtocolV1).not.toHaveBeenCalled();
+    expect(probeProtocolV2).not.toHaveBeenCalled();
   });
 
-  test('does not send the Initialize wake before a V2-first probe', async () => {
+  test.each(['android', 'ios'] as const)(
+    'does not send Initialize wake on %s for connection-only acquires (onlyConnectBleDevice)',
+    async platform => {
+      setPlatformOS(platform);
+      const { transport, uuid } = createHarness({ deviceName: 'K8141' });
+      const probes = transport as any;
+      jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+      jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+      const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+        type: 'Features',
+        message: {},
+      });
+
+      await expect(transport.acquire({ uuid, onlyConnectBleDevice: true })).rejects.toBeDefined();
+      await expect(transport.acquire({ uuid, onlyConnectBleDevice: true })).rejects.toBeDefined();
+
+      expect(callProtocolV1).not.toHaveBeenCalled();
+    }
+  );
+
+  test('suppresses Initialize wake when acquire is canceled via abortSignal', async () => {
+    setPlatformOS('ios');
+    const { transport, uuid } = createHarness({ deviceName: 'K8141' });
+    const probes = transport as any;
+    const abortController = new AbortController();
+    jest.spyOn(probes, 'probeProtocolV1').mockImplementation(() => {
+      abortController.abort();
+      return Promise.resolve(false);
+    });
+    const probeProtocolV2 = jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+      type: 'Features',
+      message: {},
+    });
+
+    await expect(
+      transport.acquire({ uuid, abortSignal: abortController.signal })
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceInterruptedFromUser,
+    });
+
+    expect(callProtocolV1).not.toHaveBeenCalled();
+    expect(probeProtocolV2).not.toHaveBeenCalled();
+  });
+
+  test('keeps Initialize wake armed when iOS write fails with OperationStartFailed', async () => {
+    setPlatformOS('ios');
+    const { transport, uuid, writeCharacteristic } = createHarness({ deviceName: 'K8141' });
+    const probes = transport as any;
+    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    const probeProtocolV2 = jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+    writeCharacteristic.writeWithResponse.mockRejectedValueOnce({
+      errorCode: BleErrorCode.OperationStartFailed,
+      reason: 'Operation start failed',
+    });
+
+    await expect(transport.acquire({ uuid })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BleWriteCharacteristicError,
+    });
+    expect(probeProtocolV2).not.toHaveBeenCalled();
+
+    // Wake must still be available on the next acquire because OperationStartFailed proved
+    // the Initialize frame never started.
+    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({
+      type: 'Features',
+      message: {},
+    });
+    await expect(transport.acquire({ uuid })).resolves.toEqual({ uuid, protocolType: 'V1' });
+    expect(callProtocolV1).toHaveBeenCalledTimes(1);
+    expect(callProtocolV1.mock.calls[0]?.[1]).toBe('Initialize');
+  });
+
+  test('rethrows TransportCallInProgress during V1 GetFeatures probe without entering wake', async () => {
+    setPlatformOS('ios');
+    const { transport, uuid } = createHarness({ deviceName: 'K8141' });
+    const probes = transport as any;
+    const callInProgressError = ERRORS.TypedError(HardwareErrorCode.TransportCallInProgress);
+    const callProtocolV1 = jest
+      .spyOn(probes, 'callProtocolV1')
+      .mockRejectedValueOnce(callInProgressError);
+    const probeProtocolV2 = jest.spyOn(probes, 'probeProtocolV2');
+
+    await expect(transport.acquire({ uuid })).rejects.toBe(callInProgressError);
+    expect(callProtocolV1).toHaveBeenCalledTimes(1);
+    expect(callProtocolV1.mock.calls[0]?.[1]).toBe('GetFeatures');
+    expect(probeProtocolV2).not.toHaveBeenCalled();
+  });
+
+  test('rethrows native monitor link timeout during V1 GetFeatures probe without waking', async () => {
     setPlatformOS('android');
-    const { transport, uuid } = createHarness();
+    const { transport, uuid } = createHarness({ deviceName: 'K1361' });
     const probes = transport as any;
-    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
-    jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
-    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({});
+    const monitorTimeoutError = ERRORS.TypedError(
+      HardwareErrorCode.BleTimeoutError,
+      'The connection has timed out unexpectedly.'
+    );
+    probes.monitorTimeoutErrors.add(monitorTimeoutError);
+    const callProtocolV1 = jest
+      .spyOn(probes, 'callProtocolV1')
+      .mockRejectedValueOnce(monitorTimeoutError);
+    const wakeSpy = jest.spyOn(probes, 'wakeSilentProtocolV1Device');
 
-    await expect(transport.acquire({ uuid, protocolHint: 'V2' })).rejects.toBeDefined();
-    // Silent now, but the next detection probes V2 first: a late V1 reply would land on
-    // the V2 probe, so no Initialize is sent.
-    await expect(transport.acquire({ uuid, protocolHint: 'V2' })).rejects.toBeDefined();
-    expect(callProtocolV1).not.toHaveBeenCalled();
+    await expect(transport.acquire({ uuid })).rejects.toBe(monitorTimeoutError);
+    expect(callProtocolV1).toHaveBeenCalledTimes(1);
+    expect(wakeSpy).not.toHaveBeenCalled();
   });
 
-  test('does not send the Initialize wake on iOS', async () => {
-    const { transport, uuid } = createHarness();
+  test('resets RN probe monitor state before sending Initialize wake to isolate late GetFeatures replies', async () => {
+    setPlatformOS('ios');
+    const { transport, uuid } = createHarness({ deviceName: 'K8141' });
     const probes = transport as any;
-    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
-    jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
-    const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({});
+    const events: string[] = [];
+    jest.spyOn(probes, 'probeProtocolV1').mockImplementation(() => {
+      events.push('probe-v1');
+      return Promise.resolve(false);
+    });
+    const resetSpy = jest
+      .spyOn(probes, 'resetProbeStateAfterProtocolProbe')
+      .mockImplementation(() => {
+        events.push('reset-probe');
+        return Promise.resolve();
+      });
+    jest.spyOn(probes, 'callProtocolV1').mockImplementation((_id: string, name: string) => {
+      events.push(`call-${name}`);
+      return Promise.resolve({ type: 'Features', message: {} });
+    });
 
-    await expect(transport.acquire({ uuid })).rejects.toBeDefined();
-    await expect(transport.acquire({ uuid })).rejects.toBeDefined();
-    expect(callProtocolV1).not.toHaveBeenCalled();
+    await expect(transport.acquire({ uuid })).resolves.toEqual({ uuid, protocolType: 'V1' });
+    expect(resetSpy).toHaveBeenCalledWith(uuid, 'V1');
+    expect(events).toEqual(['probe-v1', 'reset-probe', 'call-Initialize']);
   });
+
+  test('rejects a React Native wake if abortSignal aborts while Initialize reply is in flight', async () => {
+    setPlatformOS('ios');
+    const { transport, uuid } = createHarness({ deviceName: 'K8141' });
+    const probes = transport as any;
+    const abortController = new AbortController();
+    jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+    jest.spyOn(probes, 'resetProbeStateAfterProtocolProbe').mockResolvedValue(undefined);
+    jest.spyOn(probes, 'callProtocolV1').mockImplementation(() => {
+      abortController.abort();
+      return Promise.resolve({ type: 'Features', message: {} });
+    });
+
+    await expect(
+      transport.acquire({ uuid, abortSignal: abortController.signal })
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceInterruptedFromUser,
+    });
+    expect(transport.getProtocolType(uuid)).toBeUndefined();
+  });
+
+  test('does not enter Initialize wake on React Native when V1 GetFeatures fails with a decode error', async () => {
+    setPlatformOS('android');
+    const { transport, uuid } = createHarness({ deviceName: 'K8141' });
+    const probes = transport as any;
+    jest.spyOn(probes, 'callProtocolV1').mockRejectedValueOnce(new Error('Unknown message type'));
+    jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+    const wakeSpy = jest.spyOn(probes, 'wakeSilentProtocolV1Device');
+
+    await expect(transport.acquire({ uuid })).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.TransportProtocolProbeFailed,
+    });
+    expect(wakeSpy).not.toHaveBeenCalled();
+  });
+
+  test.each(['android', 'ios'] as const)(
+    'does not send the Initialize wake before a V2-first probe on %s',
+    async platform => {
+      setPlatformOS(platform);
+      const { transport, uuid } = createHarness();
+      const probes = transport as any;
+      jest.spyOn(probes, 'probeProtocolV1').mockResolvedValue(false);
+      jest.spyOn(probes, 'probeProtocolV2').mockResolvedValue(false);
+      const callProtocolV1 = jest.spyOn(probes, 'callProtocolV1').mockResolvedValue({});
+
+      await expect(transport.acquire({ uuid, protocolHint: 'V2' })).rejects.toBeDefined();
+      // Silent now, but the next detection probes V2 first: a late V1 reply would land on
+      // the V2 probe, so no Initialize is sent.
+      await expect(transport.acquire({ uuid, protocolHint: 'V2' })).rejects.toBeDefined();
+      expect(callProtocolV1).not.toHaveBeenCalled();
+    }
+  );
 
   test('an unanswered Initialize wake settles the acquire and frees the lifecycle lock', async () => {
     setPlatformOS('android');
@@ -1925,6 +2589,32 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
   );
 
   test.each(['ios', 'android'] as const)(
+    'retains Protocol V2 link on %s when retainLink option is set with keepSession=false',
+    async platform => {
+      setPlatformOS(platform);
+      const { transport, uuid, notifyCharacteristic, sentSeqs } = createHarness();
+      await transport.acquire({ uuid, expectedProtocol: 'V2' });
+      const subscription = notifyCharacteristic.monitor.mock.results[0].value;
+      const invalidateLink = jest.spyOn((transport as any).protocolV2Links, 'invalidateLink');
+
+      try {
+        await transport.release(uuid, false, false, { retainLink: true });
+        expect(transport.getProtocolType(uuid)).toBe('V2');
+        expect(subscription.remove).not.toHaveBeenCalled();
+        expect(invalidateLink).not.toHaveBeenCalled();
+
+        await transport.acquire({ uuid, expectedProtocol: 'V2' });
+        await expect(
+          transport.call(uuid, 'Ping', { message: 'after-retain-release' })
+        ).resolves.toMatchObject({ type: 'Success' });
+        expect(sentSeqs).toEqual([1, 2]);
+      } finally {
+        await transport.disconnect(uuid);
+      }
+    }
+  );
+
+  test.each(['ios', 'android'] as const)(
     'keeps the legacy release path without retention and for V1 on %s',
     async platform => {
       setPlatformOS(platform);
@@ -1980,6 +2670,56 @@ describe('ReactNativeBleTransport Protocol V2 link lifecycle', () => {
 
     await expect(call).rejects.toMatchObject({
       errorCode: HardwareErrorCode.BleCharacteristicNotifyError,
+    });
+  });
+
+  test('maps an iOS stale bond from the V2 notification monitor', async () => {
+    setPlatformOS('ios');
+    const harness = createHarness();
+    const { transport, uuid, sentSeqs } = harness;
+    await transport.acquire({ uuid, expectedProtocol: 'V2' });
+    harness.setShouldRespond(false);
+
+    const call = transport.call(uuid, 'Ping', { message: 'stale-bond' }, { timeoutMs: 50 });
+    while (sentSeqs.length < 1) {
+      await new Promise(resolve => {
+        setTimeout(resolve, 0);
+      });
+    }
+    await new Promise(resolve => {
+      setTimeout(resolve, 0);
+    });
+    harness.emitMonitorError(
+      Object.assign(new Error('Device was disconnected'), {
+        iosErrorCode: 14,
+        reason: 'Peer removed pairing information',
+      })
+    );
+
+    await expect(call).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BlePeerRemovedPairingInformation,
+    });
+  });
+
+  test('maps an iOS stale bond from the V1 notification monitor', async () => {
+    setPlatformOS('ios');
+    const harness = createV1Harness({ respondOnWriteCount: [] });
+    const { transport, uuid } = harness;
+    await transport.acquire({ uuid, expectedProtocol: 'V1' });
+
+    const call = transport.call(uuid, 'Initialize', {}, { timeoutMs: 200 });
+    await new Promise(resolve => {
+      setTimeout(resolve, 0);
+    });
+    harness.emitMonitorError(
+      Object.assign(new Error('Device was disconnected'), {
+        iosErrorCode: 14,
+        reason: 'Peer removed pairing information',
+      })
+    );
+
+    await expect(call).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.BlePeerRemovedPairingInformation,
     });
   });
 

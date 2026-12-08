@@ -22,9 +22,9 @@ import type {
 } from '@onekeyfe/hd-transport';
 import type { LowLevelAcquireInput } from './types';
 
-const { check, ProtocolV1, parseConfigure } = transport;
+const { check, ProtocolV1, parseTransportConfigure } = transport;
 
-const PROTOCOL_PROBE_TIMEOUT_MS = 1000;
+const PROTOCOL_PROBE_TIMEOUT_MS = 3000;
 const PROTOCOL_V2_PROBE_TIMEOUT_MS = 5000;
 const LOWLEVEL_PROTOCOL_V2_PACKET_LENGTH_FALLBACK = 192;
 const LOWLEVEL_PROTOCOL_V2_PACKET_LENGTH_MAX = 244;
@@ -69,9 +69,9 @@ function readProtocolV1PayloadLength(data: Uint8Array) {
 }
 
 export default class LowlevelTransport {
-  _messages: ReturnType<typeof transport.parseConfigure> | undefined;
+  _messages: ReturnType<typeof transport.parseTransportConfigure> | undefined;
 
-  _messagesV2: ReturnType<typeof transport.parseConfigure> | undefined;
+  _messagesV2: ReturnType<typeof transport.parseTransportConfigure> | undefined;
 
   configured = false;
 
@@ -90,6 +90,12 @@ export default class LowlevelTransport {
   private protocolV2Generations: Map<string, number> = new Map();
 
   private connectedDevices: Set<string> = new Set();
+
+  private acquiringDevices: Set<string> = new Set();
+
+  private stopped = false;
+
+  private stopPromise?: Promise<void>;
 
   private protocolV2PacketCapacities: Map<string, number> = new Map();
 
@@ -132,6 +138,8 @@ export default class LowlevelTransport {
   }
 
   init(logger: any, emitter: EventEmitter, plugin: LowlevelTransportSharedPlugin) {
+    this.stopped = false;
+    this.stopPromise = undefined;
     this.Log = logger;
     this.emitter = emitter;
     this.plugin = plugin;
@@ -139,7 +147,7 @@ export default class LowlevelTransport {
   }
 
   configure(signedData: any) {
-    const messages = parseConfigure(signedData);
+    const messages = parseTransportConfigure(signedData);
     this.configured = true;
     this._messages = messages;
   }
@@ -151,7 +159,7 @@ export default class LowlevelTransport {
     }
 
     const isReconfiguration = this.protocolV2SchemaConfiguration !== undefined;
-    this._messagesV2 = parseConfigure(signedData);
+    this._messagesV2 = parseTransportConfigure(signedData);
     this.protocolV2SchemaConfiguration = configuration;
 
     if (isReconfiguration) {
@@ -170,63 +178,100 @@ export default class LowlevelTransport {
     return devices;
   }
 
-  async acquire(input: LowLevelAcquireInput) {
-    const alreadyConnected = this.connectedDevices.has(input.uuid);
-    try {
-      await this.plugin.connect(input.uuid);
-      await this.refreshProtocolV2PacketCapacity(input.uuid);
-      if (!alreadyConnected) {
-        this.connectedDevices.add(input.uuid);
-        this.advanceProtocolV2Generation(input.uuid);
-      }
-    } catch (error) {
-      this.connectedDevices.delete(input.uuid);
-      this.Log.debug('lowlelvel transport connect error: ', error);
-      throw ERRORS.TypedError(
-        HardwareErrorCode.LowlevelTrasnportConnectError,
-        error.message ?? error
-      );
+  private assertRunning() {
+    if (this.stopped) {
+      throw ERRORS.TypedError(HardwareErrorCode.RuntimeError, 'Lowlevel transport is stopped');
     }
+  }
 
-    this.protocolV2Assemblers.set(
-      input.uuid,
-      new ProtocolV2FrameAssembler(PROTOCOL_V2_BLE_FRAME_MAX_BYTES)
-    );
-    const protocolHint = input.expectedProtocol
-      ? undefined
-      : input.protocolHint ?? this.deviceProtocolHints.get(input.uuid);
+  private assertNotAborted(abortSignal?: AbortSignal) {
+    if (abortSignal?.aborted) {
+      throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromUser);
+    }
+  }
+
+  async acquire(input: LowLevelAcquireInput) {
+    this.assertRunning();
+    this.assertNotAborted(input.abortSignal);
+    const alreadyConnected = this.connectedDevices.has(input.uuid);
+    this.acquiringDevices.add(input.uuid);
     try {
-      const protocolType = await this.detectProtocol(
-        input.uuid,
-        input.expectedProtocol,
-        protocolHint
-      );
-      return { uuid: input.uuid, protocolType };
-    } catch (error) {
       try {
-        await this.protocolV2Links.invalidateLink(input.uuid, 'Lowlevel transport acquire failed');
-      } catch (cleanupError) {
-        this.Log?.debug('[LowlevelTransport] acquire link cleanup failed:', cleanupError);
-      }
-      try {
-        await this.plugin.disconnect(input.uuid);
-      } catch (cleanupError) {
-        this.Log?.debug('[LowlevelTransport] acquire disconnect failed:', cleanupError);
-      } finally {
+        await this.plugin.connect(input.uuid);
+        this.assertRunning();
+        await this.refreshProtocolV2PacketCapacity(input.uuid);
+        this.assertRunning();
+        if (!alreadyConnected) {
+          this.connectedDevices.add(input.uuid);
+          this.advanceProtocolV2Generation(input.uuid);
+        }
+      } catch (error) {
         this.connectedDevices.delete(input.uuid);
-        this.deviceProtocol.delete(input.uuid);
-        this.protocolV2Assemblers.delete(input.uuid);
-        this.protocolV2PacketCapacities.delete(input.uuid);
-        this.advanceProtocolV2Generation(input.uuid);
+        if (this.stopped) {
+          throw error;
+        }
+        this.Log?.debug('lowlelvel transport connect error: ', error);
+        throw ERRORS.TypedError(
+          HardwareErrorCode.LowlevelTrasnportConnectError,
+          error.message ?? error
+        );
       }
-      throw error;
+
+      this.protocolV2Assemblers.set(
+        input.uuid,
+        new ProtocolV2FrameAssembler(PROTOCOL_V2_BLE_FRAME_MAX_BYTES)
+      );
+      const protocolHint = input.expectedProtocol
+        ? undefined
+        : input.protocolHint ?? this.deviceProtocolHints.get(input.uuid);
+      try {
+        this.assertNotAborted(input.abortSignal);
+        const protocolType = await this.detectProtocol(
+          input.uuid,
+          input.expectedProtocol,
+          protocolHint,
+          { onlyConnectBleDevice: input.onlyConnectBleDevice, abortSignal: input.abortSignal }
+        );
+        this.assertRunning();
+        this.assertNotAborted(input.abortSignal);
+        return { uuid: input.uuid, protocolType };
+      } catch (error) {
+        try {
+          await this.protocolV2Links.invalidateLink(
+            input.uuid,
+            'Lowlevel transport acquire failed'
+          );
+        } catch (cleanupError) {
+          this.Log?.debug('[LowlevelTransport] acquire link cleanup failed:', cleanupError);
+        }
+        try {
+          // Once stop() has started, stopResources() owns disconnecting tracked UUIDs;
+          // a late retired acquire must not disconnect a replacement transport's link.
+          if (!this.stopped) {
+            await this.plugin.disconnect(input.uuid);
+          }
+        } catch (cleanupError) {
+          this.Log?.debug('[LowlevelTransport] acquire disconnect failed:', cleanupError);
+        } finally {
+          this.connectedDevices.delete(input.uuid);
+          this.deviceProtocol.delete(input.uuid);
+          this.protocolV2Assemblers.delete(input.uuid);
+          this.protocolV2PacketCapacities.delete(input.uuid);
+          this.advanceProtocolV2Generation(input.uuid);
+        }
+        throw error;
+      }
+    } finally {
+      this.acquiringDevices.delete(input.uuid);
     }
   }
 
   async release(uuid: string) {
     try {
       await this.protocolV2Links.invalidateLink(uuid, 'Lowlevel transport released');
-      await this.plugin.disconnect(uuid);
+      if (!this.stopped) {
+        await this.plugin.disconnect(uuid);
+      }
       this.connectedDevices.delete(uuid);
       this.deviceProtocol.delete(uuid);
       // Confirmed protocol stays on the device endpoint; BLE names are not a probe hint.
@@ -234,9 +279,49 @@ export default class LowlevelTransport {
       this.protocolV2PacketCapacities.delete(uuid);
       return true;
     } catch (error) {
-      this.Log.debug('lowlelvel transport disconnect error: ', error);
+      this.Log?.debug('lowlelvel transport disconnect error: ', error);
       return false;
     }
+  }
+
+  stop(): Promise<void> {
+    this.stopped = true;
+    if (!this.stopPromise) {
+      this.stopPromise = this.stopResources();
+    }
+    return this.stopPromise;
+  }
+
+  private async stopResources(): Promise<void> {
+    const trackedDeviceIds = new Set<string>([
+      ...this.connectedDevices,
+      ...this.acquiringDevices,
+      ...this.deviceProtocol.keys(),
+      ...this.protocolV2Assemblers.keys(),
+      ...this.protocolV2PacketCapacities.keys(),
+    ]);
+
+    await Promise.all(
+      Array.from(trackedDeviceIds, async uuid => {
+        const shouldDisconnect = this.connectedDevices.has(uuid) || this.acquiringDevices.has(uuid);
+        this.advanceProtocolV2Generation(uuid);
+        this.connectedDevices.delete(uuid);
+        this.deviceProtocol.delete(uuid);
+        this.protocolV2Assemblers.delete(uuid);
+        this.protocolV2PacketCapacities.delete(uuid);
+        if (shouldDisconnect && typeof this.plugin?.disconnect === 'function') {
+          try {
+            await this.plugin.disconnect(uuid);
+          } catch (error) {
+            this.Log?.debug(`[LowlevelTransport] stop disconnect failed: ${uuid}`, error);
+          }
+        }
+      })
+    );
+
+    await this.protocolV2Links
+      .dispose('Lowlevel transport stopped')
+      .catch(error => this.Log?.debug('[LowlevelTransport] link dispose failed:', error));
   }
 
   async call(
@@ -280,8 +365,10 @@ export default class LowlevelTransport {
     uuid: string,
     name: string,
     data: Record<string, unknown>,
-    options?: TransportCallOptions
+    options?: TransportCallOptions,
+    isProtocolProbe = false
   ) {
+    this.assertRunning();
     if (!this._messages) {
       throw ERRORS.TypedError(HardwareErrorCode.TransportNotConfigured);
     }
@@ -296,9 +383,11 @@ export default class LowlevelTransport {
     let lastLoggedAt = uploadStartedAt;
 
     for (const [index, o] of buffers.entries()) {
+      this.assertRunning();
       const outData = o.toString('hex');
       try {
         await this.plugin.send(uuid, outData, getProtocolV1SendOptions(name));
+        this.assertRunning();
         sentBytes += o.limit;
 
         if (isFirmwareUpload) {
@@ -324,28 +413,33 @@ export default class LowlevelTransport {
           }
         }
       } catch (e) {
-        this.Log.debug('lowlevel transport send error: ', e);
+        if (this.stopped) {
+          throw e;
+        }
+        this.Log?.debug('lowlevel transport send error: ', e);
         throw ERRORS.TypedError(HardwareErrorCode.BleWriteCharacteristicError, e.reason);
       }
     }
 
     try {
+      this.assertRunning();
       const response = await this.readProtocolV1Message(uuid, options?.timeoutMs);
+      this.assertRunning();
       const jsonData = ProtocolV1.decodeMessage(messages, response);
       return check.call(jsonData);
     } catch (e) {
-      if (
-        e?.errorCode === HardwareErrorCode.BleTimeoutError &&
-        options?.timeoutMs !== PROTOCOL_PROBE_TIMEOUT_MS
-      ) {
+      if (!this.stopped && e?.errorCode === HardwareErrorCode.BleTimeoutError && !isProtocolProbe) {
         try {
           await this.resetConnectionAfterProbe(uuid, 'V1');
         } catch (resetError) {
-          this.Log.debug('[LowlevelTransport] reset after Protocol V1 timeout failed:', resetError);
+          this.Log?.debug(
+            '[LowlevelTransport] reset after Protocol V1 timeout failed:',
+            resetError
+          );
         }
       }
-      if (name === 'Initialize' && options?.timeoutMs === PROTOCOL_PROBE_TIMEOUT_MS) {
-        this.Log.debug('[LowlevelTransport] Protocol V1 Initialize probe call failed:', e);
+      if (isProtocolProbe) {
+        this.Log.debug(`[LowlevelTransport] Protocol V1 ${name} probe call failed:`, e);
       } else {
         this.Log.error('lowlevel call error: ', e);
       }
@@ -379,8 +473,11 @@ export default class LowlevelTransport {
   private async detectProtocol(
     uuid: string,
     expectedProtocol?: ProtocolType,
-    protocolHint?: ProtocolType
+    protocolHint?: ProtocolType,
+    options: { onlyConnectBleDevice?: boolean; abortSignal?: AbortSignal } = {}
   ): Promise<ProtocolType> {
+    this.assertNotAborted(options.abortSignal);
+
     if (expectedProtocol === 'V2') {
       if (await this.probeProtocolV2(uuid)) {
         this.deviceProtocol.set(uuid, 'V2');
@@ -391,7 +488,14 @@ export default class LowlevelTransport {
     }
 
     if (expectedProtocol === 'V1') {
-      if (await this.probeProtocolV1(uuid)) {
+      if (options.onlyConnectBleDevice) {
+        this.deviceProtocol.set(uuid, 'V1');
+        this.Log?.debug(
+          `[LowlevelTransport] detectProtocol: uuid=${uuid} -> V1 (expected, connection-only)`
+        );
+        return 'V1';
+      }
+      if (await this.probeProtocolV1(uuid, options.onlyConnectBleDevice, options.abortSignal)) {
         this.deviceProtocol.set(uuid, 'V1');
         this.Log?.debug(`[LowlevelTransport] detectProtocol: uuid=${uuid} -> V1 (expected)`);
         return 'V1';
@@ -403,11 +507,15 @@ export default class LowlevelTransport {
       protocolHint === 'V2' || this.deviceProtocol.get(uuid) === 'V2' ? ['V2', 'V1'] : ['V1', 'V2'];
 
     for (const [index, protocol] of probeOrder.entries()) {
+      this.assertNotAborted(options.abortSignal);
       if (index > 0) {
         await this.resetConnectionAfterProbe(uuid, probeOrder[index - 1]);
+        this.assertNotAborted(options.abortSignal);
       }
       const detected =
-        protocol === 'V1' ? await this.probeProtocolV1(uuid) : await this.probeProtocolV2(uuid);
+        protocol === 'V1'
+          ? await this.probeProtocolV1(uuid, options.onlyConnectBleDevice, options.abortSignal)
+          : await this.probeProtocolV2(uuid);
       if (detected) {
         this.deviceProtocol.set(uuid, protocol);
         this.Log?.debug(`[LowlevelTransport] detectProtocol: uuid=${uuid} -> ${protocol}`);
@@ -436,12 +544,18 @@ export default class LowlevelTransport {
       );
     }
 
+    this.assertRunning();
     try {
       await this.plugin.connect(uuid);
+      this.assertRunning();
       await this.refreshProtocolV2PacketCapacity(uuid);
+      this.assertRunning();
       this.connectedDevices.add(uuid);
       this.advanceProtocolV2Generation(uuid);
     } catch (error) {
+      if (this.stopped) {
+        throw error;
+      }
       this.Log?.debug(
         `[LowlevelTransport] reconnect after Protocol ${protocol} probe failed:`,
         error
@@ -453,18 +567,33 @@ export default class LowlevelTransport {
     }
   }
 
-  private async probeProtocolV1(uuid: string) {
+  private async probeProtocolV1(
+    uuid: string,
+    onlyConnectBleDevice?: boolean,
+    abortSignal?: AbortSignal
+  ) {
     if (!this._messages) {
       return false;
     }
 
+    this.assertNotAborted(abortSignal);
+    const probeCommand = onlyConnectBleDevice ? 'GetFeatures' : 'Initialize';
     try {
       this.deviceProtocol.set(uuid, 'V1');
-      await this.callProtocolV1(uuid, 'Initialize', {}, { timeoutMs: PROTOCOL_PROBE_TIMEOUT_MS });
+      await this.callProtocolV1(
+        uuid,
+        probeCommand,
+        {},
+        { timeoutMs: PROTOCOL_PROBE_TIMEOUT_MS },
+        true
+      );
       return true;
     } catch (error) {
       this.clearProbeProtocol(uuid, 'V1');
-      this.Log?.debug('[LowlevelTransport] Protocol V1 Initialize probe failed:', error);
+      if (error?.errorCode === HardwareErrorCode.DeviceInterruptedFromUser) {
+        throw error;
+      }
+      this.Log?.debug(`[LowlevelTransport] Protocol V1 ${probeCommand} probe failed:`, error);
       return false;
     }
   }
@@ -499,9 +628,11 @@ export default class LowlevelTransport {
   }
 
   private async receiveHex(uuid: string, timeoutMs: number | undefined, commandName: string) {
+    this.assertRunning();
     const response = await withProtocolTimeout(this.plugin.receive(uuid), timeoutMs, () =>
       this.createProtocolTimeoutError(commandName, timeoutMs ?? 0)
     );
+    this.assertRunning();
     if (typeof response !== 'string') {
       throw new Error('Returning data is not string');
     }
@@ -644,7 +775,7 @@ export default class LowlevelTransport {
     return nextGeneration;
   }
 
-  cancel() {
+  cancel(_session?: string) {
     this.Log.debug('lowlevel-transport', 'cancel');
   }
 }
