@@ -1,4 +1,4 @@
-import { EDeviceType } from '@onekeyfe/hd-shared';
+import { EDeviceType, EFirmwareType } from '@onekeyfe/hd-shared';
 
 import DataManager from '../src/data-manager/DataManager';
 import {
@@ -104,5 +104,54 @@ describe('getFirmwareUpdateFieldArray', () => {
 
   test('Touch BLE update returns ble field', () => {
     expect(getFirmwareUpdateFieldArray(createTouchFeatures('3.14.0'), 'ble')).toEqual(['ble']);
+  });
+
+  test('DataManager.getSysResourcesLatestRelease skips incompatible Touch incremental archives below fullResourceRange[0]', () => {
+    const originalTouchMap = DataManager.deviceMap.touch;
+    try {
+      DataManager.deviceMap.touch = {
+        'firmware-v2': [
+          {
+            required: false,
+            version: [4, 0, 0],
+            url: 'https://example.com/touch-4.0.0.bin',
+            resource: 'https://example.com/res-4.0.0.zip',
+            fullResource: 'https://example.com/full-4.0.0.zip',
+            fullResourceRange: ['3.5.0', '4.0.0'],
+            fingerprint: '',
+            changelog: { 'zh-CN': '', 'en-US': '' },
+          },
+        ],
+        'firmware-v8': [
+          {
+            required: false,
+            version: [4, 12, 0],
+            url: 'https://example.com/touch-4.12.0.bin',
+            resource: 'https://example.com/res-4.0.0-4.12.0.zip',
+            fullResource: 'https://example.com/full-4.12.0.zip',
+            fullResourceRange: ['3.5.0', '4.0.0'],
+            fingerprint: '',
+            changelog: { 'zh-CN': '', 'en-US': '' },
+          },
+        ],
+        ble: [],
+      } as any;
+
+      expect(
+        DataManager.getSysResourcesLatestRelease({
+          features: createTouchFeatures('3.4.0'),
+          firmwareType: EFirmwareType.Universal,
+        })
+      ).toBeUndefined();
+
+      expect(
+        DataManager.getSysResourcesLatestRelease({
+          features: createTouchFeatures('4.0.0'),
+          firmwareType: EFirmwareType.Universal,
+        })
+      ).toBe('https://example.com/res-4.0.0-4.12.0.zip');
+    } finally {
+      DataManager.deviceMap.touch = originalTouchMap;
+    }
   });
 });
