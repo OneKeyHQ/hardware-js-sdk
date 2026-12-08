@@ -306,7 +306,7 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
       return;
     }
     const encodeBuffers = ProtocolV1.encodeMessageChunks(this.messages, name, data);
-    await this.sendAllChunksWithRetry(path, encodeBuffers);
+    await this.sendAllChunks(path, encodeBuffers);
   }
 
   async read(path: string) {
@@ -548,7 +548,7 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
       throw ERRORS.TypedError(HardwareErrorCode.TransportNotConfigured);
     }
     const encodeBuffers = ProtocolV1.encodeMessageChunks(messages, name, data);
-    await this.sendAllChunksWithRetry(path, encodeBuffers);
+    await this.sendAllChunks(path, encodeBuffers);
     const resData = await this.receiveData(path, this.getOpenDevice(path), options?.timeoutMs);
     if (typeof resData !== 'string') {
       throw ERRORS.TypedError(HardwareErrorCode.NetworkError, 'Returning data is not string.');
@@ -1095,43 +1095,33 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     return promise;
   }
 
-  private async sendAllChunksWithRetry(path: string, encodeBuffers: ArrayBuffer[]): Promise<void> {
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= PACKET_IO_MAX_RETRIES; attempt++) {
-      if (this.cancelled) {
-        throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromOutside, 'Cancelled');
+  private async sendAllChunks(path: string, encodeBuffers: ArrayBuffer[]): Promise<void> {
+    if (this.cancelled) {
+      throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromOutside, 'Cancelled');
+    }
+    try {
+      for (const buffer of encodeBuffers) {
+        if (this.cancelled) {
+          throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromOutside, 'Cancelled');
+        }
+        const packet = new Uint8Array(PACKET_SIZE);
+        packet[0] = REPORT_ID;
+        packet.set(new Uint8Array(buffer), 1);
+        await this.transferOutOnce(path, packet);
       }
-      try {
-        for (const buffer of encodeBuffers) {
-          const packet = new Uint8Array(PACKET_SIZE);
-          packet[0] = REPORT_ID;
-          packet.set(new Uint8Array(buffer), 1);
-          await this.transferOutOnce(path, packet);
-        }
-        return;
-      } catch (error) {
-        lastError = error;
-        const shouldRetry = attempt < PACKET_IO_MAX_RETRIES && this.isRetryableError(error);
-        if (!shouldRetry) {
-          throw error;
-        }
+    } catch (error) {
+      // Do not automatically reconnect and replay V1 commands after a write failure:
+      // delivery is ambiguous and side-effecting commands (e.g. EmmcFileWrite) must
+      // only be retried by Core once idempotency is established.
+      if (this.isRetryableError(error) || this.isUsbTransferTimeout(error)) {
         try {
-          await this.reconnectForRetry(path, 'out', attempt, error);
-        } catch (reconnectError) {
-          lastError = reconnectError;
-          this.Log?.debug?.(
-            `[ReactNativeUsbTransport] reconnect failed on send retry ${attempt}/${PACKET_IO_MAX_RETRIES}: ${this.getErrorMessage(
-              reconnectError
-            )}`
-          );
-          break;
+          await this.closeOpenDevice(path);
+        } catch (closeError) {
+          this.Log?.debug?.('[ReactNativeUsbTransport] close after send error failed:', closeError);
         }
       }
+      throw error;
     }
-    if (lastError instanceof Error) {
-      throw lastError;
-    }
-    throw new Error(this.getErrorMessage(lastError));
   }
 
   private async transferInWithRetry(

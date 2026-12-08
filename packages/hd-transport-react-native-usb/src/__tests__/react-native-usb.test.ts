@@ -1305,4 +1305,25 @@ describe('ReactNativeUsbTransport', () => {
     expect(transport.getPriorityMode()).toBe(false);
     expect(mockNativeState.priorityModeCalls).toEqual([true, false]);
   });
+
+  test('V1 write failures propagate after closing the link without replaying the command', async () => {
+    mockNativeState.onTransferOut = () => {
+      mockNativeState.inQueue.push(v1SuccessPacket());
+    };
+    const transport = createTransport();
+    await transport.acquire({ path: DEVICE_SERIAL, expectedProtocol: 'V1' });
+
+    mockNativeState.lastOut = [];
+    mockNativeState.closed = [];
+    mockNativeState.onTransferOut = () => {
+      throw Object.assign(new Error('USB transfer failed'), { code: 'USB_TRANSFER_FAILED' });
+    };
+
+    await expect(transport.call(DEVICE_SERIAL, 'Initialize', {})).rejects.toThrow(
+      /USB transfer failed/i
+    );
+    // Must not reconnect and replay the V1 write; close the broken link once and let Core decide.
+    expect(mockNativeState.lastOut).toHaveLength(1);
+    expect(mockNativeState.closed).toContain(DEVICE_HANDLE);
+  });
 });
