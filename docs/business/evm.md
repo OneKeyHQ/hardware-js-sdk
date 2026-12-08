@@ -99,6 +99,34 @@ EIP-712 结构化数据签名在 SDK 中通过两条路径实现：
 
 两条路径由 SDK 自动选择，调用方统一使用 `evmSignTypedData`。
 
+#### 调用方何时要预先准备 Typed Hash
+
+如果应用希望 SDK 在结构化签名不可走通时安全地回退到 `EthereumSignTypedHash(OneKey)`，需要在调用
+`evmSignTypedData` 时一并传入 `domainHash` 和 `messageHash`。当前代码中的典型触发条件包括：
+
+- Touch / Pro / Pro2 / Neo 上出现嵌套数组。
+- Touch / Pro / Pro2 / Neo 上任意动态字段（`string` / `bytes`）超出固件阈值。
+  - Touch / Pro `< 4.4.0`：阈值为 1024 bytes。
+  - Touch / Pro `>= 4.4.0`、Pro2、Neo：阈值为 1536 bytes。
+- Touch / Pro / Pro2 / Neo 在结构化签名过程中返回已识别的固件长度或内存溢出错误，此时 SDK 只会在
+  调用方已经显式提供这两个 hash 时自动重试一次。
+
+`domainHash` / `messageHash` 是显式授权 blind-sign fallback 的开关，不是“SDK 自己补齐”的可选项。
+即使 payload 只包含 `EIP712Domain`，当前实现也要求调用方同时传入两者；SDK 只是会在真正下发
+`EthereumSignTypedHashOneKey` 时省略 `message_hash`，让设备只签 `domain_separator_hash`。
+
+示例（hash 由业务侧现有 EIP-712 编码库预先计算）：
+
+```ts
+await sdk.evmSignTypedData(connectId, deviceId, {
+  path: "m/44'/60'/0'/0/0",
+  metamaskV4Compat: true,
+  data,
+  domainHash,
+  messageHash,
+});
+```
+
 ### 签名方法对比
 
 | 方法         | `EVMSignMessage` (`personal_sign`) | `EVMSignTypedData`               |
@@ -160,14 +188,26 @@ EIP-712 结构化数据签名的统一入口。SDK 内部根据设备能力与�
   - 固件 < 2.2.0 → SDK 内部兼容性降级
 - Touch / Pro：
   - 默认解析签名
-  - 若数据包含嵌套数组或数据量过大 → 哈希盲签
-  - 固件要求：嵌套数组签名能力需固件 ≥ 4.2.0；更大数据阈值在固件 ≥ 4.4.0 生效（从 1KB 提升到 1.5KB）
+  - 若数据包含嵌套数组或任意动态字段（`string` / `bytes`）超出固件阈值，或在结构化签名遇到固件长度/内存溢出时（仅在调用方提供了 `domainHash`/`messageHash` 时）→ 使用调用方提供的哈希走哈希盲签；未提供哈希则不隐式降级
+  - 固件要求：嵌套数组与哈希盲签能力需固件 ≥ 4.2.0；更大数据阈值在固件 ≥ 4.4.0 生效（从 1KB 提升到 1.5KB）
 - Pro2 / Neo（Protocol V2）：
   - 默认解析签名，包含 `SafeTx`、`SafeTxMultiSig` 等结构化数据
-  - `message.data` 不超过 1536 bytes 时保留结构化解析路径；超过 1536 bytes 或包含嵌套数组时转为哈希盲签
-  - 哈希盲签要求调用方同时提供 `domainHash` 与 `messageHash`
+  - 任意动态字段（`string` / `bytes`，含 `message.data`）不超过 1536 bytes 时保留结构化解析路径；超过 1536 bytes、包含嵌套数组或结构化签名遇到长度/内存溢出时（在调用方提供哈希时）转为哈希盲签
+  - 哈希盲签要求调用方始终同时提供 `domainHash` 和 `messageHash`；如果 payload 仅为 `EIP712Domain`，SDK 仍然要求两者存在以显式授权回退，但真正发给设备时会省略 `message_hash`
 
 注意：`evmSignMessageEIP712` 已标记为 deprecated，但为了兼容现有调用仍然公开导出。新接入应统一使用 `evmSignTypedData`；迁移完成前不要声称旧方法已经从 SDK 删除。
+
+### 5.5 `EVMSignTypedData` 排障速查
+
+- `CallMethodInvalidParameter`
+  - 常见原因：Touch / Pro / Pro2 / Neo 已命中 blind-sign fallback 条件，但调用方没有同时传入
+    `domainHash` 和 `messageHash`。
+- `CallMethodNeedUpgradeFirmware`
+  - 常见原因：Touch / Pro 走 `EthereumSignTypedHashOneKey` 时固件低于 `4.2.0`；Classic / Mini 的
+    domain-only blind-sign 低于 `2.2.0`。
+- `RuntimeError` 且错误消息包含 `Invalid length, bigger than ...` / `not enough memory`
+  - 这是结构化签名被固件拒绝的已知溢出类错误。Touch / Pro / Pro2 / Neo 只有在调用方已提供两个
+    hash 时才会自动重试到 typed-hash 路径，否则错误会按原样抛出给上层。
 
 ## 6. 最佳实践与安全
 

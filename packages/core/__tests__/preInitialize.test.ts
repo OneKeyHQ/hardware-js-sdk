@@ -1,6 +1,9 @@
+import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
+
 import { Device } from '../src/device/Device';
 import { initCore } from '../src/core';
 import PreInitialize from '../src/api/device/PreInitialize';
+import { DataManager } from '../src/data-manager';
 import { IFRAME } from '../src/events';
 
 import type Core from '../src/core';
@@ -51,5 +54,50 @@ describe('preInitialize', () => {
     } finally {
       core.dispose();
     }
+  });
+
+  it('clears pre-initialized state on Protocol V1 user cancel, external cancel, disconnect, and run failure', async () => {
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native' as never);
+
+    const createV1Device = () => {
+      const device = Device.fromDescriptor({
+        id: 'classic1s-ble-id',
+        path: 'classic1s-ble-id',
+        name: 'K3022',
+      } as any);
+      device.protocolType = 'V1';
+      device.commands = {
+        disposed: false,
+        dispose: jest.fn().mockResolvedValue(undefined),
+        cancel: jest.fn().mockResolvedValue(undefined),
+      } as any;
+      device.deviceConnector = {
+        disconnect: jest.fn().mockResolvedValue(undefined),
+        release: jest.fn().mockResolvedValue(true),
+      } as any;
+      device.markPreInitialized({ passphraseState: 'state-1' });
+      expect(device.isPreInitializedValid(20000)).toBe(true);
+      return device;
+    };
+
+    const userCancelDevice = createV1Device();
+    await userCancelDevice.interruptionFromUser();
+    expect(userCancelDevice.isPreInitializedValid(20000)).toBe(false);
+
+    const outsideCancelDevice = createV1Device();
+    await outsideCancelDevice.interruptionFromOutside();
+    expect(outsideCancelDevice.isPreInitializedValid(20000)).toBe(false);
+
+    const disconnectedDevice = createV1Device();
+    disconnectedDevice.markTransportDisconnected();
+    expect(disconnectedDevice.isPreInitializedValid(20000)).toBe(false);
+
+    const failedRunDevice = createV1Device();
+    await expect(
+      failedRunDevice.run(() =>
+        Promise.reject(ERRORS.TypedError(HardwareErrorCode.BleForceCleanRunPromise))
+      )
+    ).rejects.toMatchObject({ errorCode: HardwareErrorCode.BleForceCleanRunPromise });
+    expect(failedRunDevice.isPreInitializedValid(20000)).toBe(false);
   });
 });
