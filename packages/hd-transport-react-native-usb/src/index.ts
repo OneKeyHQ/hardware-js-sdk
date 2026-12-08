@@ -1457,9 +1457,32 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
         waitIndefinitelyOnTimeout: allowIndefiniteTimeout,
         deadline,
       });
-      return deadline
-        ? this.withProtocolReadTimeout(path, transferIn, Math.max(deadline - Date.now(), 1), 'V1')
-        : transferIn;
+      if (deadline) {
+        return this.withProtocolReadTimeout(
+          path,
+          transferIn,
+          Math.max(deadline - Date.now(), 1),
+          'V1'
+        );
+      }
+      try {
+        return await transferIn;
+      } catch (error) {
+        // Treat V1 read timeouts (initial or continuation) as link-fatal so late
+        // unread packets cannot desynchronize the next call on a retained session.
+        if (this.isUsbTransferTimeout(error)) {
+          try {
+            await this.nativeCancel(path);
+            await this.closeOpenDevice(path);
+          } catch (closeError) {
+            this.Log?.debug?.(
+              '[ReactNativeUsbTransport] close after V1 read timeout failed:',
+              closeError
+            );
+          }
+        }
+        throw error;
+      }
     };
 
     // Only wait across native 30s USB_TIMEOUTs on the initial response packet when Core

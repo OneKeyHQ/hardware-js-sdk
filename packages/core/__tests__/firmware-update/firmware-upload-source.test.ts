@@ -245,6 +245,13 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
     ).resolves.toEqual({ message: 'ok' });
 
     expect(device.acquire).toHaveBeenCalledTimes(1);
+    expect(device.acquire).toHaveBeenCalledWith('V1', { throwOnRunPromiseError: true });
+    expect(typedCall).toHaveBeenCalledWith(
+      'FirmwareUpdateEmmc',
+      'Success',
+      expect.objectContaining({ path: '0:firmware.bin', reboot_on_success: true }),
+      { waitForUserInteraction: true }
+    );
     expect(emmcWrites).toEqual([
       { offset: 0, overwrite: true, append: false, mainId: 'SN_PRO_ORIG' },
       { offset: 0, overwrite: true, append: false, mainId: 'SN_PRO_ORIG-reacquired' },

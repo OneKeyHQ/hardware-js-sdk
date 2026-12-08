@@ -115,7 +115,7 @@ const reconnectOriginalBootloaderUsbDevice = async (
     return false;
   }
   device.updateFromCache(matchedDevices[0]);
-  await device.acquire(expected.protocolType);
+  await device.acquire(expected.protocolType, { throwOnRunPromiseError: true });
   if (device.commands) {
     device.commands.disposed = false;
   }
@@ -264,7 +264,12 @@ export const uploadFirmwareFromSource = async (
     }
 
     const eraseCommand = isFirmware ? 'FirmwareErase' : 'FirmwareErase_ex';
-    const eraseRes = await typedCall(eraseCommand as unknown as any, 'Success', {});
+    const eraseRes = await typedCall(
+      eraseCommand as unknown as any,
+      'Success',
+      {},
+      { waitForUserInteraction: true }
+    );
     if (eraseRes.type !== 'Success') {
       throw ERRORS.TypedError(HardwareErrorCode.RuntimeError, 'erase firmware error');
     }
@@ -276,9 +281,14 @@ export const uploadFirmwareFromSource = async (
       // Classic/Mini bootloaders accept one protobuf payload and do not expose
       // a request-range protocol. Other device families remain fully streamed.
       const payload = await readFirmwareByteSourceFully(source);
-      updateResponse = await typedCall('FirmwareUpload', 'Success', {
-        payload,
-      });
+      updateResponse = await typedCall(
+        'FirmwareUpload',
+        'Success',
+        {
+          payload,
+        },
+        { waitForUserInteraction: true }
+      );
     } catch (error) {
       if (isDeviceDisconnectedError(error)) {
         Log.log('Rebooting device');
@@ -318,7 +328,12 @@ export const uploadFirmwareFromSource = async (
     postProgressTip(device, 'ConfirmOnDevice', postMessage);
     const length = source.size;
 
-    let response = await typedCall('FirmwareErase', ['FirmwareRequest', 'Success'], { length });
+    let response = await typedCall(
+      'FirmwareErase',
+      ['FirmwareRequest', 'Success'],
+      { length },
+      { waitForUserInteraction: true }
+    );
     postProgressTip(device, 'FirmwareEraseSuccess', postMessage);
     while (response.type !== 'Success') {
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -459,10 +474,15 @@ const newTouchUpdateProcess = async (
   // Firmware Update
   let response: TypedResponseMessage<'Success'>;
   try {
-    response = await typedCall('FirmwareUpdateEmmc', 'Success', {
-      path: filePath,
-      reboot_on_success: rebootOnSuccess,
-    });
+    response = await typedCall(
+      'FirmwareUpdateEmmc',
+      'Success',
+      {
+        path: filePath,
+        reboot_on_success: rebootOnSuccess,
+      },
+      { waitForUserInteraction: true }
+    );
   } catch (error) {
     if (isDeviceDisconnectedError(error)) {
       Log.log('Rebooting device');

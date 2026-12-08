@@ -393,10 +393,15 @@ export class FirmwareUpdateBaseMethod<Params> extends BaseMethod<Params> {
     const typedCall = this.device.getCommands().typedCall.bind(this.device.getCommands());
     let updateResponse: TypedResponseMessage<'Success'>;
     try {
-      updateResponse = await typedCall('FirmwareUpdateEmmc', 'Success', {
-        path,
-        reboot_on_success: true,
-      });
+      updateResponse = await typedCall(
+        'FirmwareUpdateEmmc',
+        'Success',
+        {
+          path,
+          reboot_on_success: true,
+        },
+        { waitForUserInteraction: true }
+      );
     } catch (error) {
       if (isDeviceDisconnectedError(error)) {
         Log.log('Rebooting device');

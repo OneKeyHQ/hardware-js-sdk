@@ -1356,16 +1356,26 @@ describe('ReactNativeUsbTransport', () => {
     expect(mockNativeState.lastOut).toHaveLength(1);
 
     // 2. Non-interactive V1 call (e.g. GetFeatures) fails on the first native USB_TIMEOUT
-    // instead of polling indefinitely.
+    // instead of polling indefinitely, and closes the USB link as link-fatal.
     mockNativeState.inQueue = [];
+    mockNativeState.closed = [];
     let nonInteractivePolls = 0;
     mockNativeState.onTransferInStart = () => {
       nonInteractivePolls += 1;
     };
     await expect(transport.call(DEVICE_SERIAL, 'GetFeatures', {})).rejects.toThrow(/timeout/i);
     expect(nonInteractivePolls).toBe(1);
+    expect(mockNativeState.closed).toContain(DEVICE_HANDLE);
 
-    // 3. Multi-packet V1 continuation chunk times out cleanly even on an interactive call.
+    // Re-acquire after link-fatal timeout.
+    mockNativeState.onTransferInStart = undefined;
+    mockNativeState.onTransferOut = () => {
+      mockNativeState.inQueue.push(v1SuccessPacket());
+    };
+    await transport.acquire({ path: DEVICE_SERIAL, expectedProtocol: 'V1' });
+
+    // 3. Multi-packet V1 continuation chunk times out cleanly even on an interactive call
+    // and closes the USB link so late unread packets cannot desync the next call.
     const multiPacketFirst = new Uint8Array(64);
     multiPacketFirst[0] = 0x3f; // '?'
     multiPacketFirst[1] = 0x23; // '#'
@@ -1377,6 +1387,8 @@ describe('ReactNativeUsbTransport', () => {
     multiPacketFirst[7] = 0x00;
     multiPacketFirst[8] = 0x80; // length = 128 bytes (> 1 packet)
 
+    mockNativeState.onTransferOut = undefined;
+    mockNativeState.closed = [];
     mockNativeState.inQueue = [Buffer.from(multiPacketFirst).toString('base64')];
     let continuationPolls = 0;
     mockNativeState.onTransferInStart = () => {
@@ -1386,6 +1398,15 @@ describe('ReactNativeUsbTransport', () => {
       transport.call(DEVICE_SERIAL, 'ButtonAck', {}, { waitForUserInteraction: true })
     ).rejects.toThrow(/timeout/i);
     expect(continuationPolls).toBe(2);
+    expect(mockNativeState.closed).toContain(DEVICE_HANDLE);
+
+    // Re-acquire after link-fatal continuation timeout.
+    mockNativeState.onTransferInStart = undefined;
+    mockNativeState.onTransferOut = () => {
+      mockNativeState.inQueue.push(v1SuccessPacket());
+    };
+    await transport.acquire({ path: DEVICE_SERIAL, expectedProtocol: 'V1' });
+    mockNativeState.onTransferOut = undefined;
 
     // 4. Explicit timeoutMs deadline still expires cleanly.
     mockNativeState.inQueue = [];
