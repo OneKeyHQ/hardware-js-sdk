@@ -1927,4 +1927,176 @@ describe('public device lifecycle events', () => {
   test('keeps PRE_PENDING_CALL_TIMEOUT_MS strictly above USER_CANCEL_ACTION_TIMEOUT_MS', () => {
     expect(PRE_PENDING_CALL_TIMEOUT_MS).toBeGreaterThan(USER_CANCEL_ACTION_TIMEOUT_MS);
   });
+
+  test('suspends default 10s ensureConnected timeout while USB permission prompt is pending', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+      jest.spyOn(DataManager, 'checkAndReloadData').mockResolvedValue(undefined);
+      jest.spyOn(TransportManager, 'configure').mockResolvedValue(undefined);
+
+      const permissionGate = createDeferred<void>();
+      let permissionPending = false;
+      const transportMock = {
+        enumerate: jest.fn(async () => {
+          permissionPending = true;
+          await permissionGate.promise;
+          permissionPending = false;
+          return [
+            { id: 'SN_PERM_USB', path: 'SN_PERM_USB', name: 'OneKey Pro 2', commType: 'usb' },
+          ];
+        }),
+        getPermissionWaitPromise: jest.fn(() =>
+          permissionPending ? permissionGate.promise : undefined
+        ),
+        acquire: jest.fn().mockResolvedValue('SN_PERM_USB'),
+        release: jest.fn().mockResolvedValue(undefined),
+        call: jest.fn(),
+        post: jest.fn(),
+        read: jest.fn(),
+        cancel: jest.fn().mockResolvedValue(undefined),
+        stop: jest.fn().mockResolvedValue(undefined),
+        getProtocolType: jest.fn(() => 'V2'),
+        configured: true,
+      };
+      TransportManager.transport = transportMock as never;
+
+      const initSpy = jest
+        .spyOn(Device.prototype, 'initialize')
+        .mockImplementation(function (this: Device) {
+          this.features = {
+            protocol: 'V2',
+            deviceType: EDeviceType.Pro2,
+            firmwareType: 'universal',
+            serialNo: 'SN_PERM_USB',
+            mode: 'normal',
+            initialized: true,
+          } as never;
+          return Promise.resolve();
+        });
+      const getStateRunSpy = jest
+        .spyOn(GetDeviceState.prototype, 'run')
+        .mockResolvedValue({ mode: 'normal' } as never);
+
+      core = initCore();
+      initConnector();
+
+      // Default public-call settings (no timeout override -> 10s default)
+      const callPromise = core.handleMessage({
+        id: 704,
+        event: IFRAME.CALL,
+        type: IFRAME.CALL,
+        payload: {
+          method: 'getDeviceState',
+          connectId: 'SN_PERM_USB',
+          retryCount: 0,
+        },
+      } as CoreMessage);
+
+      // Advance past the 10s default connection deadline while permission dialog is still open
+      await jest.advanceTimersByTimeAsync(12000);
+      expect(transportMock.getPermissionWaitPromise).toHaveBeenCalled();
+
+      // User grants permission at 12s -> call completes successfully
+      permissionGate.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+
+      await expect(callPromise).resolves.toMatchObject({ success: true });
+      initSpy.mockRestore();
+      getStateRunSpy.mockRestore();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test.each(['react-native-usb', 'react-native-combined'] as const)(
+    'searchDevices does not re-acquire an active %s endpoint while a signing/device call is in flight',
+    async env => {
+      jest.spyOn(DataManager, 'getSettings').mockReturnValue(env as never);
+      jest.spyOn(DataManager, 'checkAndReloadData').mockResolvedValue(undefined);
+      jest.spyOn(TransportManager, 'configure').mockResolvedValue(undefined);
+      jest.spyOn(TransportManager, 'ensureInitialized').mockResolvedValue(undefined);
+      DataManager.setActiveCommType('usb');
+
+      const descriptor = {
+        id: 'SN_ACTIVE_USB',
+        path: 'SN_ACTIVE_USB',
+        name: 'OneKey Pro 2',
+        commType: 'usb' as const,
+      };
+      const transportMock = {
+        enumerate: jest.fn().mockResolvedValue([descriptor]),
+        acquire: jest.fn().mockResolvedValue('SN_ACTIVE_USB'),
+        release: jest.fn().mockResolvedValue(undefined),
+        call: jest.fn(),
+        post: jest.fn(),
+        read: jest.fn(),
+        cancel: jest.fn().mockResolvedValue(undefined),
+        stop: jest.fn().mockResolvedValue(undefined),
+        getProtocolType: jest.fn(() => 'V2'),
+        configured: true,
+      };
+      TransportManager.transport = transportMock as never;
+
+      const initSpy = jest
+        .spyOn(Device.prototype, 'initialize')
+        .mockImplementation(function (this: Device) {
+          this.features = {
+            protocol: 'V2',
+            deviceType: EDeviceType.Pro2,
+            firmwareType: 'universal',
+            serialNo: 'SN_ACTIVE_USB',
+            mode: 'normal',
+            initialized: true,
+          } as never;
+          return Promise.resolve();
+        });
+      const runStarted = createDeferred<void>();
+      const runGate = createDeferred<{ mode: string }>();
+      const getStateRunSpy = jest.spyOn(GetDeviceState.prototype, 'run').mockImplementation(() => {
+        runStarted.resolve();
+        return runGate.promise as never;
+      });
+
+      core = initCore();
+      initConnector();
+
+      const activeCall = core.handleMessage({
+        id: 705,
+        event: IFRAME.CALL,
+        type: IFRAME.CALL,
+        payload: {
+          method: 'getDeviceState',
+          connectId: 'SN_ACTIVE_USB',
+          retryCount: 0,
+        },
+      } as CoreMessage);
+
+      await runStarted.promise;
+      const acquireCountBeforeSearch = transportMock.acquire.mock.calls.length;
+
+      // Trigger searchDevices while the active USB call is waiting on confirmation
+      const searchResult = await core.handleMessage({
+        id: 706,
+        event: IFRAME.CALL,
+        type: IFRAME.CALL,
+        payload: {
+          method: 'searchDevices',
+        },
+      } as CoreMessage);
+
+      expect(searchResult).toMatchObject({
+        success: true,
+        payload: [expect.objectContaining({ connectId: 'SN_ACTIVE_USB' })],
+      });
+      // Must NOT re-acquire or disrupt the active USB endpoint
+      expect(transportMock.acquire).toHaveBeenCalledTimes(acquireCountBeforeSearch);
+
+      runGate.resolve({ mode: 'normal' });
+      await expect(activeCall).resolves.toMatchObject({ success: true });
+
+      initSpy.mockRestore();
+      getStateRunSpy.mockRestore();
+    }
+  );
 });

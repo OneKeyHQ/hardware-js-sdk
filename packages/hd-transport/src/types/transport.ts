@@ -157,6 +157,11 @@ export type Transport = {
   read(session: string): Promise<MessageFromOneKey>;
   cancel(session?: string): Promise<void>;
 
+  // Optional: returns a promise that settles when an in-flight user permission
+  // prompt (e.g. Android USB Host permission dialog) finishes, so Core's
+  // connection timeout can budget the user prompt separately from probing.
+  getPermissionWaitPromise?: () => Promise<void> | undefined;
+
   // reset the session of the transport
   // used to reset the session of the transport when the session is not valid
   disconnect?: (session: string) => Promise<void>;

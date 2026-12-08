@@ -217,9 +217,13 @@ export const callAPI = async (context: CoreContext, message: CoreMessage) => {
     updateMethodRequestContext(method, { status: 'running' });
     try {
       const env = DataManager.getSettings('env');
+      const isUsbDiscoveryProtected =
+        DataManager.isBrowserWebUsb(env) ||
+        DataManager.isDesktopWebUsb(env) ||
+        env === 'react-native-usb' ||
+        env === 'react-native-combined';
       const response =
-        method.name === 'searchDevices' &&
-        (DataManager.isBrowserWebUsb(env) || DataManager.isDesktopWebUsb(env))
+        method.name === 'searchDevices' && isUsbDiscoveryProtected
           ? await context.methodSynchronize(() => method.run(), 'webusb-discovery')
           : await method.run();
       if (!context.isActive()) {
@@ -446,9 +450,14 @@ const onCallDevice = async (
     const env = DataManager.getSettings('env');
     const connect = () =>
       ensureConnected(context, method, connectId, pollingId, method.abortSignal);
+    const isUsbConnect =
+      DataManager.isBrowserWebUsb(env) ||
+      DataManager.isDesktopWebUsb(env) ||
+      env === 'react-native-usb' ||
+      (env === 'react-native-combined' && !DataManager.isBleConnect(env));
     // Discovery may acquire USB endpoints. Finish it before initializing a public
     // request; once registered, that request makes discovery use cached state only.
-    if (DataManager.isBrowserWebUsb(env) || DataManager.isDesktopWebUsb(env)) {
+    if (isUsbConnect) {
       // Synchronization can keep the connect action queued after the caller is
       // cancelled. Observe that promise so a late device-not-found error does
       // not become an unhandled rejection.
@@ -1315,12 +1324,28 @@ const ensureConnected = async (
         return;
       }
 
+      let pollSettled = false;
+      const clearPollTimer = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
       // 单次连接确保不超时
-      if (timer) {
-        clearTimeout(timer);
-      }
+      clearPollTimer();
       const pollAbortController = new AbortController();
-      const onParentAbort = () => pollAbortController.abort();
+      const cleanupPollAbort = () => {
+        abortSignal?.removeEventListener('abort', onParentAbort);
+      };
+      const onParentAbort = () => {
+        pollAbortController.abort();
+        if (!pollSettled) {
+          pollSettled = true;
+          clearPollTimer();
+          cleanupPollAbort();
+          reject(ERRORS.TypedError(HardwareErrorCode.CallQueueActionCancelled));
+        }
+      };
       if (abortSignal) {
         if (abortSignal.aborted) {
           pollAbortController.abort();
@@ -1328,16 +1353,49 @@ const ensureConnected = async (
           abortSignal.addEventListener('abort', onParentAbort, { once: true });
         }
       }
-      const cleanupPollAbort = () => {
-        abortSignal?.removeEventListener('abort', onParentAbort);
-      };
       let timedOut = false;
-      timer = setTimeout(() => {
-        timedOut = true;
-        pollAbortController.abort();
-        cleanupPollAbort();
-        reject(ERRORS.TypedError(HardwareErrorCode.PollingTimeout));
-      }, TIME_OUT);
+      const armPollTimeout = () => {
+        clearPollTimer();
+        timer = setTimeout(() => {
+          timer = null;
+          if (pollSettled || timedOut || abort()) {
+            return;
+          }
+          // If the transport is awaiting a bounded system permission prompt
+          // (e.g. Android USB Host dialog), suspend the connection timeout until
+          // the prompt settles, then budget TIME_OUT for probing/initialization.
+          const permissionWait = TransportManager.transport?.getPermissionWaitPromise?.();
+          if (permissionWait) {
+            permissionWait.then(
+              () => {
+                if (pollSettled || timedOut || abort()) {
+                  return;
+                }
+                if (!pollingManager.isActive(connectId, pollingId)) {
+                  pollSettled = true;
+                  cleanupPollAbort();
+                  reject(ERRORS.TypedError(HardwareErrorCode.PollingStop));
+                  return;
+                }
+                armPollTimeout();
+              },
+              () => {
+                if (pollSettled || timedOut || abort()) {
+                  return;
+                }
+                armPollTimeout();
+              }
+            );
+            return;
+          }
+          timedOut = true;
+          pollSettled = true;
+          pollAbortController.abort();
+          cleanupPollAbort();
+          reject(ERRORS.TypedError(HardwareErrorCode.PollingTimeout));
+        }, TIME_OUT);
+      };
+      armPollTimeout();
 
       tryCount += 1;
       Log.debug('EnsureConnected function try count: ', tryCount, ' poll interval time: ', time);
@@ -1347,7 +1405,7 @@ const ensureConnected = async (
       } catch (error) {
         lastInitializeError = error;
         Log.debug('device list error: ', error);
-        if (timedOut) {
+        if (timedOut || pollSettled) {
           return;
         }
         if (
@@ -1360,9 +1418,8 @@ const ensureConnected = async (
             HardwareErrorCode.TransportProtocolMismatch,
           ].includes(error.errorCode)
         ) {
-          if (timer) {
-            clearTimeout(timer);
-          }
+          pollSettled = true;
+          clearPollTimer();
           cleanupPollAbort();
           _deviceList = undefined;
           reject(error);
@@ -1376,9 +1433,11 @@ const ensureConnected = async (
         cleanupPollAbort();
       }
 
-      if (timedOut || abort()) {
+      if (timedOut || pollSettled || abort()) {
         return;
       }
+      pollSettled = true;
+      clearPollTimer();
 
       const env = DataManager.getSettings('env');
       let device: Device | undefined;
