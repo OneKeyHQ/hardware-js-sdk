@@ -151,9 +151,24 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
   const createProBootloaderDevice = (
     typedCall: jest.Mock,
     serialNo = 'SN_PRO_ORIG',
-    path = 'SN_PRO_ORIG'
+    path = 'SN_PRO_ORIG',
+    rawTransportCall?: jest.Mock
   ) => {
     const commands = { typedCall, mainId: path, disposed: false };
+    const transportCall =
+      rawTransportCall ??
+      jest.fn(() =>
+        Promise.resolve({
+          type: 'Features',
+          message: {
+            bootloader_mode: true,
+            onekey_serial_no: serialNo,
+            device_id: 'DEV_ORIG',
+          },
+        })
+      );
+    const connectorAcquire = jest.fn(async (acquirePath: string) => `${acquirePath}-reacquired`);
+    const connectorRelease = jest.fn().mockResolvedValue(undefined);
     const device = {
       features: {
         bootloader_mode: true,
@@ -168,6 +183,8 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
         protocolType: 'V1' as const,
       },
       mainId: path,
+      keepSession: true,
+      deviceAcquired: true,
       commands,
       emit: jest.fn(),
       getCurrentDeviceType: () => EDeviceType.Pro,
@@ -188,6 +205,11 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
         enumerate: jest.fn().mockResolvedValue({
           descriptors: [{ id: path, path, commType: 'usb', protocolType: 'V1' }],
         }),
+        acquire: connectorAcquire,
+        release: connectorRelease,
+        transport: {
+          call: transportCall,
+        },
       },
     };
     return device as unknown as Device & {
@@ -196,6 +218,12 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       updateFromCache: jest.Mock;
       updateDescriptor: jest.Mock;
       commands: { mainId: string; disposed: boolean };
+      deviceConnector: {
+        enumerate: jest.Mock;
+        acquire: jest.Mock;
+        release: jest.Mock;
+        transport: { call: jest.Mock };
+      };
     };
   };
 
@@ -214,16 +242,6 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       [];
     let failFirstWrite = true;
     const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
-      if (method === 'GetFeatures') {
-        return Promise.resolve({
-          type: 'Features',
-          message: {
-            bootloader_mode: true,
-            onekey_serial_no: 'SN_PRO_ORIG',
-            device_id: 'DEV_ORIG',
-          },
-        });
-      }
       if (method === 'EmmcFileWrite') {
         emmcWrites.push({
           offset: params.file.offset,
@@ -254,9 +272,14 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
     ).resolves.toEqual({ message: 'ok' });
 
-    expect(device.acquire).toHaveBeenCalledTimes(1);
-    expect(device.acquire).toHaveBeenCalledWith('V1', { throwOnRunPromiseError: true });
-    expect(typedCall).toHaveBeenCalledWith('GetFeatures', 'Features', {}, { timeoutMs: 5000 });
+    expect(device.deviceConnector.acquire).toHaveBeenCalledTimes(1);
+    expect(device.deviceConnector.transport.call).toHaveBeenCalledWith(
+      'SN_PRO_ORIG-reacquired',
+      'GetFeatures',
+      {},
+      { timeoutMs: 5000 }
+    );
+    expect(typedCall).not.toHaveBeenCalledWith('GetFeatures', expect.anything(), expect.anything());
     expect(typedCall).toHaveBeenCalledWith(
       'FirmwareUpdateEmmc',
       'Success',
@@ -283,16 +306,6 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
     const emmcWrites: Array<{ offset: number; overwrite: boolean; append: boolean }> = [];
     let failFirstAppend = true;
     const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
-      if (method === 'GetFeatures') {
-        return Promise.resolve({
-          type: 'Features',
-          message: {
-            bootloader_mode: true,
-            onekey_serial_no: 'SN_PRO_ORIG',
-            device_id: 'DEV_ORIG',
-          },
-        });
-      }
       if (method === 'EmmcFileWrite') {
         emmcWrites.push({
           offset: params.file.offset,
@@ -322,7 +335,7 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
     ).resolves.toEqual({ message: 'ok' });
 
-    expect(device.acquire).toHaveBeenCalledTimes(1);
+    expect(device.deviceConnector.acquire).toHaveBeenCalledTimes(1);
     expect(emmcWrites).toEqual([
       { offset: 0, overwrite: true, append: false },
       { offset: chunkSize, overwrite: false, append: true },
@@ -332,7 +345,7 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
     ]);
   });
 
-  it('refuses to adopt a different bootloader device when live GetFeatures serial number does not match', async () => {
+  it('closes and rejects a different bootloader or PIN-prompting peripheral outside device commands even with keepSession=true', async () => {
     jest.spyOn(utils, 'wait').mockResolvedValue(undefined);
     jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
 
@@ -343,27 +356,27 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       close: jest.fn(() => Promise.resolve()),
     };
 
-    const typedCall = jest.fn((method: string) => {
-      if (method === 'GetFeatures') {
-        return Promise.resolve({
-          type: 'Features',
-          message: {
-            bootloader_mode: true,
-            onekey_serial_no: 'SN_PRO_OTHER',
-            device_id: 'DEV_OTHER',
-          },
-        });
-      }
-      return Promise.reject(ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer failed'));
+    const typedCall = jest.fn(() =>
+      Promise.reject(ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer failed'))
+    );
+    // Simulate an adversarial peripheral responding with PinMatrixRequest to raw GetFeatures.
+    const rawTransportCall = jest.fn().mockResolvedValue({
+      type: 'PinMatrixRequest',
+      message: { type: 1 },
     });
 
-    const device = createProBootloaderDevice(typedCall, 'SN_PRO_ORIG', 'SN_PRO_ORIG');
+    const device = createProBootloaderDevice(typedCall, 'SN_PRO_ORIG', 'SN_PRO_ORIG', rawTransportCall);
 
     await expect(
       uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
     ).rejects.toMatchObject({ errorCode: HardwareErrorCode.EmmcFileWriteFirmwareError });
 
-    expect(device.release).toHaveBeenCalled();
+    // Candidate was probed via raw transport, never adopted into device.commands, and closed directly.
+    expect(device.deviceConnector.release).toHaveBeenCalledWith('SN_PRO_ORIG-reacquired', true, false);
+    expect(device.updateDescriptor).not.toHaveBeenCalled();
+    expect(device.commands.mainId).toBe('SN_PRO_ORIG');
+    // Aborts staging immediately on identity mismatch without retrying.
+    expect(typedCall).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed when a swapped bootloader shares a synthesized or placeholder path with a new native handle', async () => {
@@ -385,7 +398,7 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
     const device = createProBootloaderDevice(typedCall, '', synthesizedPath);
     device.getCurrentDeviceId = () => '';
     (device.originalDescriptor as { device?: unknown }).device = '/dev/bus/usb/001/002';
-    (device.deviceConnector!.enumerate as jest.Mock).mockResolvedValue({
+    (device.deviceConnector.enumerate as jest.Mock).mockResolvedValue({
       descriptors: [
         {
           id: synthesizedPath,
@@ -401,7 +414,7 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
     ).rejects.toMatchObject({ errorCode: HardwareErrorCode.EmmcFileWriteFirmwareError });
 
-    expect(device.acquire).not.toHaveBeenCalled();
+    expect(device.deviceConnector.acquire).not.toHaveBeenCalled();
   });
 
   it('matches live bootloader features reporting legacy onekey_serial and replugged handle among multiple USB devices', async () => {
@@ -417,16 +430,6 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
 
     let failFirstWrite = true;
     const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
-      if (method === 'GetFeatures') {
-        return Promise.resolve({
-          type: 'Features',
-          message: {
-            bootloader_mode: true,
-            // Legacy V1 field only (no onekey_serial_no / serial_no)
-            onekey_serial: 'SN_LEGACY_V1',
-          },
-        });
-      }
       if (method === 'EmmcFileWrite') {
         if (failFirstWrite) {
           failFirstWrite = false;
@@ -444,11 +447,19 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       }
       return Promise.reject(new Error(`Unexpected call: ${method}`));
     });
+    const rawTransportCall = jest.fn().mockResolvedValue({
+      type: 'Features',
+      message: {
+        bootloader_mode: true,
+        // Legacy V1 field only (no onekey_serial_no / serial_no)
+        onekey_serial: 'SN_LEGACY_V1',
+      },
+    });
 
-    const device = createProBootloaderDevice(typedCall, 'SN_LEGACY_V1', 'SN_LEGACY_V1');
+    const device = createProBootloaderDevice(typedCall, 'SN_LEGACY_V1', 'SN_LEGACY_V1', rawTransportCall);
     (device.originalDescriptor as { device?: unknown }).device = '/dev/bus/usb/001/002';
     // Replugged original device gets a new native handle (/001/004) while another device (/001/005) is also online.
-    (device.deviceConnector!.enumerate as jest.Mock).mockResolvedValue({
+    (device.deviceConnector.enumerate as jest.Mock).mockResolvedValue({
       descriptors: [
         {
           id: 'SN_OTHER_ONLINE',
@@ -471,11 +482,16 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
     ).resolves.toEqual({ message: 'ok' });
 
-    expect(device.acquire).toHaveBeenCalledTimes(1);
-    expect(typedCall).toHaveBeenCalledWith('GetFeatures', 'Features', {}, { timeoutMs: 5000 });
+    expect(device.deviceConnector.acquire).toHaveBeenCalledTimes(1);
+    expect(rawTransportCall).toHaveBeenCalledWith(
+      'SN_LEGACY_V1-reacquired',
+      'GetFeatures',
+      {},
+      { timeoutMs: 5000 }
+    );
   });
 
-  it('keeps retrying reconnect after a failed GetFeatures probe releases and disposes commands', async () => {
+  it('keeps retrying reconnect after a transient GetFeatures probe timeout closes the candidate session', async () => {
     jest.spyOn(utils, 'wait').mockResolvedValue(undefined);
     jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
 
@@ -488,27 +504,22 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
 
     let failFirstWrite = true;
     let probeAttempts = 0;
-    const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
-      if (device.commands.disposed) {
+    const rawTransportCall = jest.fn(() => {
+      probeAttempts += 1;
+      if (probeAttempts === 1) {
         return Promise.reject(
-          ERRORS.TypedError(HardwareErrorCode.RuntimeError, 'typedCall: DeviceCommands already disposed')
+          ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer timeout')
         );
       }
-      if (method === 'GetFeatures') {
-        probeAttempts += 1;
-        if (probeAttempts === 1) {
-          return Promise.reject(
-            ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer timeout')
-          );
-        }
-        return Promise.resolve({
-          type: 'Features',
-          message: {
-            bootloader_mode: true,
-            onekey_serial_no: 'SN_PRO_ORIG',
-          },
-        });
-      }
+      return Promise.resolve({
+        type: 'Features',
+        message: {
+          bootloader_mode: true,
+          onekey_serial_no: 'SN_PRO_ORIG',
+        },
+      });
+    });
+    const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
       if (method === 'EmmcFileWrite') {
         if (failFirstWrite) {
           failFirstWrite = false;
@@ -527,16 +538,14 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
       return Promise.reject(new Error(`Unexpected call: ${method}`));
     });
 
-    const device = createProBootloaderDevice(typedCall);
-    device.release.mockImplementation(async () => {
-      device.commands.disposed = true;
-    });
+    const device = createProBootloaderDevice(typedCall, 'SN_PRO_ORIG', 'SN_PRO_ORIG', rawTransportCall);
 
     await expect(
       uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
     ).resolves.toEqual({ message: 'ok' });
 
     expect(probeAttempts).toBe(2);
-    expect(device.acquire).toHaveBeenCalledTimes(2);
+    expect(device.deviceConnector.acquire).toHaveBeenCalledTimes(2);
+    expect(device.deviceConnector.release).toHaveBeenCalledWith('SN_PRO_ORIG-reacquired', true, false);
   });
 });

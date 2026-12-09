@@ -12,6 +12,7 @@ import { DEVICE, UI_REQUEST, createUiMessage } from '../../events';
 import { DeviceModelToTypes } from '../../types';
 import { bytesToHex } from '../helpers/hexUtils';
 import { DataManager } from '../../data-manager';
+import TransportManager from '../../data-manager/TransportManager';
 import { isBleCommType } from '../../data-manager/activeCommType';
 import { DevicePool } from '../../device/DevicePool';
 import { buildProtocolV1FeaturesPayload } from '../../deviceProfile';
@@ -121,11 +122,18 @@ const isUsbLinkFailureError = (error: unknown): boolean => {
   );
 };
 
+type BootloaderReconnectResult = 'reconnected' | 'not-found' | 'identity-mismatch';
+
 const reconnectOriginalBootloaderUsbDevice = async (
   device: Device,
   expected: OriginalUsbIdentity
-): Promise<boolean> => {
-  const deviceDiff = await device.deviceConnector?.enumerate();
+): Promise<BootloaderReconnectResult> => {
+  const connector = device.deviceConnector;
+  const transport = connector?.transport ?? TransportManager.getTransport();
+  if (!connector || !transport) {
+    return 'not-found';
+  }
+  const deviceDiff = await connector.enumerate();
   const devicesDescriptor = deviceDiff?.descriptors ?? [];
   // Require an unambiguous candidate descriptor (never guess across multiple peripherals
   // without a unique verified match). Prefer the same native handle first, then fall back
@@ -147,7 +155,7 @@ const reconnectOriginalBootloaderUsbDevice = async (
     }
   }
   if (candidateDescriptors.length !== 1) {
-    return false;
+    return 'not-found';
   }
   const [descriptor] = candidateDescriptors;
   const candidateHandle = (descriptor as { device?: unknown }).device;
@@ -156,35 +164,53 @@ const reconnectOriginalBootloaderUsbDevice = async (
     !expected.deviceId &&
     (expected.usbHandle === undefined || candidateHandle !== expected.usbHandle)
   ) {
-    return false;
+    return 'identity-mismatch';
   }
 
-  // Acquire the candidate and verify its LIVE bootloader identity via non-interactive
-  // GetFeatures on the exact session that will receive subsequent writes (no cached
-  // DevicePool features and no TOCTOU gap between probe and write sessions).
-  const previousDescriptor = device.originalDescriptor;
-  device.updateDescriptor?.(descriptor, true);
-  try {
-    await device.acquire(expected.protocolType, { throwOnRunPromiseError: true });
-    if (device.commands) {
-      device.commands.disposed = false;
-    }
-    device.getCommands().mainId = device.mainId ?? '';
+  // Acquire and probe the candidate OUTSIDE device's active command session using the
+  // raw transport GetFeatures call (never DeviceCommands.typedCall, which handles
+  // PinMatrixRequest / PassphraseRequest). Only adopt the session after live identity
+  // verification passes; on mismatch, close the candidate directly (bypassing keepSession).
+  const acquired = await connector.acquire(
+    descriptor.path,
+    null,
+    undefined,
+    expected.protocolType,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    descriptor.commType
+  );
+  const session = typeof acquired === 'string' ? acquired : undefined;
+  if (!session) {
+    return 'not-found';
+  }
 
-    const typedCall = device.getCommands().typedCall.bind(device.getCommands());
-    const liveFeaturesRes = await typedCall('GetFeatures', 'Features', {}, { timeoutMs: 5000 });
-    const liveFeatures = liveFeaturesRes?.message as Record<string, unknown> | undefined;
+  try {
+    const response = await transport.call(session, 'GetFeatures', {}, { timeoutMs: 5000 });
+    const liveFeatures =
+      response?.type === 'Features'
+        ? (response.message as Record<string, unknown> | undefined)
+        : undefined;
     if (!matchesLiveBootloaderIdentity(expected, liveFeatures, candidateHandle)) {
-      await device.release?.().catch(() => undefined);
-      device.updateDescriptor?.(previousDescriptor, true);
-      return false;
+      await connector.release(session, true, false).catch(() => undefined);
+      return 'identity-mismatch';
     }
-    return true;
   } catch (error) {
-    await device.release?.().catch(() => undefined);
-    device.updateDescriptor?.(previousDescriptor, true);
+    await connector.release(session, true, false).catch(() => undefined);
     throw error;
   }
+
+  // Adopt the exact verified session onto device (zero TOCTOU gap between probe and writes).
+  device.updateDescriptor?.({ ...descriptor, session } as never, true);
+  device.mainId = session;
+  (device as { deviceAcquired?: boolean }).deviceAcquired = true;
+  if (device.commands) {
+    device.commands.disposed = false;
+  }
+  device.getCommands().mainId = session;
+  return 'reconnected';
 };
 
 const Log = getLogger(LoggerNames.Method);
@@ -661,8 +687,17 @@ const emmcFileWriteWithRetry = async (
   while (retryCount > 0) {
     try {
       if (needsUsbReconnect) {
-        const reconnected = await reconnectOriginalBootloaderUsbDevice(device, originalIdentity);
-        if (!reconnected) {
+        const reconnectResult = await reconnectOriginalBootloaderUsbDevice(
+          device,
+          originalIdentity
+        );
+        if (reconnectResult === 'identity-mismatch') {
+          throw ERRORS.TypedError(
+            HardwareErrorCode.EmmcFileWriteFirmwareError,
+            'Bootloader identity verification failed during USB recovery'
+          );
+        }
+        if (reconnectResult !== 'reconnected') {
           throw ERRORS.TypedError(
             HardwareErrorCode.DeviceNotFound,
             'Original bootloader device not ready for reconnect'
@@ -682,7 +717,8 @@ const emmcFileWriteWithRetry = async (
       Log.error(`emmcWrite error: `, error);
       if (
         error?.errorCode === HardwareErrorCode.DeviceInterruptedFromOutside ||
-        error?.errorCode === HardwareErrorCode.DeviceInterruptedFromUser
+        error?.errorCode === HardwareErrorCode.DeviceInterruptedFromUser ||
+        error?.message === 'Bootloader identity verification failed during USB recovery'
       ) {
         throw error;
       }
@@ -710,13 +746,19 @@ const emmcFileWriteWithRetry = async (
         Boolean(device.commands?.disposed)
       ) {
         needsUsbReconnect = true;
-        let reconnected = false;
+        let reconnectResult: BootloaderReconnectResult = 'not-found';
         try {
-          reconnected = await reconnectOriginalBootloaderUsbDevice(device, originalIdentity);
+          reconnectResult = await reconnectOriginalBootloaderUsbDevice(device, originalIdentity);
         } catch (reconnectError) {
           Log.error('emmcWrite USB reconnect failed: ', reconnectError);
         }
-        if (reconnected) {
+        if (reconnectResult === 'identity-mismatch') {
+          throw ERRORS.TypedError(
+            HardwareErrorCode.EmmcFileWriteFirmwareError,
+            'Bootloader identity verification failed during USB recovery'
+          );
+        }
+        if (reconnectResult === 'reconnected') {
           needsUsbReconnect = false;
           // Only offset=0 with overwrite=true is idempotent in place; if a link failure
           // occurred on an append chunk (offset > 0), restart staging from offset 0 once
