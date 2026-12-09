@@ -657,11 +657,28 @@ const emmcFileWriteWithRetry = async (
 
   const originalIdentity = getOriginalUsbIdentity(device);
   let retryCount = 10;
+  let needsUsbReconnect = false;
   while (retryCount > 0) {
     try {
+      if (needsUsbReconnect) {
+        const reconnected = await reconnectOriginalBootloaderUsbDevice(device, originalIdentity);
+        if (!reconnected) {
+          throw ERRORS.TypedError(
+            HardwareErrorCode.DeviceNotFound,
+            'Original bootloader device not ready for reconnect'
+          );
+        }
+        needsUsbReconnect = false;
+        if (!(offset === 0 && overwrite)) {
+          throw new EmmcRestartStagingError();
+        }
+      }
       const result = await writeFunc();
       return result;
     } catch (error) {
+      if (error instanceof EmmcRestartStagingError) {
+        throw error;
+      }
       Log.error(`emmcWrite error: `, error);
       if (
         error?.errorCode === HardwareErrorCode.DeviceInterruptedFromOutside ||
@@ -687,18 +704,26 @@ const emmcFileWriteWithRetry = async (
           device.originalDescriptor.protocolType
         );
         await device.initialize();
-      } else if (isUsbLinkFailureError(error)) {
+      } else if (
+        needsUsbReconnect ||
+        isUsbLinkFailureError(error) ||
+        Boolean(device.commands?.disposed)
+      ) {
+        needsUsbReconnect = true;
         let reconnected = false;
         try {
           reconnected = await reconnectOriginalBootloaderUsbDevice(device, originalIdentity);
         } catch (reconnectError) {
           Log.error('emmcWrite USB reconnect failed: ', reconnectError);
         }
-        // Only offset=0 with overwrite=true is idempotent in place; if a link failure
-        // occurred on an append chunk (offset > 0), restart staging from offset 0 once
-        // the original bootloader device has been re-acquired.
-        if (reconnected && !(offset === 0 && overwrite)) {
-          throw new EmmcRestartStagingError();
+        if (reconnected) {
+          needsUsbReconnect = false;
+          // Only offset=0 with overwrite=true is idempotent in place; if a link failure
+          // occurred on an append chunk (offset > 0), restart staging from offset 0 once
+          // the original bootloader device has been re-acquired.
+          if (!(offset === 0 && overwrite)) {
+            throw new EmmcRestartStagingError();
+          }
         }
       }
       await wait(3000);

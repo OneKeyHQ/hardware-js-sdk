@@ -474,4 +474,69 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
     expect(device.acquire).toHaveBeenCalledTimes(1);
     expect(typedCall).toHaveBeenCalledWith('GetFeatures', 'Features', {}, { timeoutMs: 5000 });
   });
+
+  it('keeps retrying reconnect after a failed GetFeatures probe releases and disposes commands', async () => {
+    jest.spyOn(utils, 'wait').mockResolvedValue(undefined);
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+
+    const chunkSize = 128 * 1024;
+    const source: FirmwareByteSource = {
+      size: chunkSize,
+      readAt: jest.fn((_offset: number, length: number) => Promise.resolve(new ArrayBuffer(length))),
+      close: jest.fn(() => Promise.resolve()),
+    };
+
+    let failFirstWrite = true;
+    let probeAttempts = 0;
+    const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
+      if (device.commands.disposed) {
+        return Promise.reject(
+          ERRORS.TypedError(HardwareErrorCode.RuntimeError, 'typedCall: DeviceCommands already disposed')
+        );
+      }
+      if (method === 'GetFeatures') {
+        probeAttempts += 1;
+        if (probeAttempts === 1) {
+          return Promise.reject(
+            ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer timeout')
+          );
+        }
+        return Promise.resolve({
+          type: 'Features',
+          message: {
+            bootloader_mode: true,
+            onekey_serial_no: 'SN_PRO_ORIG',
+          },
+        });
+      }
+      if (method === 'EmmcFileWrite') {
+        if (failFirstWrite) {
+          failFirstWrite = false;
+          return Promise.reject(
+            ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer failed')
+          );
+        }
+        return Promise.resolve({
+          type: 'EmmcFile',
+          message: { processed_byte: params.file.len },
+        });
+      }
+      if (method === 'FirmwareUpdateEmmc') {
+        return Promise.resolve({ type: 'Success', message: { message: 'ok' } });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${method}`));
+    });
+
+    const device = createProBootloaderDevice(typedCall);
+    device.release.mockImplementation(async () => {
+      device.commands.disposed = true;
+    });
+
+    await expect(
+      uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
+    ).resolves.toEqual({ message: 'ok' });
+
+    expect(probeAttempts).toBe(2);
+    expect(device.acquire).toHaveBeenCalledTimes(2);
+  });
 });

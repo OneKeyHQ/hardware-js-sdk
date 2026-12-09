@@ -736,8 +736,13 @@ export default class ReactNativeUsbTransport extends ProtocolV2UsbTransportBase<
     const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
+    let cleanedUp = false;
 
     const cleanup = () => {
+      if (cleanedUp) {
+        return;
+      }
+      cleanedUp = true;
       this.permissionWaitTotalMs += Math.max(0, Date.now() - startedAt);
       if (timer !== undefined) {
         clearTimeout(timer);

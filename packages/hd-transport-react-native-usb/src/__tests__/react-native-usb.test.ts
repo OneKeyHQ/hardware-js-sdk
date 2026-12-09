@@ -1461,4 +1461,29 @@ describe('ReactNativeUsbTransport', () => {
       errorCode: HardwareErrorCode.NetworkError,
     });
   });
+
+  test('getPermissionWaitTimeMs records each permission prompt duration exactly once', async () => {
+    jest.useFakeTimers();
+    try {
+      mockNativeState.permission = new Map([[DEVICE_HANDLE, false]]);
+      let resolvePrompt: ((granted: boolean) => void) | undefined;
+      mockNativeState.onRequestPermission = () =>
+        new Promise<boolean>(resolve => {
+          resolvePrompt = resolve;
+        });
+
+      const transport = createTransport({ permissionRequestTimeoutMs: 10000 });
+      expect(transport.getPermissionWaitTimeMs()).toBe(0);
+
+      const enumPromise = transport.enumerate();
+      await jest.advanceTimersByTimeAsync(3000);
+      mockNativeState.permission.set(DEVICE_HANDLE, true);
+      resolvePrompt?.(true);
+      await enumPromise;
+
+      expect(transport.getPermissionWaitTimeMs()).toBe(3000);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

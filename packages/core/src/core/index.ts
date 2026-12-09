@@ -991,6 +991,12 @@ function initDevice(method: BaseMethod) {
     if (DataManager.isBrowserWebUsb(env)) {
       throw ERRORS.TypedError(HardwareErrorCode.WebDeviceNotFoundOrNeedsPermission);
     }
+    if (
+      !DataManager.isBleConnect(env) &&
+      TransportManager.transport?.hasDeniedUsbPermission?.()
+    ) {
+      throw ERRORS.TypedError(HardwareErrorCode.WebUsbDeviceAccessError, 'USB permission denied');
+    }
     throw ERRORS.TypedError(HardwareErrorCode.DeviceNotFound);
   }
 
@@ -1501,15 +1507,6 @@ const ensureConnected = async (
             await connectDeviceForBle(method, device, abortSignal);
           }
           resolve(device);
-          return;
-        }
-        if (
-          !DataManager.isBleConnect(env) &&
-          TransportManager.transport?.hasDeniedUsbPermission?.()
-        ) {
-          reject(
-            ERRORS.TypedError(HardwareErrorCode.WebUsbDeviceAccessError, 'USB permission denied')
-          );
           return;
         }
       } catch (error) {
