@@ -403,4 +403,75 @@ describe('uploadFirmwareFromSource eMMC USB link recovery', () => {
 
     expect(device.acquire).not.toHaveBeenCalled();
   });
+
+  it('matches live bootloader features reporting legacy onekey_serial and replugged handle among multiple USB devices', async () => {
+    jest.spyOn(utils, 'wait').mockResolvedValue(undefined);
+    jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native-usb' as never);
+
+    const chunkSize = 128 * 1024;
+    const source: FirmwareByteSource = {
+      size: chunkSize,
+      readAt: jest.fn((_offset: number, length: number) => Promise.resolve(new ArrayBuffer(length))),
+      close: jest.fn(() => Promise.resolve()),
+    };
+
+    let failFirstWrite = true;
+    const typedCall = jest.fn((method: string, _expectType: unknown, params: any) => {
+      if (method === 'GetFeatures') {
+        return Promise.resolve({
+          type: 'Features',
+          message: {
+            bootloader_mode: true,
+            // Legacy V1 field only (no onekey_serial_no / serial_no)
+            onekey_serial: 'SN_LEGACY_V1',
+          },
+        });
+      }
+      if (method === 'EmmcFileWrite') {
+        if (failFirstWrite) {
+          failFirstWrite = false;
+          return Promise.reject(
+            ERRORS.TypedError(HardwareErrorCode.NetworkError, 'USB transfer failed')
+          );
+        }
+        return Promise.resolve({
+          type: 'EmmcFile',
+          message: { processed_byte: params.file.len },
+        });
+      }
+      if (method === 'FirmwareUpdateEmmc') {
+        return Promise.resolve({ type: 'Success', message: { message: 'ok' } });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${method}`));
+    });
+
+    const device = createProBootloaderDevice(typedCall, 'SN_LEGACY_V1', 'SN_LEGACY_V1');
+    (device.originalDescriptor as { device?: unknown }).device = '/dev/bus/usb/001/002';
+    // Replugged original device gets a new native handle (/001/004) while another device (/001/005) is also online.
+    (device.deviceConnector!.enumerate as jest.Mock).mockResolvedValue({
+      descriptors: [
+        {
+          id: 'SN_OTHER_ONLINE',
+          path: 'SN_OTHER_ONLINE',
+          commType: 'usb',
+          protocolType: 'V1',
+          device: '/dev/bus/usb/001/005',
+        },
+        {
+          id: 'SN_LEGACY_V1',
+          path: 'SN_LEGACY_V1',
+          commType: 'usb',
+          protocolType: 'V1',
+          device: '/dev/bus/usb/001/004',
+        },
+      ],
+    });
+
+    await expect(
+      uploadFirmwareFromSource('firmware', typedCall as never, jest.fn(), device, source)
+    ).resolves.toEqual({ message: 'ok' });
+
+    expect(device.acquire).toHaveBeenCalledTimes(1);
+    expect(typedCall).toHaveBeenCalledWith('GetFeatures', 'Features', {}, { timeoutMs: 5000 });
+  });
 });

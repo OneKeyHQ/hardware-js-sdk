@@ -4,6 +4,10 @@ import JSZip from 'jszip';
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
 import { LoggerNames, getDeviceBootloaderVersion, getLogger, wait } from '../../utils';
+import {
+  resolveDeviceBootloaderMode,
+  resolveDeviceSerialNo,
+} from '../../utils/deviceFeaturesCompat';
 import { DEVICE, UI_REQUEST, createUiMessage } from '../../events';
 import { DeviceModelToTypes } from '../../types';
 import { bytesToHex } from '../helpers/hexUtils';
@@ -41,33 +45,44 @@ const normalizeHardwareSerialNo = (serialNo?: string | null): string | undefined
   return trimmed;
 };
 
+const isStableUsbRoutePath = (path?: string): path is string =>
+  Boolean(
+    path &&
+      !/^0+$/.test(path) &&
+      !/^usb-[0-9a-f]{4}-[0-9a-f]{4}-/i.test(path) &&
+      !/^\/dev\//.test(path)
+  );
+
 type OriginalUsbIdentity = {
   serialNo?: string;
   deviceId?: string;
+  stablePath?: string;
   usbHandle?: unknown;
   protocolType?: Device['originalDescriptor']['protocolType'];
 };
 
-const getOriginalUsbIdentity = (device: Device): OriginalUsbIdentity => ({
-  serialNo: normalizeHardwareSerialNo(device.getCurrentSerialNo?.()),
-  deviceId: device.getCurrentDeviceId?.() || undefined,
-  usbHandle: (device.originalDescriptor as { device?: unknown } | undefined)?.device,
-  protocolType: device.originalDescriptor?.protocolType,
-});
+const getOriginalUsbIdentity = (device: Device): OriginalUsbIdentity => {
+  const path = device.originalDescriptor?.path || undefined;
+  return {
+    serialNo: normalizeHardwareSerialNo(
+      device.getCurrentSerialNo?.() || resolveDeviceSerialNo(device.features)
+    ),
+    deviceId: device.getCurrentDeviceId?.() || undefined,
+    stablePath: isStableUsbRoutePath(path) ? path : undefined,
+    usbHandle: (device.originalDescriptor as { device?: unknown } | undefined)?.device,
+    protocolType: device.originalDescriptor?.protocolType,
+  };
+};
 
 const matchesLiveBootloaderIdentity = (
   expected: OriginalUsbIdentity,
   liveFeatures: Record<string, unknown> | undefined,
   candidateHandle: unknown
 ): boolean => {
-  if (!liveFeatures?.bootloader_mode) {
+  if (!liveFeatures || !resolveDeviceBootloaderMode(liveFeatures as never)) {
     return false;
   }
-  const liveSerialNo = normalizeHardwareSerialNo(
-    (liveFeatures.onekey_serial_no as string | undefined) ||
-      (liveFeatures.serial_no as string | undefined) ||
-      (liveFeatures.serialNo as string | undefined)
-  );
+  const liveSerialNo = normalizeHardwareSerialNo(resolveDeviceSerialNo(liveFeatures as never));
   if (expected.serialNo) {
     return liveSerialNo === expected.serialNo;
   }
@@ -113,17 +128,24 @@ const reconnectOriginalBootloaderUsbDevice = async (
   const deviceDiff = await device.deviceConnector?.enumerate();
   const devicesDescriptor = deviceDiff?.descriptors ?? [];
   // Require an unambiguous candidate descriptor (never guess across multiple peripherals
-  // without a unique verified match).
-  const candidateDescriptors =
-    devicesDescriptor.length === 1
-      ? devicesDescriptor
-      : devicesDescriptor.filter(d => {
-          const candidateHandle = (d as { device?: unknown }).device;
-          if (expected.usbHandle !== undefined && candidateHandle !== undefined) {
-            return candidateHandle === expected.usbHandle;
-          }
-          return Boolean(expected.serialNo && d.path === expected.serialNo);
-        });
+  // without a unique verified match). Prefer the same native handle first, then fall back
+  // to a unique stable USB routing path (e.g. serial) when the original device replugged
+  // on a new handle while another OneKey USB device is also attached.
+  let candidateDescriptors = devicesDescriptor;
+  if (devicesDescriptor.length > 1) {
+    const byHandle =
+      expected.usbHandle !== undefined
+        ? devicesDescriptor.filter(d => (d as { device?: unknown }).device === expected.usbHandle)
+        : [];
+    if (byHandle.length > 0) {
+      candidateDescriptors = byHandle;
+    } else {
+      const stableRouteKey = expected.serialNo || expected.stablePath;
+      candidateDescriptors = stableRouteKey
+        ? devicesDescriptor.filter(d => d.path === stableRouteKey)
+        : [];
+    }
+  }
   if (candidateDescriptors.length !== 1) {
     return false;
   }
