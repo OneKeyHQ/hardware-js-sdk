@@ -287,7 +287,7 @@ export default class SearchDevices extends BaseMethod {
           seenIds.add(lowerId);
           const rawBleName =
             device.name ?? (device as unknown as { localName?: string }).localName ?? '';
-          const bleName = canonicalizePro2BleAdvertisementName(rawBleName);
+          const canonicalBleName = canonicalizePro2BleAdvertisementName(rawBleName);
           devices.push({
             ...device,
             connectId: device.id,
@@ -295,8 +295,10 @@ export default class SearchDevices extends BaseMethod {
             // BLE discovery cannot provide a physical-device identity before initialization.
             uuid: '',
             deviceId: null,
-            name: bleName || device.name || '',
-            deviceType: getDeviceTypeByBleName(bleName),
+            // Keep the advertised BLE name (including any " - Find My" suffix) so
+            // scan lists match the OS Bluetooth pairing prompt.
+            name: rawBleName || canonicalBleName || '',
+            deviceType: getDeviceTypeByBleName(canonicalBleName),
           });
         }
       }
