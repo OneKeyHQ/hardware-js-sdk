@@ -46,7 +46,10 @@ export const TOTP_MIN_SECRET_BYTES = 10;
 export const TOTP_MAX_SECRET_BYTES = 128;
 export const TOTP_MAX_LABEL_BYTES = 128;
 export const TOTP_DEFAULT_CONFIRM_TIMEOUT_MS = 120_000;
-export const TOTP_EXPORT_AUTH_TIMEOUT_MS = 180_000;
+// Firmware allows up to 120s for on-device export confirmation + 180s for fresh main PIN
+// verification, followed by SE snapshot read before returning the first TotpExportResult page.
+export const TOTP_EXPORT_AUTH_TIMEOUT_MS = 360_000;
+export const TOTP_MAX_TIMEOUT_MS = 600_000;
 export const TOTP_CHUNK_TIMEOUT_MS = 30_000;
 export const TOTP_SILENT_SYNC_TIMEOUT_MS = 10_000;
 
@@ -191,10 +194,10 @@ export function allocateTotpBatchId(device: Device): number {
 
 export function normalizeTimeoutMs(value: number | undefined, fallback: number): number {
   if (value === undefined || value === null) return fallback;
-  if (!Number.isFinite(value) || value < 1000 || value > 300_000) {
+  if (!Number.isFinite(value) || value < 1000 || value > TOTP_MAX_TIMEOUT_MS) {
     throw ERRORS.TypedError(
       HardwareErrorCode.CallMethodInvalidParameter,
-      'Parameter [timeoutMs] must be a finite number between 1000 and 300000.'
+      `Parameter [timeoutMs] must be a finite number between 1000 and ${TOTP_MAX_TIMEOUT_MS}.`
     );
   }
   return Math.floor(value);

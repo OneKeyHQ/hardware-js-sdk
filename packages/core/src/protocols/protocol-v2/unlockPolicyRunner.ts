@@ -32,6 +32,7 @@ type RunnableMethod = Pick<
   | 'protocolV2UiInteraction'
   | 'protocolV2UiMode'
   | 'protocolV2PreUnlockPinType'
+  | 'protocolV2PreflightBeforeUnlock'
   | 'params'
   | 'payload'
 > & {
@@ -102,6 +103,7 @@ export async function runMethodWithUnlockPolicy<T = unknown>(
     }
 
     await afterStatusBeforeUnlock?.();
+    await method.protocolV2PreflightBeforeUnlock?.();
 
     if (!status.unlocked) {
       const preUnlockPinType = resolvePreUnlockPinType(method);

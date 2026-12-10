@@ -8,13 +8,19 @@ import DeviceTotpGetStatus from '../src/api/protocol-v2/DeviceTotpGetStatus';
 import DeviceTotpImport from '../src/api/protocol-v2/DeviceTotpImport';
 import {
   TOTP_ERROR_SUBCODE,
+  TOTP_EXPORT_AUTH_TIMEOUT_MS,
+  TOTP_MAX_TIMEOUT_MS,
   TOTP_WIRE_IDS,
   allocateTotpBatchId,
   normalizeImportAccounts,
+  normalizeTimeoutMs,
   utf8ByteLength,
 } from '../src/api/protocol-v2/totpHelpers';
+import DataManager from '../src/data-manager/DataManager';
+import { Device } from '../src/device/Device';
 import { getLogBlockLabel, getSafeLogPayload } from '../src/events/logBlockEvent';
 import { inject } from '../src/inject';
+import { runMethodWithUnlockPolicy } from '../src/protocols/protocol-v2/unlockPolicyRunner';
 
 jest.mock('../src/data/config', () => ({
   getSDKVersion: () => '1.2.11',
@@ -65,7 +71,7 @@ function createMockPro2Device(options?: {
     currentStatus = { ...unlockResult };
     return Promise.resolve(currentStatus);
   });
-  const updateProtocolV2Status = jest.fn();
+  const updateProtocolV2Status = jest.fn(status => status);
 
   const device = {
     isProtocolV2: () => true,
@@ -846,6 +852,84 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         );
       } finally {
         nowSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('PR review regressions: export timeout budget, preflight-before-PIN, and Node USB cancel', () => {
+    it('covers firmware export confirm (120s) + main PIN (180s) + snapshot read in default and max timeout', () => {
+      expect(TOTP_EXPORT_AUTH_TIMEOUT_MS).toBeGreaterThanOrEqual(330_000);
+      expect(TOTP_MAX_TIMEOUT_MS).toBeGreaterThanOrEqual(TOTP_EXPORT_AUTH_TIMEOUT_MS);
+      expect(normalizeTimeoutMs(undefined, TOTP_EXPORT_AUTH_TIMEOUT_MS)).toBe(
+        TOTP_EXPORT_AUTH_TIMEOUT_MS
+      );
+      expect(normalizeTimeoutMs(420_000, TOTP_EXPORT_AUTH_TIMEOUT_MS)).toBe(420_000);
+      expect(() =>
+        normalizeTimeoutMs(TOTP_MAX_TIMEOUT_MS + 1, TOTP_EXPORT_AUTH_TIMEOUT_MS)
+      ).toThrow();
+    });
+
+    it('rejects unsupported firmware in preflight before prompting for main PIN on a locked Pro 2', async () => {
+      const { device, unlockDevice } = createMockPro2Device({
+        supportedMessages: [],
+        deviceStatus: { unlocked: false, unlocked_by_attach_to_pin: false },
+      });
+
+      const importMethod = new DeviceTotpImport({
+        id: 20,
+        type: 'call',
+        payload: {
+          method: 'deviceTotpImport',
+          connectId: 'pro2-connect-id',
+          accounts: [{ issuer: 'GitHub', account: 'alice@example.com', secret: SECRET_HEX_10 }],
+        },
+      });
+      importMethod.device = device as any;
+      importMethod.init();
+
+      await expect(runMethodWithUnlockPolicy(importMethod, device as any)).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.DeviceNotSupportMethod,
+      });
+      expect(unlockDevice).not.toHaveBeenCalled();
+
+      const exportMethod = new DeviceTotpExport({
+        id: 21,
+        type: 'call',
+        payload: { method: 'deviceTotpExport', connectId: 'pro2-connect-id' },
+      });
+      exportMethod.device = device as any;
+      exportMethod.init();
+
+      await expect(runMethodWithUnlockPolicy(exportMethod, device as any)).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.DeviceNotSupportMethod,
+      });
+      expect(unlockDevice).not.toHaveBeenCalled();
+    });
+
+    it('sends Protocol V2 fallback Cancel on node-usb when cancelling an interactive TOTP confirmation', async () => {
+      const settingsSpy = jest.spyOn(DataManager, 'getSettings').mockImplementation(((
+        key?: any
+      ) => {
+        if (key === 'env') return 'node-usb';
+        return { env: 'node-usb' };
+      }) as any);
+
+      try {
+        const cancelDevice = jest.fn().mockResolvedValue(undefined);
+        const cancel = jest.fn().mockResolvedValue(undefined);
+        const fakeDevice = Object.create(Device.prototype);
+        fakeDevice.connectionAttempt = 1;
+        fakeDevice.hasDeviceAcquire = () => true;
+        fakeDevice.isProtocolV2 = () => true;
+        fakeDevice.hasOpenProtocolV2UiInteraction = () => true;
+        fakeDevice.commands = { cancelDevice, cancel };
+
+        await Device.prototype.interruptionFromUser.call(fakeDevice);
+
+        expect(cancelDevice).toHaveBeenCalledTimes(1);
+        expect(cancel).toHaveBeenCalledTimes(1);
+      } finally {
+        settingsSpy.mockRestore();
       }
     });
   });

@@ -28,6 +28,12 @@ export default class DeviceTotpGetStatus extends BaseMethod<DeviceTotpGetStatusP
     };
   }
 
+  async protocolV2PreflightBeforeUnlock(): Promise<void> {
+    await ensureProtocolV2TotpMessagesSupported(this.device, this.name, [
+      TOTP_WIRE_IDS.TotpCountGet,
+    ]);
+  }
+
   async run(): Promise<DeviceTotpStatusResult> {
     await ensureProtocolV2TotpMessagesSupported(this.device, this.name, [
       TOTP_WIRE_IDS.TotpCountGet,

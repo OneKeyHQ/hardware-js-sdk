@@ -47,6 +47,10 @@ export default class DeviceTotpExport extends BaseMethod<DeviceTotpExportParams>
     };
   }
 
+  async protocolV2PreflightBeforeUnlock(): Promise<void> {
+    await ensureProtocolV2TotpMessagesSupported(this.device, this.name, [TOTP_WIRE_IDS.TotpExport]);
+  }
+
   async run(): Promise<DeviceTotpExportResult> {
     await ensureProtocolV2TotpMessagesSupported(this.device, this.name, [TOTP_WIRE_IDS.TotpExport]);
 
