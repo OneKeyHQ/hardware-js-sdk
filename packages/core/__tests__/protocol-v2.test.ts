@@ -3165,6 +3165,24 @@ describe('Protocol V2 feature adapter', () => {
     });
   });
 
+  test('preserves the Find My suffix in connected Protocol V2 BLE name and display name', () => {
+    const device = Device.fromDescriptor({ ...descriptor, protocolType: 'V2' } as any);
+    (device as any).features = {
+      ...normalizeProtocolV2Features({ ...descriptor, protocolType: 'V2' } as any),
+      serialNo: 'PR9999999999',
+      label: null,
+      bleName: 'Pro 2 0088 - Find My',
+    };
+
+    expect(device.getCurrentBleName()).toBe('Pro 2 0088 - Find My');
+    expect(device.getCurrentDisplayName()).toBe('Pro 2 0088 - Find My');
+    expect(device.toMessageObject()).toMatchObject({
+      bleName: 'Pro 2 0088 - Find My',
+      name: 'Pro 2 0088 - Find My',
+      label: 'Pro 2 0088 - Find My',
+    });
+  });
+
   test('syncs Protocol V2 cached features and renegotiates the adopted command channel', async () => {
     const typedCall = jest.fn().mockResolvedValue({ message: protocolV2ApplicationInfo });
     const cached = Device.fromDescriptor({ ...descriptor, protocolType: 'V2' } as any);
