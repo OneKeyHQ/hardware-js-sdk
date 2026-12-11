@@ -104,7 +104,7 @@ flowchart TD
   Enumerate["enumerate()"]
   Acquire["acquire()"]
   Connect["connect / subscribe"]
-  ProbeV1["Protocol V1 GetFeatures probe"]
+  ProbeV1["Protocol V1 probe (GetFeatures on WebUSB / Electron BLE / RN BLE)"]
   V1["V1 probe succeeded: mark Protocol V1"]
   ProbeV2["Protocol V2 Ping probe"]
   V2["V2 probe succeeded: mark Protocol V2"]
@@ -122,7 +122,7 @@ flowchart TD
   Init --> InitV2
 ```
 
-This avoids misclassification caused by shared PIDs or unstable descriptors, and avoids treating an unresponsive unknown device as V1.
+This avoids misclassification caused by shared PIDs or unstable descriptors, and avoids treating an unresponsive unknown device as V1. Node USB and ordinary lowlevel BLE plugin acquires still probe V1 with `Initialize`, and Electron BLE / React Native BLE can fall back to a single-shot `Initialize` wake after a `GetFeatures` timeout; see [Automatic Protocol Detection](../protocol/protocol-v1-v2.md#automatic-protocol-detection) for the per-transport details.
 
 ## TransportManager Responsibilities
 
