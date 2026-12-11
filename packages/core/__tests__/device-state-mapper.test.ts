@@ -207,6 +207,20 @@ describe('DeviceStateMapper', () => {
     });
   });
 
+  test('maps the Protocol V2 Classic2 device type without treating it as Pro2', () => {
+    const patch = mapProtocolV2DeviceInfoToState({
+      hw: { Device_type: DeviceType.CLASSIC2, serial_no: 'C2-SERIAL-1' },
+      coprocessor: { bt_adv_name: 'Classic2 E991' },
+    });
+
+    expect(patch.identity).toMatchObject({
+      deviceType: EDeviceType.Classic2,
+      model: 'classic2',
+      serialNo: 'C2-SERIAL-1',
+      bleName: 'Classic2 E991',
+    });
+  });
+
   test('removes a truncated Find My suffix from the Protocol V2 BLE name', () => {
     const patch = mapProtocolV2DeviceInfoToState({
       hw: { Device_type: DeviceType.PRO2, serial_no: 'SERIAL-1' },
@@ -233,7 +247,11 @@ describe('DeviceStateMapper', () => {
     const unknown = mapProtocolV2DeviceInfoToState({ protocol_version: 2, hw: {} });
 
     expect(pro.identity).toMatchObject({ deviceType: EDeviceType.Pro, model: 'pro' });
-    expect(unknown.identity).toMatchObject({ deviceType: EDeviceType.Unknown, model: null });
+    // Temporary fallback until prototype firmware reports hw.Device_type.
+    expect(unknown.identity).toMatchObject({
+      deviceType: EDeviceType.Classic2,
+      model: 'classic2',
+    });
   });
 
   test('keeps normal mode when Protocol V2 application and SE versions are returned together', () => {

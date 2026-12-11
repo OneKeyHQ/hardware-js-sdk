@@ -369,7 +369,9 @@ export function getPostCallPendingPromise(method: BaseMethod, device: Device): P
   const deviceType = device.getCurrentDeviceType();
   const requiresSigningCooldown =
     method.name.includes('Sign') &&
-    (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo) &&
+    (deviceType === EDeviceType.Pro2 ||
+      deviceType === EDeviceType.Neo ||
+      deviceType === EDeviceType.Classic2) &&
     (DataManager.isBrowserWebUsb(env) || DataManager.isDesktopWebUsb(env) || env === 'node-usb');
 
   return requiresSigningCooldown

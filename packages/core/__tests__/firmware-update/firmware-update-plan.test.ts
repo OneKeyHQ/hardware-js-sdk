@@ -2,6 +2,7 @@ import { EDeviceType, EFirmwareType } from '@onekeyfe/hd-shared';
 
 import {
   buildFirmwareUpdatePlan,
+  buildProtocolV2FirmwareUpdatePlan,
   validateProtocolV2FirmwareUpdateTargets,
 } from '../../src/api/firmware/FirmwareUpdatePlan';
 import {
@@ -594,6 +595,56 @@ describe('buildFirmwareUpdatePlan', () => {
         deviceModel: String(EDeviceType.Neo),
       })
     ).toThrow();
+    expect(() =>
+      assertFirmwareUpdatePreparedPlanDeviceIdentity({
+        preparedPlan,
+        deviceIdentity: undefined,
+        bootloaderMode: false,
+        deviceModel: String(EDeviceType.Classic2),
+      })
+    ).toThrow();
+  });
+
+  test('builds a v4 firmware update plan for Classic2 and rejects se02/se03/se04 targets', () => {
+    const release = {
+      installOrder: ['applicationP1', 'se01'],
+      components: {
+        applicationP1: {
+          target: 'APPLICATION_P1',
+          url: 'https://firmware.onekey.so/classic2/application-p1.bin',
+          expectedSize: 1024,
+          fingerprint: '1111111111111111111111111111111111111111111111111111111111111111',
+        },
+        se01: {
+          target: 'SE01',
+          url: 'https://firmware.onekey.so/classic2/se01.bin',
+          expectedSize: 512,
+          fingerprint: '2222222222222222222222222222222222222222222222222222222222222222',
+        },
+      },
+    };
+    const plan = buildProtocolV2FirmwareUpdatePlan({
+      features: createFeatures({ deviceType: EDeviceType.Classic2 }),
+      firmwareType: EFirmwareType.Universal,
+      platform: 'desktop',
+      release,
+      targetsToUpdate: ['app_v1', 'se01'],
+      resourceArchive: undefined,
+    });
+    expect(plan.executor).toBe('v4');
+    expect(plan.deviceModel).toBe(String(EDeviceType.Classic2));
+    expect(plan.targetsToUpdate).toEqual(['app_v1', 'se01']);
+
+    expect(() =>
+      buildProtocolV2FirmwareUpdatePlan({
+        features: createFeatures({ deviceType: EDeviceType.Classic2 }),
+        firmwareType: EFirmwareType.Universal,
+        platform: 'desktop',
+        release,
+        targetsToUpdate: ['se02'],
+        resourceArchive: undefined,
+      })
+    ).toThrow('Classic2 does not support Protocol V2 targets se02, se03, or se04');
   });
 
   test('maps the Pro2 component order without downloading artifacts', () => {

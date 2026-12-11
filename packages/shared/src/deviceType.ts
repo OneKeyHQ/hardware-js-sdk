@@ -8,4 +8,5 @@ export enum EDeviceType {
   Pro = 'pro',
   Pro2 = 'pro2',
   Neo = 'neo',
+  Classic2 = 'classic2',
 }

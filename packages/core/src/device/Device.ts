@@ -659,7 +659,9 @@ export class Device extends EventEmitter {
         const retainBleLink =
           (env === 'react-native' || env === 'desktop-web-ble') &&
           this.isProtocolV2() &&
-          (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo);
+          (deviceType === EDeviceType.Pro2 ||
+            deviceType === EDeviceType.Neo ||
+            deviceType === EDeviceType.Classic2);
         // Separate reusable Protocol V2 subscription retention from keepSession so
         // ordinary desktop BLE releases pass keepSession=false (20s idle disconnect)
         // instead of arming the long busy backstop.
@@ -858,7 +860,8 @@ export class Device extends EventEmitter {
       deviceType === EDeviceType.Touch ||
       deviceType === EDeviceType.Pro ||
       deviceType === EDeviceType.Pro2 ||
-      deviceType === EDeviceType.Neo
+      deviceType === EDeviceType.Neo ||
+      deviceType === EDeviceType.Classic2
     ) {
       return { support: true };
     }
@@ -876,7 +879,8 @@ export class Device extends EventEmitter {
       deviceType === EDeviceType.Touch ||
       deviceType === EDeviceType.Pro ||
       deviceType === EDeviceType.Pro2 ||
-      deviceType === EDeviceType.Neo
+      deviceType === EDeviceType.Neo ||
+      deviceType === EDeviceType.Classic2
     ) {
       return { support: false };
     }
@@ -1386,11 +1390,12 @@ export class Device extends EventEmitter {
     if (
       runtimeMode === 'romloader' &&
       protocolV2DeviceType !== EDeviceType.Pro2 &&
-      protocolV2DeviceType !== EDeviceType.Neo
+      protocolV2DeviceType !== EDeviceType.Neo &&
+      protocolV2DeviceType !== EDeviceType.Classic2
     ) {
       throw ERRORS.TypedError(
         HardwareErrorCode.DeviceInitializeFailed,
-        'Protocol V2 romloader mode is only supported for Pro2 and Neo.'
+        'Protocol V2 romloader mode is only supported for Pro2, Neo, and Classic2.'
       );
     }
     const deviceStatusSupported =
@@ -1936,7 +1941,8 @@ export class Device extends EventEmitter {
     return (
       this.isProtocolV2() &&
       (this.getCurrentDeviceType() === EDeviceType.Pro2 ||
-        this.getCurrentDeviceType() === EDeviceType.Neo) &&
+        this.getCurrentDeviceType() === EDeviceType.Neo ||
+        this.getCurrentDeviceType() === EDeviceType.Classic2) &&
       this.state.status.mode === 'romloader'
     );
   }
@@ -1983,7 +1989,8 @@ export class Device extends EventEmitter {
       deviceType === EDeviceType.Touch ||
       deviceType === EDeviceType.Pro ||
       deviceType === EDeviceType.Pro2 ||
-      deviceType === EDeviceType.Neo;
+      deviceType === EDeviceType.Neo ||
+      deviceType === EDeviceType.Classic2;
     const unlocked = this.state?.status.unlocked;
     const preCheckTouch = isModeT && unlocked === false;
     const passphraseProtection = this.getCurrentPassphraseProtection();
