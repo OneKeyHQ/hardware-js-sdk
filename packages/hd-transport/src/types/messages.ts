@@ -5566,6 +5566,72 @@ export type StarknetSignedTx = {
   signature: string;
 };
 
+// DeviceTimeSync
+export type DeviceTimeSync = {
+  unix_second: number;
+};
+
+// DeviceTimeGet
+export type DeviceTimeGet = {};
+
+// DeviceTime
+export type DeviceTime = {
+  unix_second: number;
+  last_sync_second: number;
+};
+
+export enum TotpAlgorithm {
+  TotpAlgorithm_Unknown = 0,
+  TotpAlgorithm_Sha1 = 1,
+  TotpAlgorithm_Sha256 = 2,
+  TotpAlgorithm_Sha512 = 3,
+}
+
+// TotpRecord
+export type TotpRecord = {
+  secret: string;
+  issuer?: string;
+  account: string;
+  algorithm: TotpAlgorithm;
+  digits: number;
+  period_seconds: number;
+};
+
+// TotpCountGet
+export type TotpCountGet = {};
+
+// TotpCount
+export type TotpCount = {
+  total: number;
+  capacity: number;
+};
+
+// TotpImport
+export type TotpImport = {
+  batch_id: number;
+  offset: number;
+  total: number;
+  records: TotpRecord[];
+};
+
+// TotpImportResult
+export type TotpImportResult = {
+  imported_count?: number;
+  next_unknown?: boolean;
+};
+
+// TotpExport
+export type TotpExport = {
+  batch_id: number;
+  offset: number;
+};
+
+// TotpExportResult
+export type TotpExportResult = {
+  total: number;
+  records: TotpRecord[];
+};
+
 export enum ProtocolV2FailureType {
   Failure_InvalidMessage = 1,
   Failure_UndefinedError = 2,
@@ -6279,6 +6345,16 @@ export type MessageType = {
   StarknetCalldataRequest: StarknetCalldataRequest;
   StarknetCalldataAck: StarknetCalldataAck;
   StarknetSignedTx: StarknetSignedTx;
+  DeviceTimeSync: DeviceTimeSync;
+  DeviceTimeGet: DeviceTimeGet;
+  DeviceTime: DeviceTime;
+  TotpRecord: TotpRecord;
+  TotpCountGet: TotpCountGet;
+  TotpCount: TotpCount;
+  TotpImport: TotpImport;
+  TotpImportResult: TotpImportResult;
+  TotpExport: TotpExport;
+  TotpExportResult: TotpExportResult;
 };
 
 export type MessageKey = keyof MessageType;

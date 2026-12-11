@@ -1,0 +1,89 @@
+// Pro 2 Device Time Sync (aligned with firmware-pro2 @ feat/utc_sync df93eb5b6)
+// and Authenticator (TOTP) Protocol V2 (aligned with guowei0105/firmware-pro2 @ feat/pro2-totp-authenticator 761480ea9).
+//
+// Wire IDs:
+// - Device Time Control (firmware-pro2 feat/utc_sync):
+//     60470: DeviceTimeSync -> Success
+//     60471: DeviceTimeGet  -> DeviceTime (60472)
+// - Authenticator TOTP (firmware-pro2 feat/pro2-totp-authenticator):
+//     61800: TotpCountGet   -> TotpCount (61801)
+//     61802: TotpImport     -> TotpImportResult (61803)
+//     61804: TotpExport     -> TotpExportResult (61805)
+syntax = "proto2";
+package hw.onekey.messages.totp;
+
+// ==================== Device Time Sync (60470~60472) ====================
+
+message DeviceTimeSync {
+  required uint64 unix_second = 1;
+}
+
+message DeviceTimeGet {
+  // empty
+}
+
+message DeviceTime {
+  required uint64 unix_second = 1;
+  required uint64 last_sync_second = 2; // Zero if no previous setting was retained.
+}
+
+// ==================== Authenticator TOTP (61800~61805) ====================
+// Exact wire contract from firmware-pro2/sys/protobuf/onekey_protocol/latest/messages_totp.proto.
+
+enum TotpAlgorithm {
+  TotpAlgorithm_Unknown = 0; // never valid on the wire
+  TotpAlgorithm_Sha1 = 1;
+  TotpAlgorithm_Sha256 = 2;
+  TotpAlgorithm_Sha512 = 3;
+}
+
+// One TOTP credential. Limits are byte counts, checked on the device. Import also applies
+// the device product whitelist (algorithm/digits/period); export returns stored values unchanged.
+message TotpRecord {
+  required bytes secret = 1; // raw key (Base32-decoded), 10..128 bytes
+  optional string issuer = 2; // UTF-8, 0..128 bytes, no control characters; absent == empty
+  required string account = 3; // UTF-8, 1..128 bytes, no control characters
+  required TotpAlgorithm algorithm = 4;
+  required uint32 digits = 5; // 6 or 8
+  required uint32 period_seconds = 6; // 1..65535
+}
+
+message TotpCountGet {
+  // empty
+}
+
+message TotpCount {
+  required uint32 total = 1; // Stored records, including identical records.
+  required uint32 capacity = 2; // Slots supported by the target SE.
+}
+
+// Append the whole batch. Each request carries the next 1..2 records.
+// offset starts at zero and advances by the number of records acknowledged.
+// Keep total constant. Only the final chunk can trigger confirmation and writes.
+message TotpImport {
+  required uint32 batch_id = 1;
+  required uint32 offset = 2;
+  required uint32 total = 3; // SDK fills this from records.length.
+  repeated TotpRecord records = 4;
+}
+
+// Empty response acknowledges a staged non-final chunk.
+// Final response has imported_count, including zero. Writes stop at the first
+// unsuccessful record. next_unknown applies only to the following record.
+message TotpImportResult {
+  optional uint32 imported_count = 1;
+  optional bool next_unknown = 2 [default = false];
+}
+
+// offset=0 opens a full-store export. Further requests read the same snapshot.
+message TotpExport {
+  required uint32 batch_id = 1;
+  required uint32 offset = 2;
+}
+
+// Reply starts at the requested offset. The SDK stops when offset + records
+// received in this reply equals total. An empty store returns total=0.
+message TotpExportResult {
+  required uint32 total = 1;
+  repeated TotpRecord records = 2;
+}

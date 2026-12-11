@@ -1,6 +1,11 @@
 import type {
   deviceGetOnboardingStatus,
   deviceReboot,
+  deviceTimeGet,
+  deviceTimeSync,
+  deviceTotpExport,
+  deviceTotpGetStatus,
+  deviceTotpImport,
   deviceUploadNft,
   deviceUploadWallpaper,
   testProtocolV2Ping,
@@ -275,6 +280,11 @@ export type CoreApi = {
   deviceUploadNft: typeof deviceUploadNft;
   deviceUploadWallpaper: typeof deviceUploadWallpaper;
   uploadPortfolio: typeof uploadPortfolio;
+  deviceTotpGetStatus: typeof deviceTotpGetStatus;
+  deviceTotpImport: typeof deviceTotpImport;
+  deviceTotpExport: typeof deviceTotpExport;
+  deviceTimeSync: typeof deviceTimeSync;
+  deviceTimeGet: typeof deviceTimeGet;
 
   /**
    * All network function

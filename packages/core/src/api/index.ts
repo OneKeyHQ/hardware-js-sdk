@@ -52,6 +52,11 @@ export { default as deviceGetOnboardingStatus } from './protocol-v2/DeviceGetOnb
 export { default as deviceUploadWallpaper } from './protocol-v2/DeviceUploadWallpaper';
 export { default as deviceUploadNft } from './protocol-v2/DeviceUploadNft';
 export { default as uploadPortfolio } from './UploadPortfolio';
+export { default as deviceTotpGetStatus } from './protocol-v2/DeviceTotpGetStatus';
+export { default as deviceTotpImport } from './protocol-v2/DeviceTotpImport';
+export { default as deviceTotpExport } from './protocol-v2/DeviceTotpExport';
+export { default as deviceTimeSync } from './protocol-v2/DeviceTimeSync';
+export { default as deviceTimeGet } from './protocol-v2/DeviceTimeGet';
 
 export { default as cipherKeyValue } from './CipherKeyValue';
 
