@@ -4,10 +4,16 @@ import JSZip from 'jszip';
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
 import { LoggerNames, getDeviceBootloaderVersion, getLogger, wait } from '../../utils';
+import {
+  resolveDeviceBootloaderMode,
+  resolveDeviceSerialNo,
+} from '../../utils/deviceFeaturesCompat';
 import { DEVICE, UI_REQUEST, createUiMessage } from '../../events';
 import { DeviceModelToTypes } from '../../types';
 import { bytesToHex } from '../helpers/hexUtils';
 import { DataManager } from '../../data-manager';
+import TransportManager from '../../data-manager/TransportManager';
+import { isBleCommType } from '../../data-manager/activeCommType';
 import { DevicePool } from '../../device/DevicePool';
 import { buildProtocolV1FeaturesPayload } from '../../deviceProfile';
 import { openFirmwareByteSource, readFirmwareByteSourceFully } from './FirmwareArtifactSource';
@@ -23,6 +29,189 @@ import type { FirmwareByteSource } from './FirmwareArtifactSource';
 const NEW_BOOT_UPRATE_FIRMWARE_VERSION = '2.4.5';
 const SESSION_ERROR = 'session not found';
 const FIRMWARE_UPDATE_CONFIRM = 'Firmware install confirmed';
+const MAX_EMMC_STAGING_RESTARTS = 3;
+
+class EmmcRestartStagingError extends Error {
+  constructor() {
+    super('Restart eMMC firmware staging from offset 0');
+    this.name = 'EmmcRestartStagingError';
+  }
+}
+
+const normalizeHardwareSerialNo = (serialNo?: string | null): string | undefined => {
+  const trimmed = serialNo?.trim();
+  if (!trimmed || /^0+$/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+};
+
+const isStableUsbRoutePath = (path?: string): path is string =>
+  Boolean(
+    path &&
+      !/^0+$/.test(path) &&
+      !/^usb-[0-9a-f]{4}-[0-9a-f]{4}-/i.test(path) &&
+      !/^\/dev\//.test(path)
+  );
+
+type OriginalUsbIdentity = {
+  serialNo?: string;
+  deviceId?: string;
+  stablePath?: string;
+  usbHandle?: unknown;
+  protocolType?: Device['originalDescriptor']['protocolType'];
+};
+
+const getOriginalUsbIdentity = (device: Device): OriginalUsbIdentity => {
+  const path = device.originalDescriptor?.path || undefined;
+  return {
+    serialNo: normalizeHardwareSerialNo(
+      device.getCurrentSerialNo?.() || resolveDeviceSerialNo(device.features)
+    ),
+    deviceId: device.getCurrentDeviceId?.() || undefined,
+    stablePath: isStableUsbRoutePath(path) ? path : undefined,
+    usbHandle: (device.originalDescriptor as { device?: unknown } | undefined)?.device,
+    protocolType: device.originalDescriptor?.protocolType,
+  };
+};
+
+const matchesLiveBootloaderIdentity = (
+  expected: OriginalUsbIdentity,
+  liveFeatures: Record<string, unknown> | undefined,
+  candidateHandle: unknown
+): boolean => {
+  if (!liveFeatures || !resolveDeviceBootloaderMode(liveFeatures as never)) {
+    return false;
+  }
+  const liveSerialNo = normalizeHardwareSerialNo(resolveDeviceSerialNo(liveFeatures as never));
+  if (expected.serialNo) {
+    return liveSerialNo === expected.serialNo;
+  }
+  const liveDeviceId = (liveFeatures.device_id as string | undefined) || undefined;
+  if (expected.deviceId) {
+    return liveDeviceId === expected.deviceId;
+  }
+  // When neither serialNo nor deviceId is available on the original device, never trust
+  // a synthesized or placeholder path alone; require the exact same native USB handle.
+  if (expected.usbHandle !== undefined && candidateHandle !== undefined) {
+    return candidateHandle === expected.usbHandle;
+  }
+  // Fail closed: never stage firmware on a bootloader whose live identity cannot be
+  // positively verified against the original target.
+  return false;
+};
+
+const isUsbLinkFailureError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const err = error as {
+    errorCode?: unknown;
+    message?: string;
+    response?: { data?: string };
+  };
+  if (
+    (err.message && err.message.indexOf(SESSION_ERROR) > -1) ||
+    (err.response?.data && err.response.data.indexOf(SESSION_ERROR) > -1)
+  ) {
+    return true;
+  }
+  return (
+    err.errorCode === HardwareErrorCode.NetworkError ||
+    err.errorCode === HardwareErrorCode.DeviceNotFound
+  );
+};
+
+type BootloaderReconnectResult = 'reconnected' | 'not-found' | 'identity-mismatch';
+
+const reconnectOriginalBootloaderUsbDevice = async (
+  device: Device,
+  expected: OriginalUsbIdentity
+): Promise<BootloaderReconnectResult> => {
+  const connector = device.deviceConnector;
+  const transport = connector?.transport ?? TransportManager.getTransport();
+  if (!connector || !transport) {
+    return 'not-found';
+  }
+  const deviceDiff = await connector.enumerate();
+  const devicesDescriptor = deviceDiff?.descriptors ?? [];
+  // Require an unambiguous candidate descriptor (never guess across multiple peripherals
+  // without a unique verified match). Prefer the same native handle first, then fall back
+  // to a unique stable USB routing path (e.g. serial) when the original device replugged
+  // on a new handle while another OneKey USB device is also attached.
+  let candidateDescriptors = devicesDescriptor;
+  if (devicesDescriptor.length > 1) {
+    const byHandle =
+      expected.usbHandle !== undefined
+        ? devicesDescriptor.filter(d => (d as { device?: unknown }).device === expected.usbHandle)
+        : [];
+    if (byHandle.length > 0) {
+      candidateDescriptors = byHandle;
+    } else {
+      const stableRouteKey = expected.serialNo || expected.stablePath;
+      candidateDescriptors = stableRouteKey
+        ? devicesDescriptor.filter(d => d.path === stableRouteKey)
+        : [];
+    }
+  }
+  if (candidateDescriptors.length !== 1) {
+    return 'not-found';
+  }
+  const [descriptor] = candidateDescriptors;
+  const candidateHandle = (descriptor as { device?: unknown }).device;
+  if (
+    !expected.serialNo &&
+    !expected.deviceId &&
+    (expected.usbHandle === undefined || candidateHandle !== expected.usbHandle)
+  ) {
+    return 'identity-mismatch';
+  }
+
+  // Acquire and probe the candidate OUTSIDE device's active command session using the
+  // raw transport GetFeatures call (never DeviceCommands.typedCall, which handles
+  // PinMatrixRequest / PassphraseRequest). Only adopt the session after live identity
+  // verification passes; on mismatch, close the candidate directly (bypassing keepSession).
+  const acquired = await connector.acquire(
+    descriptor.path,
+    null,
+    undefined,
+    expected.protocolType,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    descriptor.commType
+  );
+  const session = typeof acquired === 'string' ? acquired : undefined;
+  if (!session) {
+    return 'not-found';
+  }
+
+  try {
+    const response = await transport.call(session, 'GetFeatures', {}, { timeoutMs: 5000 });
+    const liveFeatures =
+      response?.type === 'Features'
+        ? (response.message as Record<string, unknown> | undefined)
+        : undefined;
+    if (!matchesLiveBootloaderIdentity(expected, liveFeatures, candidateHandle)) {
+      await connector.release(session, true, false).catch(() => undefined);
+      return 'identity-mismatch';
+    }
+  } catch (error) {
+    await connector.release(session, true, false).catch(() => undefined);
+    throw error;
+  }
+
+  // Adopt the exact verified session onto device (zero TOCTOU gap between probe and writes).
+  device.updateDescriptor?.({ ...descriptor, session } as never, true);
+  device.mainId = session;
+  (device as { deviceAcquired?: boolean }).deviceAcquired = true;
+  if (device.commands) {
+    device.commands.disposed = false;
+  }
+  device.getCommands().mainId = session;
+  return 'reconnected';
+};
 
 const Log = getLogger(LoggerNames.Method);
 
@@ -165,7 +354,12 @@ export const uploadFirmwareFromSource = async (
     }
 
     const eraseCommand = isFirmware ? 'FirmwareErase' : 'FirmwareErase_ex';
-    const eraseRes = await typedCall(eraseCommand as unknown as any, 'Success', {});
+    const eraseRes = await typedCall(
+      eraseCommand as unknown as any,
+      'Success',
+      {},
+      { waitForUserInteraction: true }
+    );
     if (eraseRes.type !== 'Success') {
       throw ERRORS.TypedError(HardwareErrorCode.RuntimeError, 'erase firmware error');
     }
@@ -177,9 +371,14 @@ export const uploadFirmwareFromSource = async (
       // Classic/Mini bootloaders accept one protobuf payload and do not expose
       // a request-range protocol. Other device families remain fully streamed.
       const payload = await readFirmwareByteSourceFully(source);
-      updateResponse = await typedCall('FirmwareUpload', 'Success', {
-        payload,
-      });
+      updateResponse = await typedCall(
+        'FirmwareUpload',
+        'Success',
+        {
+          payload,
+        },
+        { waitForUserInteraction: true }
+      );
     } catch (error) {
       if (isDeviceDisconnectedError(error)) {
         Log.log('Rebooting device');
@@ -219,7 +418,12 @@ export const uploadFirmwareFromSource = async (
     postProgressTip(device, 'ConfirmOnDevice', postMessage);
     const length = source.size;
 
-    let response = await typedCall('FirmwareErase', ['FirmwareRequest', 'Success'], { length });
+    let response = await typedCall(
+      'FirmwareErase',
+      ['FirmwareRequest', 'Success'],
+      { length },
+      { waitForUserInteraction: true }
+    );
     postProgressTip(device, 'FirmwareEraseSuccess', postMessage);
     while (response.type !== 'Success') {
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -301,29 +505,56 @@ const newTouchUpdateProcess = async (
   // Write File
   const filePath = `0:${updateType === 'ble' ? 'ble-' : ''}firmware.bin`;
   const env = DataManager.getSettings('env');
-  const perPackageSize = DataManager.isBleConnect(env) ? 16 : 128;
+  const commType = device?.originalDescriptor?.commType;
+  const isBle = commType ? isBleCommType(commType) : DataManager.isBleConnect(env);
+  const perPackageSize = isBle ? 16 : 128;
   const chunkSize = 1024 * perPackageSize;
   const totalChunks = Math.ceil(source.size / chunkSize);
-  let offset = 0;
-  for (let i = 0; i < totalChunks; i++) {
-    const chunkStart = i * chunkSize;
-    const chunkEnd = Math.min(chunkStart + chunkSize, source.size);
-    const chunkLength = chunkEnd - chunkStart;
-    const chunk = await source.readAt(chunkStart, chunkLength);
-    const overwrite = i === 0;
-    const progress = Math.round(((i + 1) / totalChunks) * 100);
-    const writeRes = await emmcFileWriteWithRetry(
-      device,
-      filePath,
-      chunkLength,
-      offset,
-      chunk,
-      overwrite,
-      progress
-    );
-    // @ts-expect-error
-    offset += writeRes.message.processed_byte;
-    postProgressMessage(device, progress, 'transferData', postMessage);
+  for (let stagingAttempt = 0; stagingAttempt <= MAX_EMMC_STAGING_RESTARTS; stagingAttempt++) {
+    let offset = 0;
+    let shouldRestartStaging = false;
+    for (let i = 0; i < totalChunks; i++) {
+      const chunkStart = i * chunkSize;
+      const chunkEnd = Math.min(chunkStart + chunkSize, source.size);
+      const chunkLength = chunkEnd - chunkStart;
+      const chunk = await source.readAt(chunkStart, chunkLength);
+      const overwrite = i === 0;
+      const progress = Math.round(((i + 1) / totalChunks) * 100);
+      try {
+        const writeRes = await emmcFileWriteWithRetry(
+          device,
+          filePath,
+          chunkLength,
+          offset,
+          chunk,
+          overwrite,
+          progress
+        );
+        // @ts-expect-error
+        offset += writeRes.message.processed_byte;
+        postProgressMessage(device, progress, 'transferData', postMessage);
+      } catch (error) {
+        if (error instanceof EmmcRestartStagingError) {
+          if (stagingAttempt < MAX_EMMC_STAGING_RESTARTS) {
+            Log.warn(
+              `Restarting eMMC firmware staging from offset 0 after USB link recovery (${
+                stagingAttempt + 1
+              }/${MAX_EMMC_STAGING_RESTARTS})`
+            );
+            shouldRestartStaging = true;
+            break;
+          }
+          throw ERRORS.TypedError(
+            HardwareErrorCode.EmmcFileWriteFirmwareError,
+            'transfer data error'
+          );
+        }
+        throw error;
+      }
+    }
+    if (!shouldRestartStaging) {
+      break;
+    }
   }
 
   postConfirmationMessage(device);
@@ -333,10 +564,15 @@ const newTouchUpdateProcess = async (
   // Firmware Update
   let response: TypedResponseMessage<'Success'>;
   try {
-    response = await typedCall('FirmwareUpdateEmmc', 'Success', {
-      path: filePath,
-      reboot_on_success: rebootOnSuccess,
-    });
+    response = await typedCall(
+      'FirmwareUpdateEmmc',
+      'Success',
+      {
+        path: filePath,
+        reboot_on_success: rebootOnSuccess,
+      },
+      { waitForUserInteraction: true }
+    );
   } catch (error) {
     if (isDeviceDisconnectedError(error)) {
       Log.log('Rebooting device');
@@ -357,7 +593,7 @@ const newTouchUpdateProcess = async (
     // eslint-disable-next-line no-constant-condition
     // Check if timeout exceeded
     const startTime = Date.now();
-    const isBleReconnect = DataManager.isBleConnect(env);
+    const isBleReconnect = commType ? isBleCommType(commType) : DataManager.isBleConnect(env);
     while (Date.now() - startTime < timeout) {
       try {
         if (isBleReconnect) {
@@ -445,13 +681,47 @@ const emmcFileWriteWithRetry = async (
     return writeRes;
   };
 
+  const originalIdentity = getOriginalUsbIdentity(device);
   let retryCount = 10;
+  let needsUsbReconnect = false;
   while (retryCount > 0) {
     try {
+      if (needsUsbReconnect) {
+        const reconnectResult = await reconnectOriginalBootloaderUsbDevice(
+          device,
+          originalIdentity
+        );
+        if (reconnectResult === 'identity-mismatch') {
+          throw ERRORS.TypedError(
+            HardwareErrorCode.EmmcFileWriteFirmwareError,
+            'Bootloader identity verification failed during USB recovery'
+          );
+        }
+        if (reconnectResult !== 'reconnected') {
+          throw ERRORS.TypedError(
+            HardwareErrorCode.DeviceNotFound,
+            'Original bootloader device not ready for reconnect'
+          );
+        }
+        needsUsbReconnect = false;
+        if (!(offset === 0 && overwrite)) {
+          throw new EmmcRestartStagingError();
+        }
+      }
       const result = await writeFunc();
       return result;
     } catch (error) {
+      if (error instanceof EmmcRestartStagingError) {
+        throw error;
+      }
       Log.error(`emmcWrite error: `, error);
+      if (
+        error?.errorCode === HardwareErrorCode.DeviceInterruptedFromOutside ||
+        error?.errorCode === HardwareErrorCode.DeviceInterruptedFromUser ||
+        error?.message === 'Bootloader identity verification failed during USB recovery'
+      ) {
+        throw error;
+      }
       retryCount--;
       if (retryCount === 0) {
         throw ERRORS.TypedError(
@@ -460,7 +730,8 @@ const emmcFileWriteWithRetry = async (
         );
       }
       const env = DataManager.getSettings('env');
-      if (DataManager.isBleConnect(env)) {
+      const commType = device?.originalDescriptor?.commType;
+      if (commType ? isBleCommType(commType) : DataManager.isBleConnect(env)) {
         await wait(3000);
         await device.deviceConnector?.acquire(
           device.originalDescriptor.id,
@@ -470,18 +741,31 @@ const emmcFileWriteWithRetry = async (
         );
         await device.initialize();
       } else if (
-        error?.message?.indexOf(SESSION_ERROR) > -1 ||
-        error?.response?.data?.indexOf(SESSION_ERROR) > -1
+        needsUsbReconnect ||
+        isUsbLinkFailureError(error) ||
+        Boolean(device.commands?.disposed)
       ) {
-        const deviceDiff = await device.deviceConnector?.enumerate();
-        const devicesDescriptor = deviceDiff?.descriptors ?? [];
-        const { deviceList } = await DevicePool.getDevices(devicesDescriptor, undefined, {
-          connectProtocol: device.originalDescriptor.protocolType,
-        });
-        if (deviceList.length === 1 && deviceList[0]?.isBootloader()) {
-          device.updateFromCache(deviceList[0]);
-          await device.acquire();
-          device.getCommands().mainId = device.mainId ?? '';
+        needsUsbReconnect = true;
+        let reconnectResult: BootloaderReconnectResult = 'not-found';
+        try {
+          reconnectResult = await reconnectOriginalBootloaderUsbDevice(device, originalIdentity);
+        } catch (reconnectError) {
+          Log.error('emmcWrite USB reconnect failed: ', reconnectError);
+        }
+        if (reconnectResult === 'identity-mismatch') {
+          throw ERRORS.TypedError(
+            HardwareErrorCode.EmmcFileWriteFirmwareError,
+            'Bootloader identity verification failed during USB recovery'
+          );
+        }
+        if (reconnectResult === 'reconnected') {
+          needsUsbReconnect = false;
+          // Only offset=0 with overwrite=true is idempotent in place; if a link failure
+          // occurred on an append chunk (offset > 0), restart staging from offset 0 once
+          // the original bootloader device has been re-acquired.
+          if (!(offset === 0 && overwrite)) {
+            throw new EmmcRestartStagingError();
+          }
         }
       }
       await wait(3000);

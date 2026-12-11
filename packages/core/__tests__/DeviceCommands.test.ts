@@ -840,7 +840,7 @@ describe('DeviceCommands Protocol V2 interactive response compatibility', () => 
       commands.device,
       expect.objectContaining({ code: 'ButtonRequest_PinEntry' })
     );
-    expect(commonCall).toHaveBeenCalledWith('ButtonAck', {}, undefined);
+    expect(commonCall).toHaveBeenCalledWith('ButtonAck', {}, { waitForUserInteraction: true });
     await setCancelableAction.mock.calls[0][0]();
     expect(cancelDevice).toHaveBeenCalledTimes(1);
     expect(cancelDeviceOnOneKeyDevice).not.toHaveBeenCalled();

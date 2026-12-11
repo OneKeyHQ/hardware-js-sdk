@@ -24,6 +24,7 @@ import type { Device } from '../device/Device';
 const Log = getLogger(LoggerNames.DevicePool);
 
 type RequestQueueLookup = {
+  getRequestTasksId?: () => number[];
   getRequestTasksIdByConnectId: (connectId: string) => number[];
   getTask: (requestId: number) => { method: { device?: Device } } | undefined;
 };
@@ -36,14 +37,31 @@ const getDescriptorKeys = (descriptor: UsbIdentityProbeDescriptor) =>
     (key): key is string => typeof key === 'string' && key.length > 0
   );
 
-const isOwnedByActiveWebUsbRequest = (
+const isOwnedByActiveUsbRequest = (
   descriptor: DeviceDescriptor,
   requestQueue?: RequestQueueLookup
 ) => {
   if (!requestQueue) return false;
-  return getDescriptorKeys(descriptor).some(
-    key => requestQueue.getRequestTasksIdByConnectId(key).length > 0
-  );
+  const keys = getDescriptorKeys(descriptor);
+  if (keys.some(key => requestQueue.getRequestTasksIdByConnectId(key).length > 0)) {
+    return true;
+  }
+  const allRequestIds = requestQueue.getRequestTasksId?.() ?? [];
+  for (const requestId of allRequestIds) {
+    const device = requestQueue.getTask(requestId)?.method.device;
+    if (
+      device &&
+      keys.some(
+        key =>
+          device.mainId === key ||
+          device.originalDescriptor?.path === key ||
+          device.originalDescriptor?.id === key
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 };
 
 const getUsbHandle = (descriptor?: UsbIdentityProbeDescriptor) =>
@@ -58,16 +76,26 @@ const getOwningRequestDevice = (
   // A path alone can be shared (the all-zero bootloader path, a synthesized serial-less
   // path), so the owner's identity is only reported for the USB handle it actually bound.
   if (usbHandle === undefined) return undefined;
-  for (const key of getDescriptorKeys(descriptor)) {
+  const keys = getDescriptorKeys(descriptor);
+  const candidateIds = new Set<number>(requestQueue.getRequestTasksId?.() ?? []);
+  for (const key of keys) {
     for (const requestId of requestQueue.getRequestTasksIdByConnectId(key)) {
-      const device = requestQueue.getTask(requestId)?.method.device;
-      if (
-        device?.features &&
-        (device.mainId === key || device.originalDescriptor?.path === key) &&
-        getUsbHandle(device.originalDescriptor) === usbHandle
-      ) {
-        return device;
-      }
+      candidateIds.add(requestId);
+    }
+  }
+  for (const requestId of candidateIds) {
+    const device = requestQueue.getTask(requestId)?.method.device;
+    if (
+      device?.features &&
+      keys.some(
+        key =>
+          device.mainId === key ||
+          device.originalDescriptor?.path === key ||
+          device.originalDescriptor?.id === key
+      ) &&
+      getUsbHandle(device.originalDescriptor) === usbHandle
+    ) {
+      return device;
     }
   }
   return undefined;
@@ -257,19 +285,22 @@ export default class SearchDevices extends BaseMethod {
   async run(): Promise<SearchDevice[]> {
     const env = DataManager.getSettings('env');
     const isWebUsb = env === 'webusb' || env === 'desktop-webusb';
+    const isReactNativeUsb = env === 'react-native-usb' || env === 'react-native-combined';
+    const isProtectedUsbEnv = isWebUsb || isReactNativeUsb;
     const requestQueue = this.context?.requestQueue;
-    const hasActiveWebUsbRequest = isWebUsb && (requestQueue?.getRequestTasksId().length ?? 0) > 0;
-    // Bring up WebUSB even when schema configuration is deferred while a
+    const hasActiveUsbRequest =
+      isProtectedUsbEnv && (requestQueue?.getRequestTasksId().length ?? 0) > 0;
+    // Bring up WebUSB/RN USB even when schema configuration is deferred while a
     // business request owns the discovery lock. Failures here used to be
     // swallowed by configure(); keep searchDevices resolving empty.
-    if (isWebUsb) {
+    if (isProtectedUsbEnv) {
       try {
         await TransportManager.ensureInitialized();
       } catch (error) {
-        Log.debug('WebUSB bring-up unavailable', error);
+        Log.debug('USB bring-up unavailable', error);
       }
     }
-    if (!hasActiveWebUsbRequest) await TransportManager.configure();
+    if (!hasActiveUsbRequest) await TransportManager.configure();
     const deviceDiff = await this.connector?.enumerate();
     const devicesDescriptor = deviceDiff?.descriptors ?? [];
 
@@ -305,12 +336,26 @@ export default class SearchDevices extends BaseMethod {
 
     const deviceList: SearchDevice[] = [];
     for (const descriptor of devicesDescriptor) {
-      if (hasActiveWebUsbRequest && isOwnedByActiveWebUsbRequest(descriptor, requestQueue)) {
-        const cached = DevicePool.getDeviceByPath(descriptor.path);
-        const known = cached?.features ? cached : getOwningRequestDevice(descriptor, requestQueue);
+      const cached = DevicePool.getDeviceByPath(descriptor.path);
+      const isOwnedActiveEndpoint =
+        (hasActiveUsbRequest && isOwnedByActiveUsbRequest(descriptor, requestQueue)) ||
+        (isReactNativeUsb && Boolean(cached?.hasDeviceAcquire()));
+      if (isOwnedActiveEndpoint) {
+        const descriptorHandle = getUsbHandle(descriptor);
+        // Only reuse cached state when native handle identity matches (or when no
+        // native handle is provided on either side); never reuse stale features across
+        // swapped USB devices sharing a placeholder serial/path.
+        const cachedMatchesHandle =
+          Boolean(cached?.features) &&
+          (descriptorHandle !== undefined
+            ? getUsbHandle(cached?.originalDescriptor) === descriptorHandle
+            : !isReactNativeUsb || Boolean(cached?.hasDeviceAcquire()));
+        const known = cachedMatchesHandle
+          ? cached
+          : getOwningRequestDevice(descriptor, requestQueue);
         const message = known ? toSearchDevice(known) : null;
-        // Do not probe a path an in-flight request already owns. A cache miss is still a
-        // connected device: report the owning request's device, or the path with no identity.
+        // Do not probe a path an in-flight request already owns. A cache miss or handle
+        // mismatch is still a connected device: report the current descriptor with no stale identity.
         deviceList.push(message ?? toSearchDeviceFromDescriptor(descriptor));
       } else {
         try {
