@@ -1,10 +1,7 @@
-import {
-  EDeviceType,
-  EFirmwareType,
-  canonicalizePro2BleAdvertisementName,
-} from '@onekeyfe/hd-shared';
+import { EDeviceType, EFirmwareType } from '@onekeyfe/hd-shared';
 
 import {
+  formatPro2BleDisplayName,
   resolveDeviceBleFirmwareVersion,
   resolveDeviceBleName,
   resolveDeviceBoardVersion,
@@ -250,7 +247,7 @@ export const buildProtocolV2FeaturesPayload = ({
   const serialNo = firstValue(incomingSerialNo, cached?.serialNo) ?? '';
   const label = cached?.label ?? null;
   const rawBleName = firstValue(info?.coprocessor?.bt_adv_name, cached?.bleName);
-  const bleName = rawBleName ? canonicalizePro2BleAdvertisementName(rawBleName) : rawBleName;
+  const bleName = rawBleName ? formatPro2BleDisplayName(rawBleName) : rawBleName;
   const initialized = firstValue(status?.init_states, cached?.initialized) ?? null;
   // passphrase_enabled from a locked Pro2 is not authoritative. Only DeviceStatus
   // after PIN unlock can determine the final passphrase setting.

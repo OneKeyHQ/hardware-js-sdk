@@ -2,6 +2,7 @@ import {
   EDeviceType,
   EFirmwareType,
   canonicalizePro2BleAdvertisementName,
+  isPro2FindMyAdvertisementName,
 } from '@onekeyfe/hd-shared';
 import { Enum_Capability } from '@onekeyfe/hd-transport';
 
@@ -126,13 +127,16 @@ export const resolveDeviceFirmwareType = (features?: DeviceFeaturesInput): EFirm
     : EFirmwareType.Universal;
 };
 
+export const formatPro2BleDisplayName = (value: string): string =>
+  isPro2FindMyAdvertisementName(value) ? value : canonicalizePro2BleAdvertisementName(value);
+
 export const resolveDeviceBleName = (features?: DeviceFeaturesInput): string | null => {
   if (!features) return null;
   const compatible = asCompatibleFeatures(features);
   const bleName =
     firstNonEmptyString(compatible.bleName, compatible.onekey_ble_name, compatible.ble_name) ??
     null;
-  return bleName ? canonicalizePro2BleAdvertisementName(bleName) : null;
+  return bleName ? formatPro2BleDisplayName(bleName) : null;
 };
 
 export const resolveDeviceFirmwareVersion = (features?: DeviceFeaturesInput): string | null => {
