@@ -39,7 +39,10 @@ Transport performs protocol detection after `acquire()` completes the physical c
 
 1. Search and first connection do not pass `connectProtocol`; the protocol is confirmed by the live response. Explicit
    `forceProtocolDetection=true` likewise bypasses an already-bound protocol.
-2. On first detection with no internal hint, V1 `Initialize` is verified first by default; an unconfirmed hint can only change the probe order for this attempt.
+2. On first detection with no internal hint, V1 is probed first by default with read-only `GetFeatures` (so awake or
+   unlocked sessions are not reset); an unconfirmed hint can only change the probe order for this attempt. BLE
+   transports only fall back to a single-shot `Initialize` wake if `GetFeatures` times out on a sleeping legacy V1
+   device.
 3. After a WebUSB V1 probe fails, the connection must be closed and reopened before the V2 probe, so an uncancelled
    `transferIn` does not consume the V2 response.
 4. If both fail, clean up this connection's resources. WebUSB public calls return `DeviceNotFound`; the specific probe

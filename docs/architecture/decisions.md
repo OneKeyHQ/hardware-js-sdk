@@ -170,8 +170,9 @@ Transport connections, frame sequence numbers, device-side `session_id`, and wal
   `DeviceSession` that firmware actually ended up with. Ordinary state mismatch does not return `InvalidSession`.
 - Pro2 `DeviceSessionAskPassphrase` must explicitly carry the input source: host input sends
   `{ on_device: false, passphrase, seed_domains }`; device input sends `{ on_device: true, seed_domains }`.
-  `seed_domains` is sent as `[Standard]` for opening a wallet and non-Cardano calls, and as
-  `[Standard, Cardano]` for Cardano calls. An empty list must not be sent. When Attach PIN is supplemented with Cardano, send an empty host
+  `seed_domains` is sent as `[Standard]` for non-Cardano calls and `openWalletSession` without
+  `deriveCardano: true`, and as `[Standard, Cardano]` for Cardano calls and `openWalletSession` with
+  `deriveCardano: true`. An empty list must not be sent. When Attach PIN is supplemented with Cardano, send an empty host
   passphrase: `AskPassphrase({ passphrase: '', on_device: false, seed_domains: [Standard, Cardano] })`,
   without showing passphrase UI. Firmware clears the attach-pin flag; the SDK still treats the current session as Attach PIN.
   `on_device` must not be omitted, and a device-input flag and a host passphrase must not be sent together. Attach-to-PIN unlock still uses
