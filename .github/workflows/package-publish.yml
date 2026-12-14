@@ -19,6 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.version-info.outputs.version }}
       is_prerelease: ${{ steps.version-info.outputs.is_prerelease }}
+      dist_tag: ${{ steps.release-check.outputs.dist_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,6 +31,11 @@ jobs:
         run: |
           # Get version from core package (assuming independent versioning)
           VERSION=$(node -p "require('./packages/core/package.json').version")
+          # Only X.Y.Z or X.Y.Z-<prerelease>, without build metadata
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            printf '❌ Invalid version in packages/core/package.json: %q\n' "$VERSION"
+            exit 1
+          fi
           echo "📦 Package version: $VERSION"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
@@ -42,10 +48,47 @@ jobs:
             echo "📦 Detected stable version: $VERSION"
           fi
 
+      # Stable versions publish to latest from the default branch, hotfix
+      # versions (X.Y.Z-hotfix[.N]) to hotfix from hotfix/* branches, and other
+      # prereleases to the prerelease_dist_tag input from any branch.
+      - name: Check release branch and dist-tag
+        id: release-check
+        env:
+          VERSION: ${{ steps.version-info.outputs.version }}
+          IS_PRERELEASE: ${{ steps.version-info.outputs.is_prerelease }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PRERELEASE_DIST_TAG: ${{ inputs.prerelease_dist_tag }}
+        run: |
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+              echo "❌ Publish stable versions from the $DEFAULT_BRANCH branch, not $GITHUB_REF"
+              exit 1
+            fi
+            DIST_TAG=latest
+          elif [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-hotfix(\.|$) ]]; then
+            if [[ ! "$GITHUB_REF" =~ ^refs/heads/hotfix/[^/]+$ ]]; then
+              echo "❌ Publish hotfix versions from a hotfix/* branch, not $GITHUB_REF"
+              exit 1
+            fi
+            echo "ℹ️ Hotfix versions always use the hotfix dist-tag; the prerelease_dist_tag input is ignored"
+            DIST_TAG=hotfix
+          else
+            # This job skips the workspace install, so fetch semver for the range check
+            npm install --prefix "$RUNNER_TEMP/semver" --no-save --ignore-scripts --no-audit --no-fund semver@7.7.3
+            if ! NODE_PATH="$RUNNER_TEMP/semver/node_modules" node -e 'const semver = require("semver"); const tag = process.argv[1]; const valid = /^[a-zA-Z][a-zA-Z0-9._-]*$/.test(tag) && tag.toLowerCase() !== "latest" && tag.toLowerCase() !== "hotfix" && semver.validRange(tag) === null; process.exit(valid ? 0 : 1);' "$PRERELEASE_DIST_TAG"; then
+              printf '❌ Invalid prerelease npm dist-tag: %q\n' "$PRERELEASE_DIST_TAG"
+              exit 1
+            fi
+            DIST_TAG=$PRERELEASE_DIST_TAG
+          fi
+          echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
+          echo "✅ v$VERSION will be published with dist-tag $DIST_TAG from $GITHUB_REF"
+
   publish-and-release:
     needs: get-version
     runs-on: ubuntu-latest
-    name: 'Publish v${{ needs.get-version.outputs.version }}'
+    name: 'Publish v${{ needs.get-version.outputs.version }} (${{ needs.get-version.outputs.dist_tag }}) from ${{ github.ref_name }}'
+    environment: npm-publish
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -72,36 +115,24 @@ jobs:
       - name: Publish to NPM
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          PRERELEASE_DIST_TAG: ${{ inputs.prerelease_dist_tag }}
+          VERSION: ${{ needs.get-version.outputs.version }}
+          DIST_TAG: ${{ needs.get-version.outputs.dist_tag }}
         run: |
-          echo "📦 Publishing packages to NPM (v${{ needs.get-version.outputs.version }})..."
-          IS_PRERELEASE=${{ needs.get-version.outputs.is_prerelease }}
-
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            if ! node -e 'const semver = require("semver"); const tag = process.argv[1]; const valid = /^[a-zA-Z][a-zA-Z0-9._-]*$/.test(tag) && tag.toLowerCase() !== "latest" && semver.validRange(tag) === null; process.exit(valid ? 0 : 1);' "$PRERELEASE_DIST_TAG"; then
-              echo "❌ Invalid prerelease npm dist-tag: $PRERELEASE_DIST_TAG"
-              exit 1
-            fi
-            echo "📦 Publishing prerelease with explicit dist-tag: $PRERELEASE_DIST_TAG"
-            yarn publish-packages -y --no-verify-access --dist-tag "$PRERELEASE_DIST_TAG"
-          else
-            echo "📦 Publishing with --dist-tag latest for stable release"
-            yarn publish-packages -y --no-verify-access --dist-tag latest
-          fi
+          echo "📦 Publishing packages to NPM (v$VERSION) with dist-tag: $DIST_TAG"
+          yarn publish-packages -y --no-verify-access --dist-tag "$DIST_TAG"
           echo "✅ Packages published successfully"
 
       - name: Publication Summary
         env:
-          PRERELEASE_DIST_TAG: ${{ inputs.prerelease_dist_tag }}
+          VERSION: ${{ needs.get-version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.get-version.outputs.is_prerelease }}
+          DIST_TAG: ${{ needs.get-version.outputs.dist_tag }}
         run: |
-          VERSION=${{ needs.get-version.outputs.version }}
-          IS_PRERELEASE=${{ needs.get-version.outputs.is_prerelease }}
-
           echo "✅ NPM publication completed successfully"
           echo "📦 Published version: $VERSION"
 
           if [ "$IS_PRERELEASE" = "true" ]; then
-            echo "📦 Prerelease version published with dist-tag: $PRERELEASE_DIST_TAG"
+            echo "📦 Prerelease version published with dist-tag: $DIST_TAG"
             echo "⏭️ Skipping GitHub release creation for prerelease"
           else
             echo "🚀 Stable version published to NPM"
