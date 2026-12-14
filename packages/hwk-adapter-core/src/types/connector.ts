@@ -201,16 +201,33 @@ export interface ConnectorConfig {
   ledgerGenuineCheckWebSocketUrl?: string;
 }
 
+export interface ConnectorConnectOptions {
+  transportType?: ConnectionType;
+  /** Validate a targeted Trezor Features read before establishing a public session. */
+  trezorExpectedDeviceId?: string;
+  /** Same-runtime cancellation. Forward only to connectors that support it. */
+  signal?: AbortSignal;
+  /** Called once the selected connector can cancel its in-flight initialization. */
+  onAbortableConnect?: () => void;
+}
+
+export function assertTrezorDeviceIdentity(expected: string, actual: unknown): void {
+  if (expected && actual === expected) return;
+  throw createHwkError({
+    code: HardwareErrorCode.DeviceMismatch,
+    message: 'Trezor device identity changed',
+    params: { expected, actual: typeof actual === 'string' ? actual : '' },
+  });
+}
+
 export interface IConnector {
   /** Physical connection type this connector uses. Fixed at construction. */
   readonly connectionType: ConnectionType;
   readonly availableTransports?: readonly ConnectionType[];
+  readonly connectSupportsAbortSignal?: boolean;
 
   searchDevices(options?: ConnectorSearchDevicesOptions): Promise<ConnectorDevice[]>;
-  connect(
-    deviceId?: string,
-    options?: { transportType: ConnectionType }
-  ): Promise<ConnectorSession>;
+  connect(deviceId?: string, options?: ConnectorConnectOptions): Promise<ConnectorSession>;
   /**
    * Structured form for connectors where a discovery handle and a stable device identity are
    * different concepts. The string form remains for bridge and legacy compatibility.
@@ -271,7 +288,7 @@ export interface IHardwareBridge {
   connect(params: {
     vendor: VendorType;
     deviceId?: string;
-    options?: { transportType: ConnectionType };
+    options?: Pick<ConnectorConnectOptions, 'transportType' | 'trezorExpectedDeviceId'>;
   }): Promise<ConnectorSession>;
   disconnect(params: { vendor: VendorType; sessionId: string }): Promise<void>;
   call(params: {
@@ -331,8 +348,18 @@ export function createBridgedConnector(
   return {
     connectionType,
     searchDevices: options => bridge.searchDevices({ vendor, options }),
-    connect: (deviceId, options) =>
-      bridge.connect({ vendor, deviceId, ...(options ? { options } : {}) }),
+    connect: (deviceId, options) => {
+      const { transportType, trezorExpectedDeviceId } = options ?? {};
+      return bridge.connect({
+        vendor,
+        deviceId,
+        ...(transportType || trezorExpectedDeviceId
+          ? {
+              options: { transportType, ...(trezorExpectedDeviceId && { trezorExpectedDeviceId }) },
+            }
+          : {}),
+      });
+    },
     disconnect: sessionId => bridge.disconnect({ vendor, sessionId }),
     call: (sessionId, method, callParams) => bridge.call({ vendor, sessionId, method, callParams }),
     cancel: sessionId => bridge.cancel({ vendor, sessionId }),
@@ -684,20 +711,34 @@ export function createCombinedConnector(connectors: IConnector[]): IConnector {
     return { owner: deviceOwner.get(first.connectId)!, deviceId: first.connectId };
   };
 
+  const connectChild = (
+    child: IConnector,
+    deviceId?: string,
+    options?: ConnectorConnectOptions
+  ) => {
+    options?.signal?.throwIfAborted();
+    if (child.connectSupportsAbortSignal && options?.signal)
+      return child.connect(deviceId, options);
+    return options?.trezorExpectedDeviceId
+      ? child.connect(deviceId, { trezorExpectedDeviceId: options.trezorExpectedDeviceId })
+      : child.connect(deviceId);
+  };
+
   const connectByExplicitId = async (
     deviceId: string,
-    transportType?: ConnectionType
+    options?: ConnectorConnectOptions
   ): Promise<{ session: ConnectorSession; owner: IConnector }> => {
+    const transportType = options?.transportType;
     const cachedOwner = deviceOwner.get(deviceId);
     if (cachedOwner && onTransport(cachedOwner, transportType)) {
-      return { session: await cachedOwner.connect(deviceId), owner: cachedOwner };
+      return { session: await connectChild(cachedOwner, deviceId, options), owner: cachedOwner };
     }
 
     let lastError: unknown;
     for (const child of connectors) {
       if (!onTransport(child, transportType)) continue;
       try {
-        const session = await child.connect(deviceId);
+        const session = await connectChild(child, deviceId, options);
         deviceOwner.set(deviceId, child);
         return { session, owner: child };
       } catch (error) {
@@ -722,18 +763,20 @@ export function createCombinedConnector(connectors: IConnector[]): IConnector {
     // for a fused connector.
     connectionType: connectors[0].connectionType,
     availableTransports: [...new Set(connectors.map(child => child.connectionType))],
+    connectSupportsAbortSignal: connectors.some(child => child.connectSupportsAbortSignal),
 
     searchDevices: options => searchDevices(options),
 
     connect: async (deviceId, options) => {
+      options?.signal?.throwIfAborted();
       let owner: IConnector;
       let session: ConnectorSession;
       if (deviceId) {
-        ({ session, owner } = await connectByExplicitId(deviceId, options?.transportType));
+        ({ session, owner } = await connectByExplicitId(deviceId, options));
       } else {
         const resolved = await resolveOwner(undefined, options?.transportType);
         owner = resolved.owner;
-        session = await owner.connect(resolved.deviceId);
+        session = await connectChild(owner, resolved.deviceId, options);
       }
       // Use the owner resolved during connect — re-deriving via
       // session.deviceInfo.connectId breaks for ephemeral-id transports (the id

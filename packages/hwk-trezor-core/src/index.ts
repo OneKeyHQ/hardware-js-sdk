@@ -631,6 +631,10 @@ export class TrezorDeviceSession {
     return this.currentFeatures;
   }
 
+  cacheFeatures(features: Record<string, unknown>): void {
+    this.currentFeatures = features;
+  }
+
   /**
    * Whether this device speaks THP (v2). THP supports multiple host-managed
    * application sessions per channel (passphrase sessions); v1 does not — its
@@ -645,23 +649,17 @@ export class TrezorDeviceSession {
     return this.thpState;
   }
 
-  async initialize(): Promise<Record<string, unknown>> {
+  async initialize({ preferThp = false } = {}): Promise<Record<string, unknown>> {
     this.log('info', 'session.initialize.start', {
       connectionType: this.connectionType ?? 'unknown',
       chunkSize: this.chunkSize,
       thp: !!this.thpOptions,
     });
-    // Protocol selection (pre-e01d9d61 behavior, restored):
-    //   1. Send v1 `Initialize`.
-    //   2. If the device replies `Failure_InvalidProtocol` (THP-only firmware
-    //      like Safe 7), re-enter on THP.
-    //   3. Otherwise the response IS `Features` — stay on v1.
-    // No v1 `Cancel` pre-flush: that needs a cancellable read to recover from a
-    // non-responding device. node-usb (trezor-suite) can cancel an in-flight
-    // transfer; WebUSB cannot, so the Cancel read-retry loop leaks pending
-    // transferIns that jam every later transfer on this device. v1 `Initialize`
-    // is a single write+read and the THP device answers it with
-    // `Failure_InvalidProtocol`, so the probe works without the flush.
+    if (preferThp && this.thpOptions) {
+      return this.initializeThp();
+    }
+
+    // The default v1 probe accepts Features or an explicit request for THP.
     this.protocol = 'v1';
     const optsLogger = (
       this.thpOptions as { logger?: TrezorThpSessionOptions['logger'] } | undefined
@@ -715,7 +713,11 @@ export class TrezorDeviceSession {
     return this.currentFeatures;
   }
 
-  async call(name: string, data: Record<string, unknown> = {}) {
+  async call(
+    name: string,
+    data: Record<string, unknown> = {},
+    { cacheFeatures = true }: { cacheFeatures?: boolean } = {}
+  ) {
     if (!this.core) {
       await this.initialize();
     }
@@ -794,7 +796,8 @@ export class TrezorDeviceSession {
       }
 
       if (name === 'GetFeatures') {
-        this.currentFeatures = expectMessage(response, 'Features').message;
+        const features = expectMessage(response, 'Features').message;
+        if (cacheFeatures) this.cacheFeatures(features);
       }
 
       return response;

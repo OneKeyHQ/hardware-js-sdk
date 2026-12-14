@@ -244,6 +244,64 @@ describe('TrezorConnectorBase device resolution', () => {
   });
 });
 
+describe('TrezorConnectorBase targeted Features', () => {
+  const device = { connectId: 'link', deviceId: 'expected', name: 'Trezor', model: 'T3W1' };
+  const initial = trezorFeatures({ device_id: 'expected', label: 'Original' });
+
+  it('rejects the wrong identity during initialization without publishing', async () => {
+    const connector = new SessionBackedTestTrezorConnector([device], initial);
+    const listener = jest.fn();
+    connector.on(DEVICE.FEATURES, listener);
+    connector.on('device-connect', listener);
+
+    await expect(
+      connector.connect(device.connectId, { trezorExpectedDeviceId: 'different' })
+    ).rejects.toMatchObject({ code: HardwareErrorCode.DeviceMismatch });
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('publishes only an accepted snapshot and reuses it for ordinary reads', async () => {
+    const latest = { ...initial, label: '' };
+    const connector = new SessionBackedTestTrezorConnector([device], initial, [
+      { type: 'Features', message: { ...initial, device_id: 'different' } },
+      { type: 'Features', message: latest },
+    ]);
+    const session = await connector.connect(device.connectId);
+    const listener = jest.fn();
+    connector.on(DEVICE.FEATURES, listener);
+    const args = { expectedDeviceId: 'expected', refresh: true };
+
+    await expect(connector.call(session.sessionId, '__readFeatures', args)).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceMismatch },
+    });
+    const snapshot = (await callConnector(
+      connector,
+      session.sessionId,
+      '__readFeatures',
+      args
+    )) as {
+      id: number;
+    };
+    expect(listener).not.toHaveBeenCalled();
+    await expect(callConnector(connector, session.sessionId, 'getFeatures', {})).resolves.toEqual(
+      initial
+    );
+    listener.mockClear();
+
+    await expect(
+      callConnector(connector, session.sessionId, '__acceptFeatures', snapshot.id)
+    ).resolves.toEqual(latest);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith({
+      device: expect.objectContaining({ features: latest, name: '' }),
+    });
+    await expect(callConnector(connector, session.sessionId, 'getFeatures', {})).resolves.toEqual(
+      latest
+    );
+  });
+});
+
 describe('TrezorConnectorBase device settings', () => {
   it('dispatches ApplySettings and refreshes features', async () => {
     const connector = new SessionBackedTestTrezorConnector(

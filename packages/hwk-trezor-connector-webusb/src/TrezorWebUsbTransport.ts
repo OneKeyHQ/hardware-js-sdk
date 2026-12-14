@@ -219,9 +219,10 @@ export class TrezorWebUsbTransport {
 
   async connect(connectId: string): Promise<USBDevice> {
     const existing = this._connected.get(connectId);
-    if (existing) {
+    if (existing?.opened && this._isInterfaceClaimed(existing, TREZOR_USB_INTERFACE_ID)) {
       return existing;
     }
+    this._connected.delete(connectId);
 
     const trezorDevices = (await this._usb.getDevices()).filter(isTrezorDevice);
     const device = trezorDevices.find((d, index) => resolveConnectId(d, index) === connectId);
@@ -277,7 +278,7 @@ export class TrezorWebUsbTransport {
     return device;
   }
 
-  async disconnect(connectId: string): Promise<void> {
+  async disconnect(connectId: string, { abortTransfers = false } = {}): Promise<void> {
     const device = this._connected.get(connectId);
     this._connected.delete(connectId);
     if (!device) return;
@@ -285,8 +286,13 @@ export class TrezorWebUsbTransport {
     // re-enumerates the device and orphans the handle, wedging a THP device
     // (Safe 7) so the next connect's first transferOut hangs. Suite resets here
     // but over node-usb (a clean libusb port reset). releaseInterface + close
-    // is the clean WebUSB teardown.
-    if (device.opened && this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)) {
+    // is the normal teardown. For stalled initialization, close directly to
+    // cancel pending transfers and release all claims together.
+    if (
+      !abortTransfers &&
+      device.opened &&
+      this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)
+    ) {
       try {
         await device.releaseInterface(TREZOR_USB_INTERFACE_ID);
       } catch (error) {
