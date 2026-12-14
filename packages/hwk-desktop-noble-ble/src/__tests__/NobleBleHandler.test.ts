@@ -215,6 +215,27 @@ describe('NobleBleHandler', () => {
     await handler.dispose();
   });
 
+  test('forwards OS Bluetooth state changes over IPC until the renderer is disposed', async () => {
+    const noble = new FakeNoble();
+    const send = jest.fn();
+    const support = initThirdPartyBleSupport(
+      { send },
+      {
+        ipcMain: new FakeIpcMain(),
+        nobleFactory: () => noble,
+      }
+    );
+
+    await support.handler.checkAvailability();
+    noble.emit('stateChange', 'poweredOff');
+    expect(send).toHaveBeenCalledWith(THIRD_PARTY_BLE_CHANNELS.availabilityChanged, 'poweredOff');
+
+    await support.dispose();
+    noble.emit('stateChange', 'poweredOn');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(noble.listenerCount('stateChange')).toBe(0);
+  });
+
   test('scan starts a continuous scan and returns the current snapshot', async () => {
     const peripheral = new FakePeripheral('id-1', { localName: 'Trezor Safe 7' });
     const noble = new FakeNoble([peripheral]);

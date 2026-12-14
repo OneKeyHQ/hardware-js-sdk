@@ -114,6 +114,87 @@ describe('TrezorAdapter', () => {
     return connected.payload;
   }
 
+  it('disconnects BLE operations while preserving a USB connection acquired for onboarding', async () => {
+    const connector: IConnector = {
+      ...createConnector(),
+      connectionType: 'usb',
+      availableTransports: ['usb', 'ble'],
+    };
+    const usb = trezorSession('usb-session', { connectId: 'usb-device', connectionType: 'usb' });
+    const ble = trezorSession('ble-session');
+    (connector.searchDevices as SearchDevicesMock).mockImplementation(async options =>
+      [usb, ble]
+        .map(session => session.deviceInfo)
+        .filter(
+          device => !options?.transportType || device.connectionType === options.transportType
+        )
+    );
+    (connector.connect as ConnectMock).mockImplementation(async id =>
+      id === 'usb-device' ? usb : ble
+    );
+    (connector.call as CallMock).mockResolvedValue({
+      success: true,
+      payload: { device_id: 'safe-7' },
+    });
+    let bleAllowed = true;
+    const adapter = new TrezorAdapter(connector, {
+      isTransportAllowed: transport => transport === 'usb' || bleAllowed,
+    });
+    await adapter.searchDevices();
+    const bleOperation = await connectOperation(adapter);
+    const usbOperation = await connectOperation(adapter, 'usb-device');
+    const usbCall = deferNext<{ success: true; payload: { device_id: string } }>();
+    (connector.call as CallMock).mockImplementationOnce(usbCall.next);
+    const features = adapter.getFeatures(usbOperation);
+    await usbCall.started;
+
+    bleAllowed = false;
+    await adapter.disconnectTransport('ble');
+
+    expect(connector.disconnect).toHaveBeenCalledTimes(1);
+    expect(connector.disconnect).toHaveBeenCalledWith('ble-session');
+    usbCall.resolve({ success: true, payload: { device_id: 'safe-7' } });
+    await expect(features).resolves.toMatchObject({ success: true });
+    await expect(adapter.getFeatures(bleOperation)).resolves.toMatchObject({
+      success: false,
+      payload: { code: HardwareErrorCode.OperationEnded },
+    });
+    await expect(adapter.getFeatures(usbOperation)).resolves.toMatchObject({ success: true });
+    await expect(
+      adapter.getFeatures('safe-7', {
+        expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' },
+        knownConnections: [{ transport: 'ble', connectId: 'safe-7' }],
+      })
+    ).resolves.toMatchObject({ success: true });
+    expect(connector.call).toHaveBeenLastCalledWith(
+      'usb-session',
+      'getFeatures',
+      expect.anything()
+    );
+
+    adapter.on(UI_REQUEST.REQUEST_DEVICE_PERMISSION, ({ payload }) => {
+      adapter.uiResponse({
+        type: UI_RESPONSE.RECEIVE_DEVICE_PERMISSION,
+        payload:
+          payload.transportType === 'ble'
+            ? { granted: false, reason: 'bluetoothTurnedOff' }
+            : { granted: true },
+      });
+    });
+    await expect(adapter.searchDevices({ transportType: 'ble' })).rejects.toMatchObject({
+      params: { permissionDeniedReason: 'bluetoothTurnedOff' },
+    });
+    await expect(
+      adapter.bindBleDevice({
+        identity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' },
+      })
+    ).resolves.toMatchObject({
+      success: false,
+      payload: { params: { permissionDeniedReason: 'bluetoothTurnedOff' } },
+    });
+    await adapter.dispose();
+  });
+
   type ConnectorSession = Awaited<ReturnType<IConnector['connect']>>;
 
   function trezorSession(
@@ -2165,6 +2246,154 @@ describe('TrezorAdapter', () => {
     expect(connector.call).toHaveBeenCalledWith('safe-7-session', 'getFeatures', {});
   });
 
+  it.each([
+    ['usb', 'New label'],
+    ['ble', ''],
+  ] as const)(
+    'refreshes the label on a warm %s session only when requested',
+    async (transport, label) => {
+      const { connector, adapter } = setup({ ...createConnector(), connectionType: transport });
+      (connector.connect as ConnectMock).mockResolvedValueOnce(
+        trezorSession('safe-7-session', { connectionType: transport })
+      );
+      const operationId = await connectOperation(adapter);
+      const call = connector.call as CallMock;
+      const options = {
+        operationId,
+        expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' } as const,
+      };
+      const features = { device_id: 'safe-7', label };
+      call
+        .mockResolvedValueOnce({ device_id: 'safe-7', label: 'Cached label' })
+        .mockResolvedValueOnce({ id: 1, features })
+        .mockResolvedValueOnce(features);
+
+      await expect(adapter.getFeatures(operationId, options)).resolves.toEqual({
+        success: true,
+        payload: { device_id: 'safe-7', label: 'Cached label' },
+      });
+      await expect(
+        adapter.getFeatures(operationId, { ...options, refresh: true })
+      ).resolves.toEqual({
+        success: true,
+        payload: { device_id: 'safe-7', label },
+      });
+      expect(call.mock.calls).toEqual([
+        ['safe-7-session', 'getFeatures', {}],
+        ['safe-7-session', '__readFeatures', { expectedDeviceId: 'safe-7', refresh: true }],
+        ['safe-7-session', '__acceptFeatures', 1],
+      ]);
+      expect(connector.connect).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each(['usb', 'ble'] as const)(
+    'uses freshly initialized features for a cold %s name read',
+    async transport => {
+      const { connector, adapter } = setup({ ...createConnector(), connectionType: transport });
+      const session = trezorSession('safe-7-session', { connectionType: transport });
+      (connector.searchDevices as SearchDevicesMock).mockResolvedValueOnce([session.deviceInfo]);
+      (connector.connect as ConnectMock).mockResolvedValueOnce(session);
+      const features = { device_id: 'safe-7', label: 'Initialized label' };
+      (connector.call as CallMock)
+        .mockResolvedValueOnce({ id: 1, features })
+        .mockResolvedValueOnce(features);
+
+      await expect(
+        adapter.getFeatures('', {
+          refresh: true,
+          expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' },
+          knownConnections: [{ transport, connectId: 'safe-7' }],
+          supportedTransports: [transport],
+          allowDeviceSelection: false,
+        })
+      ).resolves.toMatchObject({ success: true, payload: { label: 'Initialized label' } });
+      expect(connector.connect).toHaveBeenCalledTimes(1);
+      expect((connector.call as CallMock).mock.calls).toEqual([
+        ['safe-7-session', '__readFeatures', { expectedDeviceId: 'safe-7', refresh: false }],
+        ['safe-7-session', '__acceptFeatures', 1],
+      ]);
+    }
+  );
+
+  it('does not refresh features when the expected Trezor is unavailable', async () => {
+    const { connector, adapter } = setup({ ...createConnector(), connectionType: 'usb' });
+    (connector.searchDevices as SearchDevicesMock).mockResolvedValueOnce([]);
+
+    await expect(
+      adapter.getFeatures('', {
+        refresh: true,
+        expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' },
+        supportedTransports: ['usb'],
+        allowDeviceSelection: false,
+      })
+    ).resolves.toMatchObject({
+      success: false,
+      payload: { code: HardwareErrorCode.DeviceNotFound },
+    });
+    expect(connector.connect).not.toHaveBeenCalled();
+    expect(connector.call).not.toHaveBeenCalled();
+  });
+
+  it('returns the original refresh failure without falling back or retrying', async () => {
+    const { connector, adapter } = setup();
+    await adapter.connectDevice('safe-7');
+    (connector.call as CallMock).mockRejectedValueOnce(
+      Object.assign(new Error('USB read timed out'), { code: HardwareErrorCode.OperationTimeout })
+    );
+
+    await expect(adapter.getFeatures('safe-7', { refresh: true })).resolves.toMatchObject({
+      success: false,
+      payload: { code: HardwareErrorCode.OperationTimeout, error: 'USB read timed out' },
+    });
+    expect(connector.call).toHaveBeenCalledTimes(1);
+    expect(connector.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a refreshed label carrying a different device identity', async () => {
+    const { connector, adapter } = setup();
+    const operationId = await connectOperation(adapter);
+    (connector.call as CallMock).mockResolvedValueOnce({
+      id: 1,
+      features: { device_id: 'other-device', label: 'Another label' },
+    });
+
+    await expect(
+      adapter.getFeatures(operationId, {
+        refresh: true,
+        expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' },
+      })
+    ).resolves.toMatchObject({
+      success: false,
+      payload: { code: HardwareErrorCode.DeviceMismatch },
+    });
+    expect(connector.call).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards a refreshed label received after its connection ended', async () => {
+    const { connector, adapter } = setup();
+    const operationId = await connectOperation(adapter);
+    const lateReply = deferNext<{ id: number; features: { device_id: string; label: string } }>();
+    (connector.call as CallMock).mockImplementationOnce(lateReply.next);
+
+    const result = adapter.getFeatures(operationId, {
+      refresh: true,
+      expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' },
+    });
+    await lateReply.started;
+    const disconnected = (connector.on as jest.Mock).mock.calls.find(
+      ([event]) => event === 'device-disconnect'
+    )?.[1];
+    disconnected({ connectId: 'safe-7' });
+    lateReply.resolve({ id: 1, features: { device_id: 'safe-7', label: 'Late label' } });
+
+    await expect(result).resolves.toMatchObject({
+      success: false,
+      payload: { code: HardwareErrorCode.OperationEnded, params: { reason: 'disconnect' } },
+    });
+    expect(connector.call).toHaveBeenCalledTimes(1);
+  });
+
   it('maps Trezor THP locked-after-PIN-cancel failure to PinCancelled', async () => {
     const { connector, adapter } = setup();
     await adapter.connectDevice('safe-7');
@@ -2442,37 +2671,41 @@ describe('TrezorAdapter', () => {
     expect(handlers.get('ui-event')?.size ?? 0).toBe(0);
   });
 
-  it('waits for a cancelled raw connector call before dispose resets the connector', async () => {
-    const { connector, adapter } = setup();
-    const operationId = await connectOperation(adapter);
-    const resolveRawCall = holdNextCall(connector);
-    jest.clearAllMocks();
+  it.each([false, true])(
+    'waits for a cancelled raw connector call before dispose resets the connector (refresh: %s)',
+    async refresh => {
+      const { connector, adapter } = setup();
+      const operationId = await connectOperation(adapter);
+      const resolveRawCall = holdNextCall(connector);
+      jest.clearAllMocks();
 
-    const pending = adapter.getFeatures(operationId, {
-      operationId,
-      expectedDeviceIdentity: {
-        vendor: 'trezor',
-        type: 'deviceId',
-        value: 'safe-7',
-      },
-    });
-    await new Promise(resolve => setImmediate(resolve));
-    adapter.cancel(operationId);
-    await expect(pending).resolves.toMatchObject({
-      success: false,
-      payload: { code: HardwareErrorCode.UserAborted },
-    });
+      const pending = adapter.getFeatures(operationId, {
+        refresh,
+        operationId,
+        expectedDeviceIdentity: {
+          vendor: 'trezor',
+          type: 'deviceId',
+          value: 'safe-7',
+        },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      adapter.cancel(operationId);
+      await expect(pending).resolves.toMatchObject({
+        success: false,
+        payload: { code: HardwareErrorCode.UserAborted },
+      });
 
-    const disposing = adapter.dispose();
-    await new Promise(resolve => setImmediate(resolve));
-    expect(connector.disconnect).not.toHaveBeenCalled();
-    expect(connector.reset).not.toHaveBeenCalled();
+      const disposing = adapter.dispose();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(connector.disconnect).not.toHaveBeenCalled();
+      expect(connector.reset).not.toHaveBeenCalled();
 
-    resolveRawCall({ label: 'late result' });
-    await disposing;
-    expect(connector.disconnect).toHaveBeenCalledWith('safe-7-session');
-    expect(connector.reset).toHaveBeenCalledTimes(1);
-  });
+      resolveRawCall({ label: 'late result' });
+      await disposing;
+      expect(connector.disconnect).toHaveBeenCalledWith('safe-7-session');
+      expect(connector.reset).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('cancelling an idle connection does not broadcast a connector UI cancellation', async () => {
     const { connector, adapter } = setup();
@@ -3416,6 +3649,64 @@ describe('TrezorAdapter', () => {
     expect(connector.connect).toHaveBeenCalledTimes(1);
     expect(connector.call).toHaveBeenCalledTimes(2);
   });
+
+  it.each(['before dispatch', 'after dispatch', 'explicit release'] as const)(
+    'preserves the outcome of a BLE operation ended %s',
+    async phase => {
+      const { connector, adapter } = setup();
+      const operationId = await connectOperation(adapter);
+      const beforeDispatch = phase === 'before dispatch';
+      const explicit = phase === 'explicit release';
+      const lateReply = deferNext<{ protocol: string; thpSessionId: string; signature: string }>();
+      const call = connector.call as CallMock;
+      if (!beforeDispatch) {
+        call.mockResolvedValueOnce({ protocol: 'thp', thpSessionId: 'signing-session' });
+      }
+      call.mockImplementationOnce(lateReply.next);
+
+      const response = adapter.evmSignMessage(operationId, 'safe-7', {
+        path: EVM_PATH,
+        message: 'hello',
+        operationId,
+        useEmptyPassphrase: true,
+      });
+      await lateReply.started;
+      const ending = explicit
+        ? adapter.releaseOperation(operationId)
+        : adapter.disconnectTransport('ble');
+      try {
+        const result = await response;
+        const ambiguous = !beforeDispatch && !explicit;
+        expect(result).toMatchObject({
+          success: false,
+          payload: {
+            code: HardwareErrorCode.OperationEnded,
+            recovery: { scope: ambiguous ? 'unknown' : 'operation' },
+            params: {
+              operationId,
+              reason: explicit ? 'explicit' : 'disconnect',
+              ...(ambiguous && { operationMayHaveCompleted: true, method: 'evmSignMessage' }),
+            },
+          },
+        });
+        if (!ambiguous) {
+          expect(result).not.toMatchObject({
+            payload: { params: { operationMayHaveCompleted: true } },
+          });
+        }
+      } finally {
+        lateReply.resolve({
+          protocol: 'thp',
+          thpSessionId: 'signing-session',
+          signature: 'signed',
+        });
+        await ending;
+      }
+      expect(call.mock.calls.filter(([, method]) => method === 'evmSignMessage')).toHaveLength(
+        beforeDispatch ? 0 : 1
+      );
+    }
+  );
 
   // Upstream switched DeviceJobQueue from per-device-parallel with preemption
   // to global FIFO with rejectIfBusy. The two replacement cases below pin the

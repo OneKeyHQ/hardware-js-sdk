@@ -340,6 +340,12 @@ export interface NobleBleHandlerOptions {
 export class NobleBleHandler {
   private _noble: NobleLike | undefined;
 
+  private _onAvailabilityChanged?: (state: string) => void;
+
+  private readonly _handleStateChange = (state: string): void => {
+    this._onAvailabilityChanged?.(state);
+  };
+
   private readonly _factory: NobleFactory;
 
   private readonly _windowsPairing?: WindowsBlePairing;
@@ -441,20 +447,34 @@ export class NobleBleHandler {
     this._onDeviceDisconnected = handler;
   }
 
+  setAvailabilityChangedListener(handler: (state: string) => void): void {
+    if (!this._onAvailabilityChanged) {
+      this._noble?.on('stateChange', this._handleStateChange);
+    }
+    this._onAvailabilityChanged = handler;
+  }
+
+  private _useNoble(noble: NobleLike): void {
+    this._noble?.removeListener('stateChange', this._handleStateChange);
+    this._noble = noble;
+    this._nobleInstances.add(noble);
+    if (this._onAvailabilityChanged) noble.on('stateChange', this._handleStateChange);
+  }
+
   async init(): Promise<void> {
     this._assertActive();
     if (this._initialized) return;
     if (this._initPromise) return this._initPromise;
     this._initPromise = (async () => {
-      this._noble ??= this._factory();
-      this._nobleInstances.add(this._noble);
+      if (!this._noble) this._useNoble(this._factory());
+      const noble = this._requireNoble();
       this._discoverHandler ??= peripheral => {
         this._discovered.set(peripheral.id, peripheral);
         this._lastSeen.set(peripheral.id, Date.now());
         this._rememberServiceUuids(peripheral);
       };
-      this._noble.removeListener('discover', this._discoverHandler);
-      this._noble.on('discover', this._discoverHandler);
+      noble.removeListener('discover', this._discoverHandler);
+      noble.on('discover', this._discoverHandler);
       await this._waitForPoweredOn(THIRD_PARTY_BLE_POWER_ON_TIMEOUT_MS);
       this._assertActive();
       this._initialized = true;
@@ -470,8 +490,7 @@ export class NobleBleHandler {
     this._assertActive();
     if (!this._noble) {
       try {
-        this._noble = this._factory();
-        this._nobleInstances.add(this._noble);
+        this._useNoble(this._factory());
       } catch {
         return { available: false, state: 'unsupported', initialized: false };
       }
@@ -618,8 +637,7 @@ export class NobleBleHandler {
       // The default factory returns the stuck module singleton; `withBindings()`
       // mints a new instance. Injected factories are assumed to return fresh ones.
       const fresh = this._createFreshNoble();
-      this._noble = fresh;
-      this._nobleInstances.add(fresh);
+      this._useNoble(fresh);
       if (this._discoverHandler) {
         fresh.on('discover', this._discoverHandler);
       }
@@ -1308,6 +1326,8 @@ export class NobleBleHandler {
     this._scanning = false;
     this._onNotification = undefined;
     this._onDeviceDisconnected = undefined;
+    this._onAvailabilityChanged = undefined;
+    this._noble?.removeListener('stateChange', this._handleStateChange);
     const connections = Array.from(this._connectAttempts);
     for (const attempt of connections) {
       attempt.abandon(shuttingDownError());

@@ -20,6 +20,7 @@ export const THIRD_PARTY_BLE_CHANNELS = {
   notification: '$onekey-3p-ble-notification',
   /** push event: main → renderer when device disconnects unexpectedly */
   disconnected: '$onekey-3p-ble-disconnected',
+  availabilityChanged: '$onekey-3p-ble-availability-changed',
 } as const;
 
 export type ThirdPartyBleChannel =

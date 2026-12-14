@@ -107,6 +107,10 @@ export function initThirdPartyBleSupport(
     webContents.send(THIRD_PARTY_BLE_CHANNELS.disconnected, id);
   });
 
+  handler.setAvailabilityChangedListener(state => {
+    webContents.send(THIRD_PARTY_BLE_CHANNELS.availabilityChanged, state);
+  });
+
   const handle = <T>(channel: string, fn: (...args: any[]) => Promise<T> | T): void => {
     ipcMain.handle(channel, async (_event, ...args) => {
       if (disposed) throw new Error('Third-party BLE is shutting down');
