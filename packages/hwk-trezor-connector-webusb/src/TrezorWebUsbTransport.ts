@@ -222,7 +222,6 @@ export class TrezorWebUsbTransport {
     if (existing?.opened && this._isInterfaceClaimed(existing, TREZOR_USB_INTERFACE_ID)) {
       return existing;
     }
-    this._connected.delete(connectId);
 
     const trezorDevices = (await this._usb.getDevices()).filter(isTrezorDevice);
     const device = trezorDevices.find((d, index) => resolveConnectId(d, index) === connectId);
@@ -274,7 +273,11 @@ export class TrezorWebUsbTransport {
       }
     }
 
+    const previous = this._connected.get(connectId);
     this._connected.set(connectId, device);
+    if (previous?.opened && previous !== device) {
+      await this._safeReleaseAndClose(connectId, previous);
+    }
     return device;
   }
 
@@ -390,8 +393,7 @@ export class TrezorWebUsbTransport {
     return device;
   }
 
-  // Release+close a device we opened but never registered in `_connected`
-  // (e.g. connect() failing after open()), which disconnect() can't clean up.
+  // Release a handle that disconnect() no longer owns, such as a failed open or replaced handle.
   private async _safeReleaseAndClose(connectId: string, device: USBDevice): Promise<void> {
     try {
       if (device.opened && this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)) {

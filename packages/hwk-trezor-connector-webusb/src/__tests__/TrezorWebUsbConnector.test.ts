@@ -220,6 +220,64 @@ describe('TrezorWebUsbConnector', () => {
       }
     );
 
+    test('reports abortability only during initialization, including after a reconnect', async () => {
+      const device = new FakeUSBDevice({ productName: 'Trezor Safe 7' });
+      const usb = new FakeUSB([device]);
+      const connector = new TrezorWebUsbConnector({
+        thp,
+        transportOptions: { usb: usb as unknown as USB },
+      });
+      const controller = new AbortController();
+      const onAbortableConnect = jest.fn();
+      let releaseFirstSetup!: () => void;
+      const firstSetup = new Promise<void>(resolve => {
+        releaseFirstSetup = resolve;
+      });
+      const claim = device.claimInterface.getMockImplementation()!;
+      device.claimInterface.mockImplementationOnce(async index => {
+        await firstSetup;
+        await claim(index);
+      });
+      let releaseSecondSetup!: () => void;
+      const secondSetup = new Promise<void>(resolve => {
+        releaseSecondSetup = resolve;
+      });
+      let secondSetupStarted = false;
+      usb.getDevices.mockImplementation(async () => {
+        if (device.close.mock.calls.length > 0) {
+          secondSetupStarted = true;
+          await secondSetup;
+        }
+        return [device] as unknown as USBDevice[];
+      });
+      device.transferOut.mockImplementationOnce(() => new Promise(() => {}));
+      const result = expect(
+        connector.connect(device.serialNumber, {
+          signal: controller.signal,
+          onAbortableConnect,
+        })
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      try {
+        await waitForIo(() => device.claimInterface.mock.calls.length === 1);
+        expect(onAbortableConnect).not.toHaveBeenCalled();
+        releaseFirstSetup();
+        await waitForIo(() => device.transferOut.mock.calls.length === 1);
+        expect(onAbortableConnect).toHaveBeenCalledTimes(1);
+        const [isAbortable] = onAbortableConnect.mock.calls[0];
+        expect(isAbortable()).toBe(true);
+        jest.advanceTimersByTime(5000);
+        await waitForIo(() => secondSetupStarted);
+        expect(isAbortable()).toBe(false);
+      } finally {
+        controller.abort();
+        releaseFirstSetup();
+        releaseSecondSetup();
+        await result;
+      }
+      expect(device.opened).toBe(false);
+      expect(device.transferOut).toHaveBeenCalledTimes(1);
+    });
+
     test('cancels the second write through the combined connector and closes the USB handle', async () => {
       const device = new FakeUSBDevice({ productName: 'Trezor Safe 7' });
       const usb = new FakeUSB([device]);
@@ -644,6 +702,42 @@ describe('TrezorWebUsbConnector', () => {
       code: HardwareErrorCode.UserAborted,
       message: 'No device selected',
     });
+  });
+
+  test.each(['enumeration', 'missing', 'claim'] as const)(
+    'can close a previously owned handle after %s fails during reclaim',
+    async phase => {
+      const device = new FakeUSBDevice();
+      const usb = new FakeUSB([device]);
+      const transport = new TrezorWebUsbTransport({ usb: usb as unknown as USB });
+      await transport.connect(device.serialNumber);
+      (device.configuration!.interfaces[0] as { claimed: boolean }).claimed = false;
+      if (phase === 'enumeration')
+        usb.getDevices.mockRejectedValueOnce(new Error('enumeration failed'));
+      if (phase === 'missing') usb.getDevices.mockResolvedValueOnce([]);
+      if (phase === 'claim') device.claimInterface.mockRejectedValueOnce(new Error('claim failed'));
+
+      await expect(transport.connect(device.serialNumber)).rejects.toThrow();
+      await transport.disconnect(device.serialNumber);
+      expect(device.opened).toBe(false);
+      expect(device.close).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test('closes the formerly owned handle when a different USB object replaces it', async () => {
+    const original = new FakeUSBDevice();
+    const replacement = new FakeUSBDevice();
+    const usb = new FakeUSB([original]);
+    const transport = new TrezorWebUsbTransport({ usb: usb as unknown as USB });
+    await transport.connect(original.serialNumber);
+    (original.configuration!.interfaces[0] as { claimed: boolean }).claimed = false;
+    usb.getDevices.mockResolvedValueOnce([replacement] as unknown as USBDevice[]);
+
+    await expect(transport.connect(original.serialNumber)).resolves.toBe(replacement);
+    expect(original.close).toHaveBeenCalledTimes(1);
+    expect(replacement.close).not.toHaveBeenCalled();
+    await transport.disconnect(original.serialNumber);
+    expect(replacement.close).toHaveBeenCalledTimes(1);
   });
 
   // A browser DOMException is an Error with a legacy numeric `code` (8, 18, even 0) that

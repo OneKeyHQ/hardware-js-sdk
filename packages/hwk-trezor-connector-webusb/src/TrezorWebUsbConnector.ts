@@ -108,10 +108,19 @@ export class TrezorWebUsbConnector extends TrezorConnectorBase {
 
   async connect(deviceId?: string, options?: ConnectorConnectOptions): Promise<ConnectorSession> {
     options?.signal?.throwIfAborted();
-    options?.onAbortableConnect?.();
+    let abortable = false;
+    let notifyAbortable = options?.onAbortableConnect;
+    const connectOptions = options && {
+      ...options,
+      onAbortableConnect: () => {
+        abortable = true;
+        notifyAbortable?.(() => abortable);
+        notifyAbortable = undefined;
+      },
+    };
     let reconnectId: string;
     try {
-      return await super.connect(deviceId, options);
+      return await super.connect(deviceId, connectOptions);
     } catch (error) {
       if (!(error instanceof Safe7InitialWriteTimeout)) throw error;
       const target = error.reconnectId;
@@ -121,8 +130,9 @@ export class TrezorWebUsbConnector extends TrezorConnectorBase {
       reconnectId = target;
     }
 
+    abortable = false;
     try {
-      return await super.connect(reconnectId, options);
+      return await super.connect(reconnectId, connectOptions);
     } catch (error) {
       if (!(error instanceof Safe7InitialWriteTimeout)) throw error;
       throw createHwkError({
