@@ -119,7 +119,7 @@ export type DeviceAuthenticityResult = {
 
 /** Persisted connection hints, never proof of device or wallet identity. */
 export type KnownDeviceConnection =
-  | { transport: 'usb' | 'ble'; connectId: string }
+  | { transport: HardwareConnectionTransport; connectId: string }
   | { transport: 'qr' };
 
 /** Opaque host lookup identifiers. Never forward these to firmware or logs. */
@@ -135,7 +135,7 @@ export interface IHardwareConnectionContext {
   /** False makes discovery fail instead of asking the user to select a new endpoint. */
   allowDeviceSelection?: boolean;
   /** Transports the host's model table allows; discovery never opens others. Omitted = any. */
-  supportedTransports?: readonly ('usb' | 'ble')[];
+  supportedTransports?: readonly HardwareConnectionTransport[];
 }
 
 export type DeviceSelectionContext =

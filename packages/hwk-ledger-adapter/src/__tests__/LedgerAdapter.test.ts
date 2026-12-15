@@ -3097,6 +3097,37 @@ describe('LedgerAdapter', () => {
     });
   });
 
+  it('blocks same-id reconnect until the late close event and closes only once', async () => {
+    await connectOperation();
+    let finish!: () => void;
+    const closing = new Promise<void>(resolve => {
+      finish = resolve;
+    });
+    (connector.disconnect as jest.Mock).mockImplementationOnce(async () => {
+      await closing;
+      connector._emit('device-disconnect', { connectId: 'dev-1' });
+    });
+    const first = adapter.disconnectTransport('usb');
+    const duplicate = adapter.disconnectTransport('usb');
+    await new Promise(resolve => setImmediate(resolve));
+    try {
+      expect(connector.disconnect).toHaveBeenCalledTimes(1);
+      await expect(adapter.connectDevice('dev-1')).resolves.toMatchObject({
+        success: false,
+        payload: { code: HardwareErrorCode.DeviceBusy },
+      });
+    } finally {
+      finish();
+      await Promise.all([first, duplicate]);
+    }
+    const operation = await connectOperation();
+    await expect(adapter.getLedgerFirmwareVersion(operation)).resolves.toMatchObject({
+      success: true,
+    });
+    expect(connector.connect).toHaveBeenCalledTimes(2);
+    expect(connector.disconnect).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ['ble', 'before dispatch', true],
     ['ble', 'after dispatch', true],
@@ -3185,6 +3216,98 @@ describe('LedgerAdapter', () => {
     }
   );
 
+  it('does not iterate unrelated sessions on an explicit target miss', async () => {
+    const allowed = jest.fn(() => true);
+    const sdk = new LedgerAdapter(connector, { isTransportAllowed: allowed });
+    sdk.on(UI_REQUEST.REQUEST_DEVICE_PERMISSION, () =>
+      sdk.uiResponse({ type: UI_RESPONSE.RECEIVE_DEVICE_PERMISSION, payload: { granted: true } })
+    );
+    const miss = async () => {
+      allowed.mockClear();
+      expect((await sdk.getLedgerFirmwareVersion('other-id')).success).toBe(false);
+      return [...allowed.mock.calls];
+    };
+    const withoutSession = await miss();
+    expect((await sdk.connectDevice('dev-1')).success).toBe(true);
+    // An unrelated cached session must not add a transport policy lookup.
+    expect(await miss()).toEqual(withoutSession);
+    expect(connector.call).not.toHaveBeenCalled();
+    await sdk.dispose();
+  });
+
+  describe('USB-first connector permission policy', () => {
+    let usbAllowed = false;
+    const permissions: string[] = [];
+    beforeEach(() => {
+      usbAllowed = false;
+      permissions.length = 0;
+      connector = createMockConnector();
+      Object.defineProperty(connector, 'availableTransports', { value: ['usb', 'ble'] });
+      jest
+        .mocked(connector.searchDevices)
+        .mockResolvedValue([
+          { connectId: 'dev-1', deviceId: '', connectionType: 'ble', name: 'Ledger' },
+        ]);
+      jest
+        .mocked(connector.connect)
+        .mockResolvedValue(ledgerSession('ble-session', { connectionType: 'ble' }));
+      connector.callImpl.mockResolvedValue({ address: EVM_ADDR });
+      adapter = new LedgerAdapter(connector, {
+        isTransportAllowed: transport => transport === 'ble' || usbAllowed,
+      });
+      adapter.on(UI_REQUEST.REQUEST_DEVICE_PERMISSION, ({ payload }) => {
+        permissions.push(payload.transportType);
+        const granted = payload.transportType === 'ble' || usbAllowed;
+        usbAllowed = false;
+        adapter.uiResponse({ type: UI_RESPONSE.RECEIVE_DEVICE_PERMISSION, payload: { granted } });
+      });
+    });
+
+    it.each(['call', 'acquire', 'picker'])(
+      'uses only BLE from cold %s through connection',
+      async entry => {
+        const context = { knownConnections: [{ transport: 'ble', connectId: 'dev-1' }] as const };
+        adapter.on(UI_REQUEST.REQUEST_SELECT_DEVICE, event => {
+          if (jest.mocked(connector.searchDevices).mock.calls.length > 1) {
+            adapter.uiResponse({
+              type: UI_RESPONSE.RECEIVE_SELECT_DEVICE,
+              payload: { requestId: event.payload.requestId, sdkConnectId: 'dev-1' },
+            });
+          }
+        });
+        const result =
+          entry === 'call'
+            ? await adapter.evmGetAddress('', deriveDeviceFingerprint(EVM_ADDR), {
+                ...context,
+                path: "m/44'/60'/0'/0/0",
+              })
+            : await adapter.acquireOperation('', entry === 'picker' ? {} : context);
+        expect(permissions).not.toContain('hid');
+        expect(permissions).toContain('ble');
+        expect(result.success).toBe(true);
+        expect(connector.connect).toHaveBeenCalledWith('dev-1', { transportType: 'ble' });
+        expect(
+          jest.mocked(connector.searchDevices).mock.calls.map(([options]) => options?.transportType)
+        ).toEqual(entry === 'picker' ? ['ble', 'ble'] : []);
+      }
+    );
+
+    it.each([false, true])(
+      'checks USB before and after explicit permission (enabled=%s)',
+      async enabled => {
+        usbAllowed = enabled;
+        await expect(adapter.searchDevices({ transportType: 'usb' })).resolves.toEqual([]);
+        await expect(adapter.connectDevice('usb-id')).resolves.toMatchObject({
+          success: false,
+          payload: { code: HardwareErrorCode.TransportNotAvailable },
+        });
+        expect(permissions).toEqual(enabled ? ['hid'] : []);
+        expect(connector.searchDevices).not.toHaveBeenCalled();
+        expect(connector.connect).not.toHaveBeenCalled();
+      }
+    );
+  });
+
   it.each([false, true])(
     'does not scan or list USB when only BLE is allowed (combined=%s)',
     async combined => {
@@ -3219,7 +3342,93 @@ describe('LedgerAdapter', () => {
     }
   );
 
-  it('preserves the possible completion of an auto-install dispatched before BLE shutdown', async () => {
+  it.each([
+    [false, 'transport'],
+    [true, 'transport'],
+    [false, 'event'],
+    [true, 'event'],
+    [true, 'device only'],
+  ] as const)(
+    'cancels an untargeted install prompt on BLE shutdown (combined=%s, first=%s)',
+    async (combined, first) => {
+      const connector = createMockConnector();
+      const adapter = new LedgerAdapter({
+        ...connector,
+        connectionType: 'ble',
+        ...(combined && { availableTransports: ['usb', 'ble'] as const }),
+      });
+      adapter.on(UI_REQUEST.REQUEST_DEVICE_PERMISSION, () =>
+        adapter.uiResponse({
+          type: UI_RESPONSE.RECEIVE_DEVICE_PERMISSION,
+          payload: { granted: true },
+        })
+      );
+      jest
+        .mocked(connector.connect)
+        .mockResolvedValue(ledgerSession('ble-session', { connectionType: 'ble' }));
+      const prompt = jest.fn();
+      const close = jest.fn();
+      adapter.on(UI_REQUEST.CLOSE_UI_WINDOW, close);
+      adapter.on(UI_REQUEST.REQUEST_INSTALL_APP, prompt);
+      connector.callImpl.mockImplementation(async (_sessionId, method) => {
+        if (method === 'evmSignMessage') {
+          throw createHwkError({
+            code: HardwareErrorCode.AppNotInstalled,
+            message: 'Missing app',
+            appName: 'Ethereum',
+          });
+        }
+        return { address: EVM_ADDR };
+      });
+      try {
+        expect((await adapter.connectDevice('dev-1')).success).toBe(true);
+        const call = adapter.evmSignMessage('', deriveDeviceFingerprint(EVM_ADDR), {
+          path: "m/44'/60'/0'/0/0",
+          message: 'Hello',
+          autoInstallApp: true,
+        });
+        await waitForCondition(() => prompt.mock.calls.length === 1);
+        expect(prompt).toHaveBeenCalledTimes(1);
+        connector._emit('device-disconnect', { connectId: 'other' });
+        expect(close).not.toHaveBeenCalled();
+        if (first === 'transport') await adapter.disconnectTransport('ble');
+        connector._emit('device-disconnect', { connectId: 'dev-1' });
+        if (first === 'event') await adapter.disconnectTransport('ble');
+        adapter.uiResponse({ type: UI_RESPONSE.RECEIVE_INSTALL_APP, payload: { confirmed: true } });
+        const outcome = await settleWithin(call);
+        expect(connector.callImpl.mock.calls.map(([, method]) => method)).not.toContain(
+          'installApp'
+        );
+        expect(outcome).toMatchObject({
+          settled: true,
+          value: { success: false, payload: { code: HardwareErrorCode.UserAborted } },
+        });
+        expect(close).toHaveBeenCalledTimes(1);
+        if (first === 'device only') {
+          jest
+            .mocked(connector.connect)
+            .mockResolvedValueOnce(ledgerSession('replacement', { connectionType: 'ble' }));
+          const next = await adapter.connectDevice('dev-1');
+          if (!next.success) throw new Error('Expected a new BLE operation');
+          await expect(
+            adapter.evmGetAddress(next.payload, '', {
+              operationId: next.payload,
+              path: "m/44'/60'/0'/0/0",
+            })
+          ).resolves.toMatchObject({ success: true });
+          expect(connector.callImpl).toHaveBeenLastCalledWith(
+            'replacement',
+            'evmGetAddress',
+            expect.anything()
+          );
+        }
+      } finally {
+        await adapter.dispose();
+      }
+    }
+  );
+
+  it.each([true, false])('guards dispatched installs (pin=%s)', async pinned => {
     const connector = createMockConnector();
     const adapter = new LedgerAdapter({ ...connector, connectionType: 'ble' });
     adapter.on(UI_REQUEST.REQUEST_DEVICE_PERMISSION, () =>
@@ -3234,7 +3443,9 @@ describe('LedgerAdapter', () => {
         payload: { confirmed: true },
       })
     );
-    connector.connect.mockResolvedValue(ledgerSession('ble-session', { connectionType: 'ble' }));
+    jest
+      .mocked(connector.connect)
+      .mockResolvedValue(ledgerSession('ble-session', { connectionType: 'ble' }));
     let markSent!: () => void;
     const sent = new Promise<void>(resolve => {
       markSent = resolve;
@@ -3260,8 +3471,8 @@ describe('LedgerAdapter', () => {
     try {
       const connected = await adapter.connectDevice('dev-1');
       if (!connected.success) throw new Error('Expected a BLE operation');
-      const operationId = connected.payload;
-      const call = adapter.evmSignMessage(operationId, deriveDeviceFingerprint(EVM_ADDR), {
+      const operationId = pinned ? connected.payload : undefined;
+      const call = adapter.evmSignMessage(operationId ?? '', deriveDeviceFingerprint(EVM_ADDR), {
         path: "m/44'/60'/0'/0/0",
         message: 'Hello',
         operationId,
@@ -3273,13 +3484,14 @@ describe('LedgerAdapter', () => {
           throw new Error('Auto-install never dispatched');
         }),
       ]);
+      if (!pinned) connector._emit('device-disconnect', { connectId: 'dev-1' });
       await adapter.disconnectTransport('ble');
       await expect(call).resolves.toMatchObject({
         success: false,
         payload: {
-          code: HardwareErrorCode.OperationEnded,
+          code: pinned ? HardwareErrorCode.OperationEnded : HardwareErrorCode.DeviceDisconnected,
           params: {
-            operationId,
+            ...(pinned && { operationId }),
             reason: 'disconnect',
             operationMayHaveCompleted: true,
             method: 'installApp',
