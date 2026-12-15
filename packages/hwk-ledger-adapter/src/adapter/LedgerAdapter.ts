@@ -390,6 +390,7 @@ export class LedgerAdapter implements IHardwareWallet {
     const reason = createHwkError({
       code: HardwareErrorCode.DeviceDisconnected,
       message: 'Ledger transport disconnected',
+      params: { reason: 'disconnect' },
     });
     const cleanup: Promise<void>[] = [];
     if (this._activeConnectionType === transport) {
@@ -407,7 +408,7 @@ export class LedgerAdapter implements IHardwareWallet {
       this._selectedBleReconnectTargets.clear();
     }
     this._operations.endByTransport(transport, operation => {
-      this._cancelOperationWork(operation, transport === 'ble' ? 'disconnect' : 'explicit');
+      this._cancelOperationWork(operation, 'disconnect');
     });
     for (const [connectId, sessionId] of this._sessions) {
       if (this._sessionTransports.get(sessionId) === transport) {
@@ -445,17 +446,25 @@ export class LedgerAdapter implements IHardwareWallet {
   ): Promise<DeviceInfo[]> {
     debugLog('[LedgerAdapter][REQ]', { method: 'searchDevices', params: options });
     try {
-      const transport =
-        options?.transportType ?? (this._isTransportAllowed('ble') ? undefined : 'usb');
+      const searchTransport = (allowed: TransportType[]) => {
+        if (options?.transportType) return options.transportType;
+        if (!allowed.includes('ble')) return 'usb';
+        return allowed.includes('hid') ? undefined : 'ble';
+      };
+      const available = this.getAvailableTransports();
+      if (!options?.transportType && available.length === 0) return [];
+      const transport = searchTransport(available);
       const permissionTransport = transport === 'usb' ? 'hid' : transport;
       await this._ensureDevicePermission(undefined, undefined, signal, permissionTransport);
+      const allowed = this.getAvailableTransports();
+      const scanTransport = transport ?? searchTransport(allowed);
       if (
-        (transport === 'ble' && !this.getAvailableTransports().includes('ble')) ||
-        (transport === 'usb' && !this.getAvailableTransports().includes('hid'))
+        (scanTransport === 'ble' && !allowed.includes('ble')) ||
+        (scanTransport === 'usb' && !allowed.includes('hid'))
       ) {
         return [];
       }
-      if (options?.resetSession && transport === 'ble') {
+      if (options?.resetSession && scanTransport === 'ble') {
         await this.disconnectTransport('ble');
       } else if (options?.resetSession) {
         await this._resetStateAndDisconnectSessions();
@@ -467,8 +476,8 @@ export class LedgerAdapter implements IHardwareWallet {
       const stateGeneration = this._stateGeneration;
 
       const devices = await this.connector.searchDevices(
-        transport
-          ? { transportType: transport, waitForAll: options?.waitForAllTransports }
+        scanTransport
+          ? { transportType: scanTransport, waitForAll: options?.waitForAllTransports }
           : undefined
       );
       if (signal) LedgerAdapter._throwIfAborted(signal);
@@ -483,8 +492,12 @@ export class LedgerAdapter implements IHardwareWallet {
       // on USB are ephemeral — incremental writes leave stale entries.
       this._discoveredDevices.clear();
       for (const d of devices) {
-        if (d.connectId && (d.connectionType !== 'ble' || this._isTransportAllowed('ble'))) {
-          this._discoveredDevices.set(d.connectId, this.connectorDeviceToDeviceInfo(d));
+        const info = this.connectorDeviceToDeviceInfo(d);
+        if (
+          d.connectId &&
+          this._isTransportAllowed(info.connectionType === 'ble' ? 'ble' : 'usb')
+        ) {
+          this._discoveredDevices.set(d.connectId, info);
         }
       }
 
@@ -2632,12 +2645,13 @@ export class LedgerAdapter implements IHardwareWallet {
         businessCall &&
         signal?.aborted &&
         error === signal.reason &&
-        reason?.code === HardwareErrorCode.OperationEnded &&
+        (reason?.code === HardwareErrorCode.OperationEnded ||
+          reason?.code === HardwareErrorCode.DeviceDisconnected) &&
         reason.params?.reason === 'disconnect' &&
         !canReplayHardwareMethodAfterTransportFailure(method)
       ) {
         throw createHwkError({
-          code: HardwareErrorCode.OperationEnded,
+          code: reason.code,
           message: `Ledger ${method} may have completed before the connection was lost`,
           params: operationMayHaveCompletedParams(method, reason.params),
           recovery: { scope: 'unknown' },
@@ -3254,7 +3268,7 @@ export class LedgerAdapter implements IHardwareWallet {
             payload: { connectId: resolvedConnectId, appName, progress: 0 },
           });
           try {
-            await this._callConnector(sessionId, 'installApp', { appName }, signal);
+            await this._callConnector(sessionId, 'installApp', { appName }, signal, true);
           } catch (installErr) {
             if (mapLedgerError(installErr).code === HardwareErrorCode.DeviceOutOfMemory) {
               if (installContext) {

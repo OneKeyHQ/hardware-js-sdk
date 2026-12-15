@@ -4,6 +4,7 @@ import {
   ORPHAN_ELIGIBLE_ERROR_CODES,
   UI_REQUEST,
   UI_RESPONSE,
+  assertTrezorDeviceIdentity,
   createHardwareOperationId,
   parseHardwareRuntimeId,
 } from '@onekeyfe/hwk-adapter-core';
@@ -2350,6 +2351,86 @@ describe('TrezorAdapter', () => {
     expect(connector.connect).toHaveBeenCalledTimes(1);
   });
 
+  it('continues a targeted USB discovery after rejecting another Trezor', async () => {
+    const connector = createSeriallessUsbConnector();
+    const adapter = new TrezorAdapter(connector);
+    const wrongLink = 'trezor-webusb-1209-53c1-0';
+    const expectedLink = 'trezor-webusb-1209-53c1-1';
+    const expected = 'expected-device-id';
+    const connect = connector.connect as ConnectMock;
+    connect.mockImplementationOnce(async (_link, options) => {
+      assertTrezorDeviceIdentity(options?.trezorExpectedDeviceId ?? '', 'different');
+      throw new Error('Unexpected identity match');
+    });
+    const features = { device_id: expected, label: 'Expected' };
+    (connector.call as CallMock)
+      .mockResolvedValueOnce({ id: 1, features })
+      .mockResolvedValueOnce(features);
+    try {
+      await expect(
+        adapter.getFeatures('', {
+          refresh: true,
+          expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: expected },
+          knownConnections: [],
+          supportedTransports: ['usb'],
+          allowDeviceSelection: false,
+        })
+      ).resolves.toEqual({ success: true, payload: features });
+      expect(connect.mock.calls.map(([link]) => link)).toEqual([wrongLink, expectedLink]);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
+  it('refreshes a warm session when AbortSignal only implements its basic methods', async () => {
+    const { connector, adapter } = setup();
+    const original = globalThis.AbortController;
+    globalThis.AbortController = class extends original {
+      constructor() {
+        super();
+        Object.defineProperty(this.signal, 'throwIfAborted', { value: undefined });
+      }
+    };
+    try {
+      const operationId = await connectOperation(adapter);
+      const features = { device_id: 'safe-7', label: 'Updated' };
+      (connector.call as CallMock)
+        .mockResolvedValueOnce({ id: 1, features })
+        .mockResolvedValueOnce(features);
+      await expect(
+        adapter.getFeatures(operationId, {
+          refresh: true,
+          expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' },
+        })
+      ).resolves.toEqual({ success: true, payload: features });
+    } finally {
+      globalThis.AbortController = original;
+      await adapter.dispose();
+    }
+  });
+
+  it('cancels a direct BLE-only connection without requiring discovery first', async () => {
+    const { connector, adapter } = setup();
+    const handshake = deferNext<Awaited<ReturnType<IConnector['connect']>>>();
+    (connector.connect as ConnectMock).mockImplementationOnce(handshake.next);
+    const connecting = adapter.connectDevice('safe-7');
+    await handshake.started;
+    try {
+      await adapter.disconnectTransport('ble');
+      expect(connector.cancel).toHaveBeenCalledWith('safe-7');
+      handshake.resolve(trezorSession());
+      await expect(connecting).resolves.toMatchObject({
+        success: false,
+        payload: { code: HardwareErrorCode.UserAborted },
+      });
+      expect(connector.disconnect).toHaveBeenCalledTimes(1);
+      expect(connector.searchDevices).not.toHaveBeenCalled();
+    } finally {
+      handshake.resolve(trezorSession());
+      await adapter.dispose();
+    }
+  });
+
   it('rejects a refreshed label carrying a different device identity', async () => {
     const { connector, adapter } = setup();
     const operationId = await connectOperation(adapter);
@@ -3650,10 +3731,21 @@ describe('TrezorAdapter', () => {
     expect(connector.call).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['before dispatch', 'after dispatch', 'explicit release'] as const)(
-    'preserves the outcome of a BLE operation ended %s',
-    async phase => {
-      const { connector, adapter } = setup();
+  it.each([
+    ['ble', 'before dispatch', true],
+    ['ble', 'after dispatch', true],
+    ['ble', 'explicit release', true],
+    ['ble', 'after dispatch', false],
+    ['usb', 'after dispatch', true],
+    ['usb', 'explicit release', true],
+    ['usb', 'after dispatch', false],
+  ] as const)(
+    'preserves the outcome of a %s call ended %s (pinned=%s)',
+    async (transport, phase, pinned) => {
+      const { connector, adapter } = setup({ ...createConnector(), connectionType: transport });
+      (connector.connect as ConnectMock).mockResolvedValueOnce(
+        trezorSession('safe-7-session', { connectionType: transport })
+      );
       const operationId = await connectOperation(adapter);
       const beforeDispatch = phase === 'before dispatch';
       const explicit = phase === 'explicit release';
@@ -3664,26 +3756,26 @@ describe('TrezorAdapter', () => {
       }
       call.mockImplementationOnce(lateReply.next);
 
-      const response = adapter.evmSignMessage(operationId, 'safe-7', {
+      const response = adapter.evmSignMessage(pinned ? operationId : 'safe-7', 'safe-7', {
         path: EVM_PATH,
         message: 'hello',
-        operationId,
+        ...(pinned ? { operationId } : {}),
         useEmptyPassphrase: true,
       });
       await lateReply.started;
       const ending = explicit
         ? adapter.releaseOperation(operationId)
-        : adapter.disconnectTransport('ble');
+        : adapter.disconnectTransport(transport);
       try {
         const result = await response;
         const ambiguous = !beforeDispatch && !explicit;
         expect(result).toMatchObject({
           success: false,
           payload: {
-            code: HardwareErrorCode.OperationEnded,
+            code: pinned ? HardwareErrorCode.OperationEnded : HardwareErrorCode.DeviceDisconnected,
             recovery: { scope: ambiguous ? 'unknown' : 'operation' },
             params: {
-              operationId,
+              ...(pinned ? { operationId } : {}),
               reason: explicit ? 'explicit' : 'disconnect',
               ...(ambiguous && { operationMayHaveCompleted: true, method: 'evmSignMessage' }),
             },

@@ -1,6 +1,7 @@
 import { HardwareErrorCode, createHwkError } from './errors';
 
 import type { ConnectionType, DeviceCapabilities, DeviceInfo, VendorType } from './device';
+import type { HwkError } from './errors';
 import type { UiResponseEvent } from '../events/ui-request';
 
 // =====================================================================
@@ -207,17 +208,33 @@ export interface ConnectorConnectOptions {
   trezorExpectedDeviceId?: string;
   /** Same-runtime cancellation. Forward only to connectors that support it. */
   signal?: AbortSignal;
-  /** Called once the selected connector can cancel its in-flight initialization. */
-  onAbortableConnect?: () => void;
+  /** Called once initialization can be cancelled. The predicate covers any subsequent setup. */
+  onAbortableConnect?: (isAbortable?: () => boolean) => void;
 }
+
+const TREZOR_IDENTITY_MISMATCH = 'TrezorDeviceIdentityMismatch';
 
 export function assertTrezorDeviceIdentity(expected: string, actual: unknown): void {
   if (expected && actual === expected) return;
-  throw createHwkError({
+  const error = createHwkError({
     code: HardwareErrorCode.DeviceMismatch,
     message: 'Trezor device identity changed',
     params: { expected, actual: typeof actual === 'string' ? actual : '' },
   });
+  // A hardware bridge preserves the error name and code for connect failures.
+  Object.defineProperty(error, 'name', { value: TREZOR_IDENTITY_MISMATCH });
+  throw error;
+}
+
+export function isTrezorDeviceIdentityMismatch(error: unknown): error is HwkError {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    error.name === TREZOR_IDENTITY_MISMATCH &&
+    'code' in error &&
+    error.code === HardwareErrorCode.DeviceMismatch
+  );
 }
 
 export interface IConnector {

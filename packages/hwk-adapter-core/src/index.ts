@@ -228,6 +228,7 @@ export {
   createBridgedConnector,
   createCombinedConnector,
   EConnectorInteraction,
+  isTrezorDeviceIdentityMismatch,
   serializeConnectorError,
   rehydrateConnectorError,
 } from './types/connector';

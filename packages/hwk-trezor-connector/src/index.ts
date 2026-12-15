@@ -404,9 +404,12 @@ export abstract class TrezorConnectorBase implements IConnector {
       this.log('info', 'connector.connect.sessionInitialize.start', {
         connectId: device.connectId,
       });
-      features = await (transport.initializeSession
-        ? transport.initializeSession(deviceSession)
-        : deviceSession.initialize());
+      if (transport.initializeSession) {
+        options?.onAbortableConnect?.();
+        features = await transport.initializeSession(deviceSession);
+      } else {
+        features = await deviceSession.initialize();
+      }
       signal?.throwIfAborted();
       rejectKnownNonTrezorDevice(features);
       if (options?.trezorExpectedDeviceId) {
