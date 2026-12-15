@@ -1,7 +1,6 @@
 module.exports = {
   preset: '../../jest.config.js',
   testEnvironment: 'node',
-  fakeTimers: { doNotFake: ['performance'] },
   modulePathIgnorePatterns: ['node_modules', '<rootDir>/dist'],
   moduleNameMapper: {
     '^@onekeyfe/hwk-trezor-connector$': '<rootDir>/../hwk-trezor-connector/src/index.ts',

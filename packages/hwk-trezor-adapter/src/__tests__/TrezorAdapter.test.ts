@@ -3731,20 +3731,87 @@ describe('TrezorAdapter', () => {
     expect(connector.call).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps the USB call when its original key is also the same device BLE endpoint', async () => {
+    const { connector, adapter } = setup({
+      ...createConnector(),
+      availableTransports: ['usb', 'ble'],
+    });
+    (connector.connect as ConnectMock)
+      .mockResolvedValueOnce(trezorSession())
+      .mockResolvedValueOnce(
+        trezorSession('usb-session', { connectId: 'usb-link', connectionType: 'usb' })
+      );
+    await connectOperation(adapter);
+    await connectOperation(adapter, 'usb-link');
+    const reply = deferNext<{ device_id: string }>();
+    (connector.call as CallMock).mockImplementationOnce(reply.next);
+    const result = adapter.getFeatures('safe-7', {
+      expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'safe-7' },
+      knownConnections: [{ transport: 'ble', connectId: 'safe-7' }],
+      supportedTransports: ['usb'],
+    });
+    await reply.started;
+    await adapter.disconnectTransport('ble');
+    reply.resolve({ device_id: 'safe-7' });
+    await expect(result).resolves.toMatchObject({ success: true });
+    expect(connector.call).toHaveBeenCalledWith('usb-session', 'getFeatures', expect.anything());
+    expect(connector.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks same-id reconnect until the late close event and closes only once', async () => {
+    const { adapter, connector } = setup();
+    const disconnected = (connector.on as jest.Mock).mock.calls.find(
+      ([event]) => event === 'device-disconnect'
+    )?.[1];
+    await connectOperation(adapter);
+    let finish!: () => void;
+    const closing = new Promise<void>(resolve => {
+      finish = resolve;
+    });
+    (connector.disconnect as jest.Mock).mockImplementationOnce(async () => {
+      await closing;
+      disconnected({ connectId: 'safe-7' });
+    });
+    const first = adapter.disconnectTransport('ble');
+    const duplicate = adapter.disconnectTransport('ble');
+    await new Promise(resolve => setImmediate(resolve));
+    try {
+      expect(connector.disconnect).toHaveBeenCalledTimes(1);
+      await expect(adapter.connectDevice('safe-7')).resolves.toMatchObject({
+        success: false,
+        payload: { code: HardwareErrorCode.DeviceBusyInternal },
+      });
+    } finally {
+      finish();
+      await Promise.all([first, duplicate]);
+    }
+    const operation = await connectOperation(adapter);
+    await expect(adapter.getFeatures(operation)).resolves.toMatchObject({ success: true });
+    expect(connector.connect).toHaveBeenCalledTimes(2);
+    expect(connector.disconnect).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
-    ['ble', 'before dispatch', true],
-    ['ble', 'after dispatch', true],
-    ['ble', 'explicit release', true],
-    ['ble', 'after dispatch', false],
-    ['usb', 'after dispatch', true],
-    ['usb', 'explicit release', true],
-    ['usb', 'after dispatch', false],
+    ['ble', 'before dispatch', 'identity', true],
+    ['ble', 'after dispatch', 'identity', true],
+    ['ble', 'after dispatch', true, true],
+    ['ble', 'before dispatch', 'identity', false],
+    ['ble', 'after dispatch', 'identity', false],
+    ['ble', 'before dispatch', true, false],
+    ['ble', 'after dispatch', true, false],
+    ['ble', 'explicit release', true, false],
+    ['ble', 'after dispatch', false, false],
+    ['usb', 'after dispatch', true, false],
+    ['usb', 'explicit release', true, false],
+    ['usb', 'after dispatch', false, false],
   ] as const)(
-    'preserves the outcome of a %s call ended %s (pinned=%s)',
-    async (transport, phase, pinned) => {
+    'preserves the outcome of a %s call ended %s (pinned=%s, eventFirst=%s)',
+    async (transport, phase, target, eventFirst) => {
+      const pinned = target === true;
+      const deviceId = target === 'identity' ? 'device-identity' : 'safe-7';
       const { connector, adapter } = setup({ ...createConnector(), connectionType: transport });
       (connector.connect as ConnectMock).mockResolvedValueOnce(
-        trezorSession('safe-7-session', { connectionType: transport })
+        trezorSession('safe-7-session', { connectionType: transport, deviceId })
       );
       const operationId = await connectOperation(adapter);
       const beforeDispatch = phase === 'before dispatch';
@@ -3756,17 +3823,30 @@ describe('TrezorAdapter', () => {
       }
       call.mockImplementationOnce(lateReply.next);
 
-      const response = adapter.evmSignMessage(pinned ? operationId : 'safe-7', 'safe-7', {
-        path: EVM_PATH,
-        message: 'hello',
-        ...(pinned ? { operationId } : {}),
-        useEmptyPassphrase: true,
-      });
+      const response = adapter.evmSignMessage(
+        pinned ? operationId : target === 'identity' ? '' : 'safe-7',
+        deviceId,
+        {
+          path: EVM_PATH,
+          message: 'hello',
+          ...(pinned ? { operationId } : {}),
+          useEmptyPassphrase: true,
+        }
+      );
       await lateReply.started;
+      if (eventFirst) {
+        const disconnected = (connector.on as jest.Mock).mock.calls.find(
+          ([event]) => event === 'device-disconnect'
+        )?.[1];
+        disconnected({ connectId: 'safe-7' });
+      }
       const ending = explicit
         ? adapter.releaseOperation(operationId)
         : adapter.disconnectTransport(transport);
       try {
+        if (eventFirst || target === 'identity') {
+          lateReply.resolve({ protocol: 'thp', thpSessionId: 'late', signature: 'signed' });
+        }
         const result = await response;
         const ambiguous = !beforeDispatch && !explicit;
         expect(result).toMatchObject({

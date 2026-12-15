@@ -291,27 +291,7 @@ export class TrezorWebUsbTransport {
     // but over node-usb (a clean libusb port reset). releaseInterface + close
     // is the normal teardown. For stalled initialization, close directly to
     // cancel pending transfers and release all claims together.
-    if (
-      !abortTransfers &&
-      device.opened &&
-      this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)
-    ) {
-      try {
-        await device.releaseInterface(TREZOR_USB_INTERFACE_ID);
-      } catch (error) {
-        this._log('warn', 'webusb.disconnect.releaseInterface.error', {
-          connectId,
-          error: String(error),
-        });
-      }
-    }
-    try {
-      if (device.opened) {
-        await device.close();
-      }
-    } catch (error) {
-      this._log('warn', 'webusb.disconnect.close.error', { connectId, error: String(error) });
-    }
+    await this._safeReleaseAndClose(connectId, device, 'webusb.disconnect', abortTransfers);
   }
 
   async write(connectId: string, data: Uint8Array, signal?: AbortSignal): Promise<void> {
@@ -394,13 +374,22 @@ export class TrezorWebUsbTransport {
   }
 
   // Release a handle that disconnect() no longer owns, such as a failed open or replaced handle.
-  private async _safeReleaseAndClose(connectId: string, device: USBDevice): Promise<void> {
+  private async _safeReleaseAndClose(
+    connectId: string,
+    device: USBDevice,
+    source = 'webusb.connect.cleanup',
+    abortTransfers = false
+  ): Promise<void> {
     try {
-      if (device.opened && this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)) {
+      if (
+        !abortTransfers &&
+        device.opened &&
+        this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)
+      ) {
         await device.releaseInterface(TREZOR_USB_INTERFACE_ID);
       }
     } catch (error) {
-      this._log('warn', 'webusb.connect.cleanup.releaseInterface.error', {
+      this._log('warn', `${source}.releaseInterface.error`, {
         connectId,
         error: String(error),
       });
@@ -408,7 +397,7 @@ export class TrezorWebUsbTransport {
     try {
       if (device.opened) await device.close();
     } catch (error) {
-      this._log('warn', 'webusb.connect.cleanup.close.error', { connectId, error: String(error) });
+      this._log('warn', `${source}.close.error`, { connectId, error: String(error) });
     }
   }
 

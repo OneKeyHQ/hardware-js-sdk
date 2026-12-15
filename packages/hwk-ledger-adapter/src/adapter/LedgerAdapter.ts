@@ -229,7 +229,7 @@ export class LedgerAdapter implements IHardwareWallet {
 
   // Transport each session was opened on, by sessionId. The adapter-wide
   // `_activeConnectionType` moves with every discovery and can go stale.
-  private readonly _sessionTransports = new Map<string, 'usb' | 'ble'>();
+  private readonly _sessionTransports = new Map<string, HardwareConnectionTransport>();
 
   private readonly _selectedBleReconnectTargets = new Map<
     string,
@@ -247,6 +247,9 @@ export class LedgerAdapter implements IHardwareWallet {
 
   // One device job at a time; every enqueue passes rejectIfBusy, so a second job fails as busy.
   private readonly _jobQueue: DeviceJobQueue;
+
+  // The serial job's input key can name a different endpoint than its resolved session.
+  private _activeJobConnection?: { connectId: string; transport?: HardwareConnectionTransport };
 
   // Runtime relay configuration mutates connector-wide DMK state. Serialize
   // the complete configure → genuine check → clear lifecycle so concurrent
@@ -278,7 +281,7 @@ export class LedgerAdapter implements IHardwareWallet {
 
   private readonly _isTransportAllowed: HardwareTransportPolicy;
 
-  private _activeConnectionType: 'usb' | 'ble' | undefined;
+  private _activeConnectionType: HardwareConnectionTransport | undefined;
 
   private _bindingSelectionRequestId: string | undefined;
 
@@ -392,13 +395,28 @@ export class LedgerAdapter implements IHardwareWallet {
       message: 'Ledger transport disconnected',
       params: { reason: 'disconnect' },
     });
+    // A device event may already have removed the session. Only the running job
+    // knows which transport its input key resolved to.
+    const key = this._jobQueue.getActiveJob()?.deviceId;
+    if (
+      this._activeJobConnection?.transport === transport &&
+      key !== undefined &&
+      !isHardwareOperationId(key)
+    ) {
+      this._jobQueue.cancelActiveAndPending(key, reason);
+    }
+    const cancelConnection = (connectId: string) => {
+      if (key !== connectId || !this._activeJobConnection) {
+        this._jobQueue.cancelActiveAndPending(connectId, reason);
+      }
+    };
     const cleanup: Promise<void>[] = [];
     if (this._activeConnectionType === transport) {
       this._activeConnectionType = undefined;
       this._doConnectAbortController?.abort(reason);
       if (this._connectingConnectId) {
         const connectId = this._connectingConnectId;
-        this._jobQueue.cancelActiveAndPending(connectId, reason);
+        cancelConnection(connectId);
         cleanup.push(this.connector.cancel(connectId));
       }
     }
@@ -414,8 +432,10 @@ export class LedgerAdapter implements IHardwareWallet {
       if (this._sessionTransports.get(sessionId) === transport) {
         this._sessions.delete(connectId);
         this._sessionTransports.delete(sessionId);
-        this._jobQueue.cancelActiveAndPending(connectId, reason);
-        cleanup.push(this.connector.disconnect(sessionId));
+        cancelConnection(connectId);
+        cleanup.push(
+          this._runConnectorTeardown(() => this.connector.disconnect(sessionId), 'interrupt')
+        );
       }
     }
     await Promise.allSettled(cleanup);
@@ -454,6 +474,7 @@ export class LedgerAdapter implements IHardwareWallet {
       const available = this.getAvailableTransports();
       if (!options?.transportType && available.length === 0) return [];
       const transport = searchTransport(available);
+      if (transport === 'usb' && !available.includes('hid')) return [];
       const permissionTransport = transport === 'usb' ? 'hid' : transport;
       await this._ensureDevicePermission(undefined, undefined, signal, permissionTransport);
       const allowed = this.getAvailableTransports();
@@ -690,6 +711,8 @@ export class LedgerAdapter implements IHardwareWallet {
           } catch (error) {
             this._finishBleBinding(signal.aborted ? 'cancelled' : 'failed');
             throw error;
+          } finally {
+            this._activeJobConnection = undefined;
           }
         },
         {
@@ -720,7 +743,7 @@ export class LedgerAdapter implements IHardwareWallet {
             target,
             undefined,
             signal,
-            context.supportedTransports?.includes('ble') === false ? 'hid' : undefined
+            this._permissionTransport(context)
           );
           const attempt: LedgerConnectionAttempt = {
             ...context,
@@ -810,12 +833,7 @@ export class LedgerAdapter implements IHardwareWallet {
         signal,
         transport === 'ble' ? 'ble' : 'hid'
       );
-      if (!this._isTransportAllowed(transport)) {
-        throw createHwkError({
-          code: HardwareErrorCode.TransportNotAvailable,
-          message: 'Ledger transport is not available',
-        });
-      }
+      this._assertTransportAllowed(transport);
       if (signal) LedgerAdapter._throwIfAborted(signal);
       this._activeConnectionType = transport;
 
@@ -2157,33 +2175,21 @@ export class LedgerAdapter implements IHardwareWallet {
       });
     }
 
-    const sessionId = connectId ? this._sessions.get(connectId) : undefined;
-    const sessionTransport = sessionId ? this._sessionTransports.get(sessionId) : undefined;
-    if (
-      connectId &&
-      sessionId &&
-      (!sessionTransport ||
-        (this._isTransportAllowed(sessionTransport) &&
-          (!context?.supportedTransports ||
-            context.supportedTransports.includes(sessionTransport))))
-    ) {
-      return connectId;
-    }
-    // Ambient fallback only when the caller gave no target. On an explicit
-    // connectId miss, re-resolve THAT device via _doConnect — never route to
-    // the first session entry (a stale entry for B once made A's calls hit B).
-    const availableSessionIds = [...this._sessions].filter(([, id]) => {
+    const canReuse = (id: string) => {
       const transport = this._sessionTransports.get(id);
       return (
         !transport ||
         (this._isTransportAllowed(transport) &&
           (!context?.supportedTransports || context.supportedTransports.includes(transport)))
       );
-    });
-    if (!connectId && availableSessionIds.length > 0) {
-      // Fail loud rather than route to a wrong device; connectDevice evicts
-      // first, so size>1 here should be impossible.
-      if (!this._isBleConnection() && availableSessionIds.length > 1) {
+    };
+    // An explicit miss must re-resolve that device, never fall back to another live session.
+    if (connectId) {
+      const id = this._sessions.get(connectId);
+      if (id && canReuse(id)) return connectId;
+    } else {
+      const available = [...this._sessions].filter(([, id]) => canReuse(id));
+      if (!this._isBleConnection() && available.length > 1) {
         throw Object.assign(
           new Error(
             'Ledger USB session invariant violated: more than one session is active. Please reconnect the device.'
@@ -2191,7 +2197,7 @@ export class LedgerAdapter implements IHardwareWallet {
           { code: HardwareErrorCode.DeviceOneDeviceOnly }
         );
       }
-      return availableSessionIds[0][0];
+      if (available.length) return available[0][0];
     }
 
     if (!this._connectingPromise || this._doConnectAbortController?.signal.aborted) {
@@ -2238,7 +2244,8 @@ export class LedgerAdapter implements IHardwareWallet {
       this._activeConnectionType = 'usb';
       // The host's model table may rule USB out; discovery never opens a transport it excludes.
       const usbDevices =
-        context?.supportedTransports && !context.supportedTransports.includes('usb')
+        !this._isTransportAllowed('usb') ||
+        (context?.supportedTransports && !context.supportedTransports.includes('usb'))
           ? []
           : await this._searchDevices({ transportType: 'usb' }, internalSignal);
       LedgerAdapter._throwIfAborted(internalSignal);
@@ -2439,6 +2446,7 @@ export class LedgerAdapter implements IHardwareWallet {
       if (context) context.bindingSessionId = bindingSessionId;
       const allowUsbFallback =
         context?.bindingReason !== 'manual-rebind' &&
+        this._isTransportAllowed('usb') &&
         Boolean(this.connector.availableTransports?.includes('usb')) &&
         (!context?.supportedTransports || context.supportedTransports.includes('usb'));
       const knownUsb = context?.knownConnections?.find(
@@ -2671,15 +2679,21 @@ export class LedgerAdapter implements IHardwareWallet {
     }
   }
 
-  private _runConnectorTeardown(task: () => Promise<void>): Promise<void> {
+  private _runConnectorTeardown(
+    task: () => Promise<void>,
+    mode: 'drain' | 'interrupt' = 'drain'
+  ): Promise<void> {
     const previous = this._connectorTeardownTail;
     let releaseTail: () => void = () => undefined;
-    this._connectorTeardownTail = new Promise<void>(resolve => {
+    const closed = new Promise<void>(resolve => {
       releaseTail = resolve;
     });
+    this._connectorTeardownTail = previous.then(() => closed);
     this._pendingConnectorTeardowns += 1;
     return (async () => {
       try {
+        // Physical disconnect must start immediately: pending I/O may need it to settle.
+        if (mode === 'interrupt') return await task();
         await previous;
         await this._waitForConnectorOperationsToDrain();
         await task();
@@ -2802,6 +2816,7 @@ export class LedgerAdapter implements IHardwareWallet {
             if (!keptBundlePick) this._finishBleBinding(status);
             throw error;
           } finally {
+            this._activeJobConnection = undefined;
             if (operationId) {
               this._activeOperationJobs.delete(operationId);
               if (this._pendingOperationDisconnects.delete(operationId)) {
@@ -2909,10 +2924,7 @@ export class LedgerAdapter implements IHardwareWallet {
         connectId,
         permissionDeviceId ?? fingerprint?.deviceId,
         signal,
-        !this._isTransportAllowed('ble') ||
-          commonParams?.supportedTransports?.includes('ble') === false
-          ? 'hid'
-          : undefined
+        this._permissionTransport(commonParams)
       );
     }
     LedgerAdapter._throwIfAborted(signal);
@@ -3011,8 +3023,9 @@ export class LedgerAdapter implements IHardwareWallet {
       });
     }
 
+    const transport = this._sessionTransports.get(sessionId);
+    this._activeJobConnection = { connectId: resolvedConnectId, transport };
     if (!operationId && resolvesAppManagementTransport) {
-      const transport = this._sessionTransports.get(sessionId);
       await this._ensureDevicePermission(
         resolvedConnectId,
         permissionDeviceId ?? fingerprint?.deviceId,
@@ -3020,6 +3033,7 @@ export class LedgerAdapter implements IHardwareWallet {
         transport && (isLedgerBleConnectionType(transport) ? 'ble' : 'hid')
       );
       LedgerAdapter._throwIfAborted(signal);
+      if (transport) this._assertTransportAllowed(transport);
     }
 
     // Fingerprint verification inside the session — atomic with the actual call
@@ -3031,7 +3045,7 @@ export class LedgerAdapter implements IHardwareWallet {
       // a stuck DMK transport during fingerprint check leaks the dead
       // session to subsequent retries (they keep using the same broken
       // sessionId until the user replugs).
-      const isBleSession = this._sessionTransports.get(sessionId) === 'ble';
+      const isBleSession = transport === 'ble';
       if (!operationId && connectionAttempt.pendingBinding) {
         this._pendingPickBindings.set(resolvedConnectId, connectionAttempt);
       }
@@ -3250,6 +3264,7 @@ export class LedgerAdapter implements IHardwareWallet {
               appName,
             });
           }
+          assertSessionCurrent('Ledger connection ended before install confirmation');
           const confirmed = await this._waitForInstallAppConfirm(appName, signal);
           if (!confirmed) {
             throw createHwkError({
@@ -3268,6 +3283,7 @@ export class LedgerAdapter implements IHardwareWallet {
             payload: { connectId: resolvedConnectId, appName, progress: 0 },
           });
           try {
+            assertSessionCurrent('Ledger connection ended before installation');
             await this._callConnector(sessionId, 'installApp', { appName }, signal, true);
           } catch (installErr) {
             if (mapLedgerError(installErr).code === HardwareErrorCode.DeviceOutOfMemory) {
@@ -3326,6 +3342,31 @@ export class LedgerAdapter implements IHardwareWallet {
     });
   }
 
+  private _assertTransportAllowed(transport: HardwareConnectionTransport): void {
+    if (!this._isTransportAllowed(transport)) {
+      throw createHwkError({
+        code: HardwareErrorCode.TransportNotAvailable,
+        message: 'Ledger transport is not available',
+      });
+    }
+  }
+
+  private _permissionTransport(context?: IHardwareConnectionContext): TransportType {
+    const allowed = this.getAvailableTransports().filter(
+      type =>
+        !context?.supportedTransports ||
+        context.supportedTransports.includes(type === 'ble' ? 'ble' : 'usb')
+    );
+    if (!allowed.length) {
+      throw createHwkError({
+        code: HardwareErrorCode.TransportNotAvailable,
+        message: 'Ledger transport is not available',
+      });
+    }
+    const preferred = this.activeTransport;
+    return preferred && allowed.includes(preferred) ? preferred : allowed[0];
+  }
+
   /**
    * Ensure OS-level Bluetooth/USB permission; times out after 60s if the host never
    * replies. Without connectId the request is environment-level, else device-level.
@@ -3339,7 +3380,9 @@ export class LedgerAdapter implements IHardwareWallet {
     if (signal?.aborted) {
       LedgerAdapter._throwIfAborted(signal);
     }
-    const transportType: TransportType = transportOverride ?? this.activeTransport ?? 'hid';
+    const transportType = transportOverride ?? this._permissionTransport();
+    // Explicit BLE requests can ask the host to turn Bluetooth on.
+    if (transportType === 'hid') this._assertTransportAllowed('usb');
 
     // Register the wait before emitting: a synchronous listener that replies
     // immediately (e.g. in tests or a same-process consumer) would otherwise
@@ -3458,6 +3501,10 @@ export class LedgerAdapter implements IHardwareWallet {
   };
 
   private deviceDisconnectHandler = (data: { connectId: string }): void => {
+    // App switches can disconnect during installation. Only dismiss a pending confirmation.
+    if (this._activeJobConnection?.connectId === data.connectId) {
+      this._uiRegistry.cancel(UI_REQUEST.REQUEST_INSTALL_APP);
+    }
     const activeOperation = this._operations.findActiveByConnectionKey(data.connectId);
     if (activeOperation && this._activeOperationJobs.has(activeOperation.operationId)) {
       this._pendingOperationDisconnects.add(activeOperation.operationId);

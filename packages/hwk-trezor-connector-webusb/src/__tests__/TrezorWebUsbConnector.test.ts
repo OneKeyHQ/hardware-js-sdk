@@ -1,4 +1,5 @@
 import { Buffer } from 'buffer';
+import { jest as timerJest } from '@jest/globals';
 import { HardwareErrorCode, createCombinedConnector } from '@onekeyfe/hwk-adapter-core';
 
 import { TrezorWebUsbConnector } from '../TrezorWebUsbConnector';
@@ -146,8 +147,12 @@ describe('TrezorWebUsbConnector', () => {
   describe('WebUSB initialization recovery', () => {
     const thp = { hostName: 'test', appName: 'test' };
 
-    beforeEach(() => jest.useFakeTimers());
-    afterEach(() => jest.useRealTimers());
+    beforeEach(() => {
+      timerJest.useFakeTimers({ doNotFake: ['performance'] });
+    });
+    afterEach(() => {
+      timerJest.useRealTimers();
+    });
 
     test('Safe 7 probes THP first and times out waiting for the first response', async () => {
       const device = new FakeUSBDevice({ productName: 'Trezor Safe 7' });
@@ -507,6 +512,17 @@ describe('TrezorWebUsbConnector', () => {
     // No device.reset() — on WebUSB it re-enumerates and wedges a THP device.
     expect(device.reset).not.toHaveBeenCalled();
     expect(device.claimInterface).toHaveBeenCalledWith(0);
+  });
+
+  test('closes exactly once even when releasing the interface fails', async () => {
+    const device = new FakeUSBDevice();
+    const transport = new TrezorWebUsbTransport({ usb: new FakeUSB([device]) as unknown as USB });
+    await transport.connect(device.serialNumber);
+    device.releaseInterface.mockRejectedValueOnce(new Error('release failed'));
+    await transport.disconnect(device.serialNumber);
+    await transport.disconnect(device.serialNumber);
+    expect(device.releaseInterface).toHaveBeenCalledTimes(1);
+    expect(device.close).toHaveBeenCalledTimes(1);
   });
 
   test('claims the USB interface again if a cached open handle lost its claim', async () => {
