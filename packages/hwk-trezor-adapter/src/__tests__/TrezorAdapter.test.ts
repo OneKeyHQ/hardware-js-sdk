@@ -1,3 +1,4 @@
+import { jest as timerJest } from '@jest/globals';
 import {
   DEVICE,
   HardwareErrorCode,
@@ -5,6 +6,7 @@ import {
   UI_REQUEST,
   UI_RESPONSE,
   assertTrezorDeviceIdentity,
+  createCombinedConnector,
   createHardwareOperationId,
   parseHardwareRuntimeId,
 } from '@onekeyfe/hwk-adapter-core';
@@ -3756,6 +3758,175 @@ describe('TrezorAdapter', () => {
     await expect(result).resolves.toMatchObject({ success: true });
     expect(connector.call).toHaveBeenCalledWith('usb-session', 'getFeatures', expect.anything());
     expect(connector.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  function combinedSetup() {
+    const child = (connectionType: 'usb' | 'ble'): IConnector => {
+      const device = {
+        connectId: connectionType,
+        deviceId: connectionType,
+        connectionType,
+        name: 'Test',
+      };
+      return {
+        ...createConnector(),
+        connectionType,
+        searchDevices: jest.fn().mockResolvedValue([device]),
+        connect: jest.fn().mockResolvedValue({
+          sessionId: connectionType,
+          deviceInfo: { ...device, vendor: 'trezor', model: 'T3W1', firmwareVersion: '' },
+        }),
+      };
+    };
+    const usb = child('usb');
+    const ble = child('ble');
+    const sdk = new TrezorAdapter(createCombinedConnector([usb, ble]));
+    sdk.on(UI_REQUEST.REQUEST_DEVICE_PERMISSION, () =>
+      sdk.uiResponse({ type: UI_RESPONSE.RECEIVE_DEVICE_PERMISSION, payload: { granted: true } })
+    );
+    return { sdk, usb, ble };
+  }
+
+  it.each(['usb', 'ble'] as const)(
+    'isolates a pending %s close from sibling discovery and connect',
+    async transportType => {
+      const pair = combinedSetup();
+      const { sdk } = pair;
+      const other = transportType === 'usb' ? 'ble' : 'usb';
+      await sdk.searchDevices({ transportType });
+      expect((await sdk.connectDevice(transportType)).success).toBe(true);
+      await sdk.searchDevices({ transportType: other });
+      let finish!: () => void;
+      const closing = new Promise<void>(resolve => {
+        finish = resolve;
+      });
+      (pair[transportType].disconnect as jest.Mock).mockReturnValueOnce(closing);
+      const reset = sdk.disconnectTransport(transportType);
+      try {
+        expect(pair[transportType].disconnect).toHaveBeenCalledTimes(1);
+        const busy = { success: false, payload: { code: HardwareErrorCode.DeviceBusyInternal } };
+        await expect(sdk.connectDevice('')).resolves.toMatchObject(busy);
+        await expect(sdk.connectDevice('unknown-alias')).resolves.toMatchObject(busy);
+        await expect(sdk.connectDevice(transportType)).resolves.toMatchObject(busy);
+        expect(pair[transportType].connect).toHaveBeenCalledTimes(1);
+        const scan = sdk.searchDevices({ transportType: other });
+        const connect = sdk.connectDevice(other);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(await Promise.race([scan, Promise.resolve([])])).toHaveLength(1);
+        await expect(connect).resolves.toMatchObject({ success: true });
+        expect(pair[other].connect).toHaveBeenCalledTimes(1);
+        sdk.resetState();
+        await new Promise(resolve => setImmediate(resolve));
+        expect(pair[other].disconnect).not.toHaveBeenCalled();
+      } finally {
+        finish();
+        await reset;
+        await sdk.dispose();
+      }
+    }
+  );
+
+  it('isolates a pending BLE close during USB THP preparation', async () => {
+    const { sdk, usb, ble } = combinedSetup();
+    await sdk.searchDevices({ transportType: 'ble' });
+    await connectOperation(sdk, 'ble');
+    await sdk.searchDevices({ transportType: 'usb' });
+    const operation = await connectOperation(sdk, 'usb');
+    const thp = deferNext<unknown>();
+    const close = deferNext<void>();
+    (ble.disconnect as jest.Mock).mockImplementationOnce(close.next);
+    (usb.call as CallMock)
+      .mockImplementationOnce(thp.next)
+      .mockResolvedValue({ signature: 'mock' });
+    const signing = sdk.evmSignMessage(operation, 'usb', {
+      path: "m/44'/60'/0'/0/0",
+      message: 'test',
+      useEmptyPassphrase: true,
+      operationId: operation,
+    });
+    await thp.started;
+    const reset = sdk.disconnectTransport('ble');
+    await close.started;
+    try {
+      thp.resolve({ protocol: 'thp', thpSessionId: 'session-empty' });
+      await expect(signing).resolves.toMatchObject({ success: true });
+      expect((usb.call as CallMock).mock.calls.map(([, method]) => method)).toEqual([
+        '__thpCreateSession',
+        'evmSignMessage',
+      ]);
+    } finally {
+      close.resolve(undefined);
+      await reset;
+      await sdk.dispose();
+    }
+  });
+
+  it('rechecks a rejected USB locator only after a new attachment during BLE selection', async () => {
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    timerJest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    const { sdk, usb } = combinedSetup();
+    const connectId = 'trezor-webusb-1209-53c1-0';
+    let attachment = 0;
+    const published = jest.fn();
+    sdk.on(DEVICE.CONNECT, published);
+    sdk.on(UI_REQUEST.REQUEST_SELECT_DEVICE, () => {
+      attachment ||= 1;
+    });
+    (usb.searchDevices as SearchDevicesMock).mockImplementation(async () =>
+      attachment
+        ? [
+            {
+              connectId,
+              deviceId: connectId,
+              name: 'USB',
+              capabilities: { persistentDeviceIdentity: false },
+              raw: { usbAttachmentId: attachment },
+            },
+          ]
+        : []
+    );
+    (usb.connect as ConnectMock).mockImplementation(async (_, options) => {
+      const deviceId = attachment === 1 ? 'wrong' : 'expected';
+      assertTrezorDeviceIdentity(options?.trezorExpectedDeviceId ?? '', deviceId);
+      const session = trezorSession('usb', { connectId, deviceId, connectionType: 'usb' });
+      const emit = (usb.on as jest.Mock).mock.calls.find(
+        ([event]) => event === 'device-connect'
+      )?.[1];
+      emit({ device: session.deviceInfo });
+      return session;
+    });
+    const features = { device_id: 'expected' };
+    (usb.call as CallMock)
+      .mockResolvedValueOnce({ id: 1, features })
+      .mockResolvedValueOnce(features);
+    const result = sdk.getFeatures('', {
+      refresh: true,
+      expectedDeviceIdentity: { vendor: 'trezor', type: 'deviceId', value: 'expected' },
+      supportedTransports: ['usb', 'ble'],
+      knownConnections: [],
+      allowDeviceSelection: true,
+    });
+    try {
+      await flush();
+      timerJest.advanceTimersByTime(1500);
+      await flush();
+      expect(usb.connect).toHaveBeenCalledTimes(1);
+      expect(published).not.toHaveBeenCalled();
+      expect(usb.call).not.toHaveBeenCalled();
+      attachment = 2;
+      timerJest.advanceTimersByTime(1500);
+      await flush();
+      expect(usb.connect).toHaveBeenCalledTimes(2);
+      await expect(result).resolves.toMatchObject({ success: true, payload: features });
+      expect(published).toHaveBeenCalledTimes(1);
+      expect(published).toHaveBeenCalledWith(
+        expect.objectContaining({ payload: expect.objectContaining({ deviceId: 'expected' }) })
+      );
+    } finally {
+      sdk.cancel();
+      await sdk.dispose();
+      timerJest.useRealTimers();
+    }
   });
 
   it('blocks same-id reconnect until the late close event and closes only once', async () => {

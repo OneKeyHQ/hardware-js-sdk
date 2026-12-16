@@ -33,6 +33,8 @@ export interface TrezorElectronBleConnectorOptions {
 }
 
 export class TrezorElectronBleConnector extends TrezorConnectorBase {
+  protected override readonly closeOnLinkFailure = true;
+
   private _transport: TrezorElectronBleTransport | undefined;
 
   private readonly _transportOptions?: TrezorElectronBleTransportOptions;
@@ -117,7 +119,7 @@ export class TrezorElectronBleConnector extends TrezorConnectorBase {
         const data = await transport.read(device.connectId);
         return Buffer.from(data);
       },
-      close: () => transport.disconnect(device.connectId),
+      close: transport.createLinkCloser(device.connectId),
       onDisconnect: (handler: () => void) => transport.onDisconnect(device.connectId, handler),
     };
   }

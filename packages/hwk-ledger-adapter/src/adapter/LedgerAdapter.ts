@@ -279,6 +279,11 @@ export class LedgerAdapter implements IHardwareWallet {
 
   private _pendingConnectorTeardowns = 0;
 
+  private readonly _closingSessions = new Map<
+    string,
+    { transport: HardwareConnectionTransport; closed: Promise<void> }
+  >();
+
   private readonly _isTransportAllowed: HardwareTransportPolicy;
 
   private _activeConnectionType: HardwareConnectionTransport | undefined;
@@ -434,7 +439,10 @@ export class LedgerAdapter implements IHardwareWallet {
         this._sessionTransports.delete(sessionId);
         cancelConnection(connectId);
         cleanup.push(
-          this._runConnectorTeardown(() => this.connector.disconnect(sessionId), 'interrupt')
+          this._runConnectorTeardown(() => this.connector.disconnect(sessionId), {
+            connectId,
+            transport,
+          })
         );
       }
     }
@@ -490,7 +498,7 @@ export class LedgerAdapter implements IHardwareWallet {
       } else if (options?.resetSession) {
         await this._resetStateAndDisconnectSessions();
       } else {
-        await this._connectorTeardownTail;
+        await this._waitForTeardowns(scanTransport);
       }
 
       if (signal) LedgerAdapter._throwIfAborted(signal);
@@ -815,8 +823,11 @@ export class LedgerAdapter implements IHardwareWallet {
   ): Promise<Response<string>> {
     debugLog('[LedgerAdapter][REQ]', { method: 'connectDevice', connectId, params: { connectId } });
     try {
-      this._assertConnectorReady('connectDevice');
       const discoveredType = this._discoveredDevices.get(connectId)?.connectionType;
+      this._assertConnectorReady('connectDevice', {
+        connectId,
+        transport: connectId ? discoveredType : undefined,
+      });
       const transport =
         discoveredType === 'usb' || discoveredType === 'ble'
           ? discoveredType
@@ -2161,6 +2172,7 @@ export class LedgerAdapter implements IHardwareWallet {
     context?: LedgerConnectionAttempt
   ): Promise<string> {
     if (signal.aborted) LedgerAdapter._throwIfAborted(signal);
+    // An empty business target still needs discovery. Check its child at _connectTarget.
     this._assertConnectorReady('connectDevice');
 
     // A failed BLE attempt must not block USB discovery on a combined connector.
@@ -2632,7 +2644,7 @@ export class LedgerAdapter implements IHardwareWallet {
     signal?: AbortSignal,
     businessCall = false
   ): Promise<unknown> {
-    this._assertConnectorReady(method);
+    this._assertConnectorReady(method, { transport: this._sessionTransports.get(sessionId) });
     // Check before sending too: a listener may cancel synchronously (install
     // progress at 0), which must not still put the command on the wire.
     if (signal?.aborted) throw this._abortReason(signal);
@@ -2669,39 +2681,57 @@ export class LedgerAdapter implements IHardwareWallet {
     }
   }
 
-  private _assertConnectorReady(method: string): void {
+  private _assertConnectorReady(
+    method: string,
+    target?: { connectId?: string; transport?: ConnectionType }
+  ): void {
     if (
       this._resetPromise ||
       this._pendingConnectorTeardowns > 0 ||
+      (target?.connectId !== undefined && this._closingSessions.has(target.connectId)) ||
+      (target &&
+        [...this._closingSessions.values()].some(
+          close => !target.transport || close.transport === target.transport
+        )) ||
       this._unsettledConnectorOperations.size > 0
     ) {
       throw LedgerAdapter._createDeviceBusyError(method);
     }
   }
 
-  private _runConnectorTeardown(
+  private _waitForTeardowns(transport?: ConnectionType) {
+    const pending = [...this._closingSessions.values()]
+      .filter(close => !transport || close.transport === transport)
+      .map(close => close.closed);
+    return Promise.all([this._connectorTeardownTail, ...pending]);
+  }
+
+  private async _runConnectorTeardown(
     task: () => Promise<void>,
-    mode: 'drain' | 'interrupt' = 'drain'
+    interrupt?: { connectId: string; transport: HardwareConnectionTransport }
   ): Promise<void> {
-    const previous = this._connectorTeardownTail;
     let releaseTail: () => void = () => undefined;
     const closed = new Promise<void>(resolve => {
       releaseTail = resolve;
     });
-    this._connectorTeardownTail = previous.then(() => closed);
-    this._pendingConnectorTeardowns += 1;
-    return (async () => {
-      try {
-        // Physical disconnect must start immediately: pending I/O may need it to settle.
-        if (mode === 'interrupt') return await task();
-        await previous;
-        await this._waitForConnectorOperationsToDrain();
-        await task();
-      } finally {
-        this._pendingConnectorTeardowns -= 1;
-        releaseTail();
+    try {
+      if (interrupt) {
+        // Register before disconnect can synchronously emit events or unblock pending I/O.
+        this._closingSessions.set(interrupt.connectId, { transport: interrupt.transport, closed });
+        return await task();
       }
-    })();
+      const previous = this._waitForTeardowns();
+      this._connectorTeardownTail = previous.then(() => closed);
+      this._pendingConnectorTeardowns += 1;
+      await previous;
+      // Cancellation is advisory. A full drain must also join outstanding raw requests.
+      await this._waitForConnectorOperationsToDrain();
+      await task();
+    } finally {
+      if (interrupt) this._closingSessions.delete(interrupt.connectId);
+      else this._pendingConnectorTeardowns -= 1;
+      releaseTail();
+    }
   }
 
   private _waitForConnectorOperationsToDrain(): Promise<void> {

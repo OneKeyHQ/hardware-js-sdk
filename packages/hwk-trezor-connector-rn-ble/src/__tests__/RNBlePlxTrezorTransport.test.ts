@@ -1,7 +1,9 @@
+import { jest as timerJest } from '@jest/globals';
 import { TREZOR_BLE_UUIDS } from '@onekeyfe/hwk-trezor-adapter';
 import { HardwareErrorCode } from '@onekeyfe/hwk-adapter-core';
 
 import { RNBlePlxTrezorTransport } from '../RNBlePlxTrezorTransport';
+import { TrezorRnBleConnector } from '../TrezorRnBleConnector';
 
 type NotifyListener = (error: unknown, characteristic: { value?: string | null } | null) => void;
 
@@ -18,7 +20,7 @@ describe('RNBlePlxTrezorTransport', () => {
 
   function createConnectedDevice(
     id: string,
-    characteristics = [
+    characteristics: Partial<ReturnType<typeof createCharacteristic>>[] = [
       createCharacteristic(TREZOR_BLE_UUIDS.write),
       createCharacteristic(TREZOR_BLE_UUIDS.notify),
       createCharacteristic(TREZOR_BLE_UUIDS.push),
@@ -40,41 +42,114 @@ describe('RNBlePlxTrezorTransport', () => {
     };
   }
 
-  it('uses discovered characteristic objects for proof, write, and notify like Trezor native bluetooth transport', async () => {
-    let notifyListener: NotifyListener | undefined;
+  function createLink() {
     const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
-    const writeCharacteristic = createCharacteristic(TREZOR_BLE_UUIDS.write);
-    const notifyCharacteristic = {
-      ...createCharacteristic(TREZOR_BLE_UUIDS.notify),
-      monitor: jest.fn((listener: NotifyListener) => {
-        notifyListener = listener;
-        return { remove: jest.fn() };
-      }),
-    };
-    const pushCharacteristic = createCharacteristic(TREZOR_BLE_UUIDS.push);
-    const device = createConnectedDevice('safe-7', [
-      writeCharacteristic,
-      notifyCharacteristic,
-      pushCharacteristic,
-    ]);
+    const write = createCharacteristic(TREZOR_BLE_UUIDS.write);
+    const notify = createCharacteristic(TREZOR_BLE_UUIDS.notify);
+    const push = createCharacteristic(TREZOR_BLE_UUIDS.push);
+    const device = createConnectedDevice('safe-7', [write, notify, push]);
+    const watch = jest.fn((_id: string, _listener: (error: unknown, device: null) => void) => ({
+      remove: jest.fn(),
+    }));
     const manager = {
       startDeviceScan: jest.fn(),
       stopDeviceScan: jest.fn(),
       connectToDevice: jest.fn().mockResolvedValue(device),
       cancelDeviceConnection: jest.fn(),
-      writeCharacteristicWithResponseForDevice: jest.fn().mockResolvedValue({}),
-      writeCharacteristicWithoutResponseForDevice: jest.fn().mockResolvedValue({}),
+      writeCharacteristicWithResponseForDevice: jest.fn(),
       monitorCharacteristicForDevice: jest.fn(),
+      onDeviceDisconnected: watch,
       destroy: jest.fn(),
     };
     const transport = new RNBlePlxTrezorTransport({
       manager,
       logger: entry => logs.push({ event: entry.event, data: entry.data }),
     });
+    const connector = (initialize: () => Promise<unknown>, call?: () => Promise<void>) =>
+      new TrezorRnBleConnector({
+        transportFactory: async () => transport,
+        deviceSessionFactory: jest.fn().mockReturnValue({ initialize, call }),
+      });
+    const expectReleased = (round = 0) => {
+      for (const subscription of [notify.monitor, push.monitor, watch]) {
+        expect(subscription.mock.results[round].value.remove).toHaveBeenCalledTimes(1);
+      }
+    };
+    return {
+      transport,
+      connector,
+      manager,
+      logs,
+      device,
+      write,
+      notify,
+      push,
+      watch,
+      expectReleased,
+    };
+  }
+
+  it('releases a failed initialization and ignores late notifications and disconnects', async () => {
+    const { transport, connector, device, notify, watch, expectReleased } = createLink();
+    const failure = new Error('RetriesExceeded');
+    device.cancelConnection.mockRejectedValueOnce(new Error('already disconnected'));
+    const ble = connector(async () => {
+      notify.monitor.mock.calls[0][0](null, { value: 'AQ==' });
+      throw failure;
+    });
+    await expect(ble.connect(device.id)).rejects.toBe(failure);
+    expect(device.cancelConnection).toHaveBeenCalledTimes(1);
+    expectReleased();
+    await transport.connect(device.id);
+    const read = transport.read(device.id);
+    notify.monitor.mock.calls[0][0](null, { value: 'Aw==' });
+    watch.mock.calls[0][1](null, null);
+    notify.monitor.mock.calls[1][0](null, { value: 'Ag==' });
+    await expect(read).resolves.toEqual(Uint8Array.of(2));
+    watch.mock.calls[1][1](null, null);
+    expectReleased(1);
+  });
+
+  it('releases a partial subscription when notify setup throws', async () => {
+    const { transport, device, notify, push } = createLink();
+    notify.monitor.mockImplementationOnce(() => {
+      throw new Error('subscribe failed');
+    });
+    await expect(transport.connect(device.id)).rejects.toMatchObject({
+      code: HardwareErrorCode.BleConnectFailed,
+    });
+    expect(push.monitor.mock.results[0].value.remove).toHaveBeenCalledTimes(1);
+    expect(device.cancelConnection).toHaveBeenCalledTimes(1);
+    await expect(transport.read(device.id, 10)).rejects.toThrow('not connected');
+  });
+
+  it('does not close a replacement link when initialization fails late', async () => {
+    const { transport, connector, device, watch, notify } = createLink();
+    const ble = connector(async () => {
+      watch.mock.calls[0][1](null, null);
+      await transport.connect(device.id);
+      throw new Error('late failure');
+    });
+    await expect(ble.connect(device.id)).rejects.toThrow('late failure');
+    expect(device.cancelConnection).not.toHaveBeenCalled();
+    notify.monitor.mock.calls[1][0](null, { value: 'Ag==' });
+    await expect(transport.read(device.id)).resolves.toEqual(Uint8Array.of(2));
+    await transport.disconnect(device.id);
+  });
+
+  it('uses discovered characteristic objects for proof, write, and notify like Trezor native bluetooth transport', async () => {
+    const {
+      transport,
+      device,
+      logs,
+      manager,
+      write: writeCharacteristic,
+      notify: notifyCharacteristic,
+    } = createLink();
     await transport.connect('safe-7');
 
     const exchange = transport.exchange('safe-7', Uint8Array.from([1, 2, 3]));
-    notifyListener?.(null, { value: 'BAUG' });
+    notifyCharacteristic.monitor.mock.calls[0][0](null, { value: 'BAUG' });
 
     await expect(exchange).resolves.toEqual(Uint8Array.from([4, 5, 6]));
     expect(manager.connectToDevice).toHaveBeenCalledWith('safe-7', {
@@ -343,6 +418,7 @@ describe('RNBlePlxTrezorTransport', () => {
       code: HardwareErrorCode.BleConnectFailed,
       message: 'Trezor BLE write characteristic not found.',
     });
+    expect(device.cancelConnection).toHaveBeenCalledTimes(1);
   });
 
   it('reports a stale OS bond (GATT_INSUF_AUTHENTICATION) as BleBondInvalid', async () => {
@@ -375,6 +451,7 @@ describe('RNBlePlxTrezorTransport', () => {
     await expect(transport.connect('safe-7')).rejects.toMatchObject({
       code: HardwareErrorCode.BleBondInvalid,
     });
+    expect(device.cancelConnection).toHaveBeenCalledTimes(1);
   });
 
   it('reports unsupported BLE push monitor as BleConnectFailed', async () => {
@@ -518,24 +595,78 @@ describe('RNBlePlxTrezorTransport', () => {
     });
   });
 
+  it.each(['notify', 'push'] as const)(
+    'handles %s disconnect before the native watcher only once',
+    async name => {
+      const link = createLink();
+      const { transport, device, watch, notify, expectReleased } = link;
+      const disconnected = jest.fn();
+      await transport.connect(device.id);
+      transport.onDisconnect(device.id, disconnected);
+      const onMonitor = link[name].monitor.mock.calls[0][0];
+      const error = { errorCode: 2 };
+      const first = transport.read(device.id);
+      notify.monitor.mock.calls[0][0](error, null);
+      await expect(first).rejects.toBe(error);
+      expect(disconnected).not.toHaveBeenCalled();
+      const pending = transport.read(device.id, 50);
+      onMonitor({ errorCode: 201 }, null);
+      await expect(pending).rejects.toMatchObject({ code: HardwareErrorCode.DeviceDisconnected });
+      expect(disconnected).toHaveBeenCalledTimes(1);
+      watch.mock.calls[0][1](null, null);
+      onMonitor({ errorCode: 201 }, null);
+      expect(disconnected).toHaveBeenCalledTimes(1);
+      expect(device.cancelConnection).not.toHaveBeenCalled();
+      expectReleased();
+    }
+  );
+
+  it('clears the connected session on GATT write failure without replay', async () => {
+    const { transport, connector, device, write, expectReleased } = createLink();
+    const ble = connector(
+      async () => ({ vendor: 'trezor.io', device_id: device.id }),
+      () => transport.write(device.id, Uint8Array.of(1))
+    );
+    await ble.connect(device.id);
+    write.writeWithoutResponse.mockRejectedValueOnce(new Error('lost'));
+    const refresh = () => ble.call(device.id, 'getFeatures', { refresh: true });
+    await expect(refresh()).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceDisconnected },
+    });
+    await expect(refresh()).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceNotFound },
+    });
+    expect(write.writeWithoutResponse).toHaveBeenCalledTimes(1);
+    expect(device.cancelConnection).toHaveBeenCalledTimes(1);
+    expectReleased();
+  });
+
+  it('removes only the failed exchange reader and its timer', async () => {
+    const { device, transport, notify, write } = createLink();
+    await transport.connect(device.id);
+    timerJest.useFakeTimers({ doNotFake: ['performance'] });
+    try {
+      const before = transport.read(device.id);
+      write.writeWithoutResponse.mockRejectedValueOnce(new Error('write failed'));
+      await expect(transport.exchange(device.id, Uint8Array.of(1))).rejects.toMatchObject({
+        code: HardwareErrorCode.DeviceDisconnected,
+      });
+      expect(timerJest.getTimerCount()).toBe(1);
+      const after = transport.read(device.id);
+      notify.monitor.mock.calls[0][0](null, { value: 'AQ==' });
+      notify.monitor.mock.calls[0][0](null, { value: 'Ag==' });
+      await expect(before).resolves.toEqual(Uint8Array.of(1));
+      await expect(after).resolves.toEqual(Uint8Array.of(2));
+      expect(timerJest.getTimerCount()).toBe(0);
+    } finally {
+      timerJest.useRealTimers();
+    }
+  });
+
   it('reports a failed write mid-session as a lost link', async () => {
-    const writeCharacteristic = createCharacteristic(TREZOR_BLE_UUIDS.write);
-    const device = createConnectedDevice('safe-7', [
-      writeCharacteristic,
-      createCharacteristic(TREZOR_BLE_UUIDS.notify),
-      createCharacteristic(TREZOR_BLE_UUIDS.push),
-    ]);
-    const manager = {
-      startDeviceScan: jest.fn(),
-      stopDeviceScan: jest.fn(),
-      connectToDevice: jest.fn().mockResolvedValue(device),
-      cancelDeviceConnection: jest.fn(),
-      writeCharacteristicWithResponseForDevice: jest.fn().mockResolvedValue({}),
-      writeCharacteristicWithoutResponseForDevice: jest.fn().mockResolvedValue({}),
-      monitorCharacteristicForDevice: jest.fn(() => ({ remove: jest.fn() })),
-      destroy: jest.fn(),
-    };
-    const transport = new RNBlePlxTrezorTransport({ manager });
+    const { transport, write: writeCharacteristic } = createLink();
     await transport.connect('safe-7');
     writeCharacteristic.writeWithoutResponse.mockRejectedValue(
       Object.assign(new Error('write failed'), { errorCode: 401 })
@@ -560,6 +691,8 @@ describe('RNBlePlxTrezorTransport', () => {
       stopDeviceScan: jest.fn(),
       connectToDevice: jest.fn(),
       cancelDeviceConnection: jest.fn(),
+      writeCharacteristicWithResponseForDevice: jest.fn(),
+      monitorCharacteristicForDevice: jest.fn(),
       destroy: jest.fn(),
     };
     const transport = new RNBlePlxTrezorTransport({ manager });

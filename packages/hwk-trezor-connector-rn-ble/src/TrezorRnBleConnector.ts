@@ -13,7 +13,7 @@ import {
   resolveTrezorBleConnectId,
 } from '@onekeyfe/hwk-trezor-adapter';
 
-import { createRNBlePlxTrezorTransport } from './RNBlePlxTrezorTransport';
+import { RNBlePlxTrezorTransport, createRNBlePlxTrezorTransport } from './RNBlePlxTrezorTransport';
 
 import type { ConnectorDevice } from '@onekeyfe/hwk-adapter-core';
 import type { TrezorBleDescriptor, TrezorBleTransportFactory } from '@onekeyfe/hwk-trezor-adapter';
@@ -30,6 +30,8 @@ export interface TrezorRnBleConnectorOptions {
 }
 
 export class TrezorRnBleConnector extends TrezorConnectorBase {
+  protected override readonly closeOnLinkFailure = true;
+
   private readonly _transportFactory: TrezorBleTransportFactory;
 
   private readonly _logger?: TrezorDebugLogger;
@@ -125,7 +127,10 @@ export class TrezorRnBleConnector extends TrezorConnectorBase {
         }
         return Buffer.from(await transport.read(device.connectId));
       },
-      close: () => transport.disconnect(device.connectId),
+      close:
+        transport instanceof RNBlePlxTrezorTransport
+          ? transport.createLinkCloser(device.connectId)
+          : async () => transport.disconnect(device.connectId),
       onDisconnect: transport.onDisconnect
         ? (handler: () => void) => transport.onDisconnect!(device.connectId, handler)
         : undefined,

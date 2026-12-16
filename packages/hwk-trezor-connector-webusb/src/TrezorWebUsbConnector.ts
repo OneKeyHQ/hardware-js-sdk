@@ -317,6 +317,7 @@ function descriptorToConnectorDevice(descriptor: TrezorWebUsbDescriptor): Connec
     capabilities: { persistentDeviceIdentity: !!descriptor.serialNumber },
     raw: {
       transport: 'webusb',
+      usbAttachmentId: descriptor.usbAttachmentId,
       descriptor,
     },
   };

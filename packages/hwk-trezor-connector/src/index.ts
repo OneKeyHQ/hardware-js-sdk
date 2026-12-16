@@ -287,6 +287,8 @@ export abstract class TrezorConnectorBase implements IConnector {
 
   protected readonly thp?: TrezorThpSessionOptions;
 
+  protected readonly closeOnLinkFailure?: boolean;
+
   // Single owned array — passed by reference into every TrezorThpSession via
   // `createThpOptions`. Both host updates and authoritative device updates
   // replace its contents in-place so the next handshake sees fresh credentials
@@ -424,8 +426,12 @@ export abstract class TrezorConnectorBase implements IConnector {
         connectId: device.connectId,
         error: errorToLog(error),
       });
-      // WebUSB can own a handle before a session is registered.
-      if (transport.initializeSession || options?.trezorExpectedDeviceId) {
+      // The transport can own a link before there is a session to disconnect.
+      if (
+        this.closeOnLinkFailure ||
+        transport.initializeSession ||
+        options?.trezorExpectedDeviceId
+      ) {
         await transport.close?.().catch(() => undefined);
       }
       signal?.throwIfAborted();
@@ -493,18 +499,23 @@ export abstract class TrezorConnectorBase implements IConnector {
     return connectorSession;
   }
 
+  private async closeSession(session: TrezorSession): Promise<void> {
+    session.unsubscribeDisconnect?.();
+    this.sessions.delete(session.sessionId);
+    await session.transport.close?.();
+  }
+
   async disconnect(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (!session) return;
 
-    session.unsubscribeDisconnect?.();
-    this.sessions.delete(sessionId);
-    await session.transport.close?.();
+    await this.closeSession(session);
     this.emit('device-disconnect', { connectId: session.device.connectId });
   }
 
   async call(sessionId: string, method: string, params: unknown): Promise<ConnectorCallResult> {
     const startedAt = Date.now();
+    const callSession = this.sessions.get(sessionId);
     try {
       const payload = await this.dispatchCall(sessionId, method, params);
       const session = this.sessions.get(sessionId);
@@ -533,6 +544,20 @@ export abstract class TrezorConnectorBase implements IConnector {
       // drops; keep it as the public code, as a refusal at connect already reports.
       if ((error as { code?: unknown } | null)?.code === 'ThpPairingFailed') {
         serialized.code = HardwareErrorCode.ThpPairingFailed;
+      }
+      // A stale Features snapshot is a local rejection, not a lost link.
+      if (
+        this.closeOnLinkFailure &&
+        method !== '__acceptFeatures' &&
+        callSession &&
+        this.sessions.get(sessionId) === callSession &&
+        (serialized.code === HardwareErrorCode.DeviceDisconnected ||
+          serialized.code === HardwareErrorCode.TransportError ||
+          (serialized.code === HardwareErrorCode.OperationTimeout &&
+            serialized.params?.origin === 'transport'))
+      ) {
+        // Emitting disconnect here would abort the caller before it receives the error.
+        await this.closeSession(callSession).catch(() => undefined);
       }
       return { success: false, error: serialized };
     }
