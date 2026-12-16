@@ -196,9 +196,19 @@ const init = async (settings: Partial<ConnectSettings>) => {
   }
 };
 
+const IFRAME_BLOCKED_SENSITIVE_METHODS = new Set(['deviceTotpImport', 'deviceTotpExport']);
+
 const call = async (params: any) => {
   const blockLog = getLogBlockLabel(params);
   Log.debug('call : ', blockLog ?? params);
+  if (typeof params?.method === 'string' && IFRAME_BLOCKED_SENSITIVE_METHODS.has(params.method)) {
+    return createErrorMessage(
+      ERRORS.TypedError(
+        HardwareErrorCode.DeviceNotSupportMethod,
+        `Method [${params.method}] is not supported over the hosted iframe SDK. Use an in-process SDK (WebUSB / Desktop / BLE).`
+      )
+    );
+  }
   /**
    * Try to recreate iframe if it's initialize failed
    */

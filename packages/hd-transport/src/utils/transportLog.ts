@@ -64,6 +64,10 @@ const isSigningMessage = (messageName?: string) =>
 const isMoneroSecretMessage = (messageName?: string) =>
   Boolean(messageName && /^Monero(?:KeyImage|GetTxKey|LiveRefresh)/.test(messageName));
 
+// Authenticator import/export payloads carry both TOTP secrets and account labels/issuers.
+const isTotpSecretMessage = (messageName?: string) =>
+  Boolean(messageName && /^Totp(?:Import|Export|ExportResult)$/.test(messageName));
+
 const redactLogValue = (value: unknown, seen: WeakSet<object>): unknown => {
   if (ArrayBuffer.isView(value)) {
     return `[BINARY:${value.byteLength}]`;
@@ -95,7 +99,11 @@ const redactLogValue = (value: unknown, seen: WeakSet<object>): unknown => {
 };
 
 export function getSafeTransportLogPayload(value: unknown, messageName?: string): unknown {
-  if (isSigningMessage(messageName) || isMoneroSecretMessage(messageName)) {
+  if (
+    isSigningMessage(messageName) ||
+    isMoneroSecretMessage(messageName) ||
+    isTotpSecretMessage(messageName)
+  ) {
     return REDACTED;
   }
   return redactLogValue(value, new WeakSet());

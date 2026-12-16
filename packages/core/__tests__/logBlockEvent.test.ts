@@ -138,6 +138,40 @@ describe('getLogBlockLabel', () => {
     expect(getLogBlockLabel({ event: 'DEVICE_EVENT', type: 'device-connect' })).toBeUndefined();
   });
 
+  it.each(['deviceTotpImport', 'deviceTotpExport'])(
+    'redacts %s sensitive TOTP secrets even with debug disabled',
+    method => {
+      const postMessage = jest.fn();
+      const prefix = `sensitive-totp-${method}`;
+      const logger = initLog(prefix, false);
+      setLoggerPostMessage(postMessage);
+      const request = {
+        event: 'iframe-call',
+        payload: {
+          method,
+          accounts: [{ secret: 'synthetic-totp-secret-hex' }],
+        },
+      };
+      const response = {
+        success: true,
+        payload: {
+          accounts: [{ secretHex: 'synthetic-totp-secret-hex' }],
+        },
+      };
+      const blockLabel = getLogBlockLabel(request);
+      try {
+        expect(blockLabel).toBe(method);
+        logger.debug('request:', getSafeLogPayload(request, blockLabel));
+        logger.debug('response:', getSafeLogPayload(response, blockLabel));
+        const cached = getLog().filter(entry => entry.prefix === prefix);
+        const serialized = JSON.stringify([cached, postMessage.mock.calls]);
+        expect(serialized).not.toContain('synthetic-totp-secret-hex');
+      } finally {
+        setLoggerPostMessage(jest.fn());
+      }
+    }
+  );
+
   it.each(['zcashGetAddress', 'zcashGetFullViewingKey', 'zcashSignPczt'])(
     'keeps %s wallet data out of logger caches and events with debug disabled',
     method => {

@@ -11673,7 +11673,16 @@
         "MessageType_StarknetGetAddress": 12506,
         "MessageType_StarknetAddress": 12507,
         "MessageType_StarknetCalldataRequest": 12508,
-        "MessageType_StarknetCalldataAck": 12509
+        "MessageType_StarknetCalldataAck": 12509,
+        "MessageType_DeviceTimeSync": 60470,
+        "MessageType_DeviceTimeGet": 60471,
+        "MessageType_DeviceTime": 60472,
+        "MessageType_TotpCountGet": 61800,
+        "MessageType_TotpCount": 61801,
+        "MessageType_TotpImport": 61802,
+        "MessageType_TotpImportResult": 61803,
+        "MessageType_TotpExport": 61804,
+        "MessageType_TotpExportResult": 61805
       },
       "reserved": [
         [90, 92],
@@ -14236,6 +14245,163 @@
           "rule": "required",
           "type": "bytes",
           "id": 2
+        }
+      }
+    },
+    "DeviceTimeSync": {
+      "fields": {
+        "unix_second": {
+          "rule": "required",
+          "type": "uint64",
+          "id": 1
+        }
+      }
+    },
+    "DeviceTimeGet": {
+      "fields": {}
+    },
+    "DeviceTime": {
+      "fields": {
+        "unix_second": {
+          "rule": "required",
+          "type": "uint64",
+          "id": 1
+        },
+        "last_sync_second": {
+          "rule": "required",
+          "type": "uint64",
+          "id": 2
+        }
+      }
+    },
+    "TotpAlgorithm": {
+      "values": {
+        "TotpAlgorithm_Unknown": 0,
+        "TotpAlgorithm_Sha1": 1,
+        "TotpAlgorithm_Sha256": 2,
+        "TotpAlgorithm_Sha512": 3
+      }
+    },
+    "TotpRecord": {
+      "fields": {
+        "secret": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
+        },
+        "issuer": {
+          "type": "string",
+          "id": 2
+        },
+        "account": {
+          "rule": "required",
+          "type": "string",
+          "id": 3
+        },
+        "algorithm": {
+          "rule": "required",
+          "type": "TotpAlgorithm",
+          "id": 4
+        },
+        "digits": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 5
+        },
+        "period_seconds": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 6
+        }
+      }
+    },
+    "TotpCountGet": {
+      "fields": {}
+    },
+    "TotpCount": {
+      "fields": {
+        "total": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 1
+        },
+        "capacity": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        }
+      }
+    },
+    "TotpImport": {
+      "fields": {
+        "batch_id": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 1
+        },
+        "offset": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        },
+        "total": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 3
+        },
+        "records": {
+          "rule": "repeated",
+          "type": "TotpRecord",
+          "id": 4,
+          "options": {
+            "packed": false
+          }
+        }
+      }
+    },
+    "TotpImportResult": {
+      "fields": {
+        "imported_count": {
+          "type": "uint32",
+          "id": 1
+        },
+        "next_unknown": {
+          "type": "bool",
+          "id": 2,
+          "options": {
+            "default": false
+          }
+        }
+      }
+    },
+    "TotpExport": {
+      "fields": {
+        "batch_id": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 1
+        },
+        "offset": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        }
+      }
+    },
+    "TotpExportResult": {
+      "fields": {
+        "total": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 1
+        },
+        "records": {
+          "rule": "repeated",
+          "type": "TotpRecord",
+          "id": 2,
+          "options": {
+            "packed": false
+          }
         }
       }
     }

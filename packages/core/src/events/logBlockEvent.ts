@@ -16,6 +16,8 @@ const LogPayloadBlockMethod: Set<string> = new Set([
   'deviceUploadNft',
   'deviceUploadWallpaper',
   'uploadPortfolio',
+  'deviceTotpImport',
+  'deviceTotpExport',
   'fileWrite',
   'fileRead',
   'zcashGetAddress',

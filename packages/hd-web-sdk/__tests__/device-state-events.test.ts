@@ -19,4 +19,20 @@ describe('hd-web-sdk device state events', () => {
     expect(globalEventListener).toContain('eventEmitter.on(eventName, (message: CoreMessage) => {');
     expect(globalEventListener).toContain('listener?.(emitMessage)');
   });
+
+  test('blocks TOTP import/export before forwarding credentials to the hosted iframe', () => {
+    const source = readFileSync(resolve(__dirname, '../src/index.ts'), 'utf8');
+    const callFn = source.slice(
+      source.indexOf('const call = async'),
+      source.indexOf('const updateSettings =')
+    );
+
+    expect(source).toContain('IFRAME_BLOCKED_SENSITIVE_METHODS');
+    expect(source).toContain("'deviceTotpImport'");
+    expect(source).toContain("'deviceTotpExport'");
+    expect(callFn.indexOf('IFRAME_BLOCKED_SENSITIVE_METHODS')).toBeGreaterThan(-1);
+    expect(callFn.indexOf('IFRAME_BLOCKED_SENSITIVE_METHODS')).toBeLessThan(
+      callFn.indexOf('sendMessage(')
+    );
+  });
 });

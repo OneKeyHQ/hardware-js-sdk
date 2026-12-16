@@ -6,4 +6,7 @@ export const LogBlockCommand = new Set([
   'EmmcFileWrite',
   'FirmwareUpload',
   'ResourceAck',
+  'TotpImport',
+  'TotpExport',
+  'TotpExportResult',
 ]);
