@@ -4,6 +4,7 @@ import {
   SDK,
   UI_REQUEST,
   UI_RESPONSE,
+  createCombinedConnector,
   createHardwareOperationId,
   createHwkError,
   deriveDeviceFingerprint,
@@ -3096,6 +3097,72 @@ describe('LedgerAdapter', () => {
       expect(bleAdapter.getAvailableTransports()).toEqual(['ble']);
     });
   });
+
+  function combinedSetup() {
+    const child = (connectionType: 'usb' | 'ble'): IConnector => {
+      const device = {
+        connectId: connectionType,
+        deviceId: connectionType,
+        connectionType,
+        name: 'Test',
+      };
+      return {
+        ...createMockConnector(),
+        connectionType,
+        searchDevices: jest.fn().mockResolvedValue([device]),
+        connect: jest.fn().mockResolvedValue({
+          sessionId: connectionType,
+          deviceInfo: { ...device, vendor: 'ledger', model: 'nanoX', firmwareVersion: '' },
+        }),
+      };
+    };
+    const usb = child('usb');
+    const ble = child('ble');
+    const sdk = new LedgerAdapter(createCombinedConnector([usb, ble]));
+    sdk.on(UI_REQUEST.REQUEST_DEVICE_PERMISSION, () =>
+      sdk.uiResponse({ type: UI_RESPONSE.RECEIVE_DEVICE_PERMISSION, payload: { granted: true } })
+    );
+    return { sdk, usb, ble };
+  }
+
+  it.each(['usb', 'ble'] as const)(
+    'isolates a pending %s close from sibling discovery and connect',
+    async transportType => {
+      const pair = combinedSetup();
+      const { sdk } = pair;
+      const other = transportType === 'usb' ? 'ble' : 'usb';
+      await sdk.searchDevices({ transportType });
+      expect((await sdk.connectDevice(transportType)).success).toBe(true);
+      await sdk.searchDevices({ transportType: other });
+      let finish!: () => void;
+      const closing = new Promise<void>(resolve => {
+        finish = resolve;
+      });
+      (pair[transportType].disconnect as jest.Mock).mockReturnValueOnce(closing);
+      const reset = sdk.disconnectTransport(transportType);
+      try {
+        expect(pair[transportType].disconnect).toHaveBeenCalledTimes(1);
+        const busy = { success: false, payload: { code: HardwareErrorCode.DeviceBusy } };
+        await expect(sdk.connectDevice('')).resolves.toMatchObject(busy);
+        await expect(sdk.connectDevice('unknown-alias')).resolves.toMatchObject(busy);
+        await expect(sdk.connectDevice(transportType)).resolves.toMatchObject(busy);
+        expect(pair[transportType].connect).toHaveBeenCalledTimes(1);
+        const scan = sdk.searchDevices({ transportType: other });
+        const connect = sdk.connectDevice(other);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(await Promise.race([scan, Promise.resolve([])])).toHaveLength(1);
+        await expect(connect).resolves.toMatchObject({ success: true });
+        expect(pair[other].connect).toHaveBeenCalledTimes(1);
+        sdk.resetState();
+        await new Promise(resolve => setImmediate(resolve));
+        expect(pair[other].disconnect).not.toHaveBeenCalled();
+      } finally {
+        finish();
+        await reset;
+        await sdk.dispose();
+      }
+    }
+  );
 
   it('blocks same-id reconnect until the late close event and closes only once', async () => {
     await connectOperation();

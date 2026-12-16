@@ -313,6 +313,24 @@ describe('TrezorWebUsbConnector', () => {
     });
   });
 
+  test('identifies a new attachment at the same serialless USB locator', async () => {
+    const device = new FakeUSBDevice({ serialNumber: '' });
+    const usb = new FakeUSB([device]);
+    const transport = new TrezorWebUsbTransport({ usb: usb as unknown as USB });
+    const connector = new TrezorWebUsbConnector({ transport });
+    const [first] = await connector.searchDevices();
+    const [same] = await connector.searchDevices();
+    expect(first.raw?.usbAttachmentId).toBeDefined();
+    expect(same.raw?.usbAttachmentId).toBe(first.raw?.usbAttachmentId);
+    usb.fireDisconnect(device);
+    usb.getDevices.mockResolvedValue([
+      new FakeUSBDevice({ serialNumber: '' }) as unknown as USBDevice,
+    ]);
+    const [replacement] = await connector.searchDevices();
+    expect(replacement.connectId).toBe(first.connectId);
+    expect(replacement.raw?.usbAttachmentId).not.toBe(first.raw?.usbAttachmentId);
+  });
+
   test('enumerateDevices maps Trezor descriptors to ConnectorDevice (uses serialNumber as connectId)', async () => {
     const device = new FakeUSBDevice({ serialNumber: 'SAFE5-AAA' });
     const usb = new FakeUSB([device]);
