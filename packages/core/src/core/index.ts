@@ -48,6 +48,7 @@ import { DevicePool } from '../device/DevicePool';
 import { PollingStateManager } from './PollingStateManager';
 import { findMethod } from '../api/utils';
 import { DataManager } from '../data-manager';
+import { isBleCommType } from '../data-manager/activeCommType';
 import { UI_REQUEST as UI_REQUEST_CONST } from '../constants/ui-request';
 import {
   CORE_EVENT,
@@ -216,9 +217,13 @@ export const callAPI = async (context: CoreContext, message: CoreMessage) => {
     updateMethodRequestContext(method, { status: 'running' });
     try {
       const env = DataManager.getSettings('env');
+      const isUsbDiscoveryProtected =
+        DataManager.isBrowserWebUsb(env) ||
+        DataManager.isDesktopWebUsb(env) ||
+        env === 'react-native-usb' ||
+        env === 'react-native-combined';
       const response =
-        method.name === 'searchDevices' &&
-        (DataManager.isBrowserWebUsb(env) || DataManager.isDesktopWebUsb(env))
+        method.name === 'searchDevices' && isUsbDiscoveryProtected
           ? await context.methodSynchronize(() => method.run(), 'webusb-discovery')
           : await method.run();
       if (!context.isActive()) {
@@ -370,7 +375,14 @@ export function getPostCallPendingPromise(method: BaseMethod, device: Device): P
   const requiresSigningCooldown =
     method.name.includes('Sign') &&
     (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo) &&
-    (DataManager.isBrowserWebUsb(env) || DataManager.isDesktopWebUsb(env) || env === 'node-usb');
+    (DataManager.isBrowserWebUsb(env) ||
+      DataManager.isDesktopWebUsb(env) ||
+      env === 'node-usb' ||
+      env === 'react-native-usb' ||
+      (env === 'react-native-combined' &&
+        (device.originalDescriptor?.commType
+          ? device.originalDescriptor.commType === 'usb'
+          : !DataManager.isBleConnect(env))));
 
   return requiresSigningCooldown
     ? cleanupPromise.then(() => wait(PRO2_USB_SIGNING_COOLDOWN_MS)).then(() => undefined)
@@ -438,9 +450,14 @@ const onCallDevice = async (
     const env = DataManager.getSettings('env');
     const connect = () =>
       ensureConnected(context, method, connectId, pollingId, method.abortSignal);
+    const isUsbConnect =
+      DataManager.isBrowserWebUsb(env) ||
+      DataManager.isDesktopWebUsb(env) ||
+      env === 'react-native-usb' ||
+      (env === 'react-native-combined' && !DataManager.isBleConnect(env));
     // Discovery may acquire USB endpoints. Finish it before initializing a public
     // request; once registered, that request makes discovery use cached state only.
-    if (DataManager.isBrowserWebUsb(env) || DataManager.isDesktopWebUsb(env)) {
+    if (isUsbConnect) {
       // Synchronization can keep the connect action queued after the caller is
       // cancelled. Observe that promise so a late device-not-found error does
       // not become an unhandled rejection.
@@ -893,9 +910,21 @@ const onCallDevice = async (
   }
 };
 
+const BLE_MAC_OR_UUID_REGEX =
+  /^(([0-9a-f]{2}[:-]){5}[0-9a-f]{2}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
 async function initDeviceList(method: BaseMethod, abortSignal?: AbortSignal) {
   const env = DataManager.getSettings('env');
-  if (DataManager.isBleConnect(env) && method.connectId) {
+  const shouldSkipCombinedEnumerate =
+    env === 'react-native-combined' &&
+    Boolean(method.connectId) &&
+    (BLE_MAC_OR_UUID_REGEX.test(method.connectId as string) ||
+      deviceCacheMap.get(method.connectId as string)?.originalDescriptor?.commType === 'ble');
+  if (
+    DataManager.isBleConnect(env) &&
+    method.connectId &&
+    (env !== 'react-native-combined' || shouldSkipCombinedEnumerate)
+  ) {
     await TransportManager.configure();
     return;
   }
@@ -961,6 +990,12 @@ function initDevice(method: BaseMethod) {
     // Browser WebUSB needs permission prompt, desktop WebUSB doesn't
     if (DataManager.isBrowserWebUsb(env)) {
       throw ERRORS.TypedError(HardwareErrorCode.WebDeviceNotFoundOrNeedsPermission);
+    }
+    if (
+      !DataManager.isBleConnect(env) &&
+      TransportManager.transport?.hasDeniedUsbPermission?.()
+    ) {
+      throw ERRORS.TypedError(HardwareErrorCode.WebUsbDeviceAccessError, 'USB permission denied');
     }
     throw ERRORS.TypedError(HardwareErrorCode.DeviceNotFound);
   }
@@ -1307,12 +1342,28 @@ const ensureConnected = async (
         return;
       }
 
+      let pollSettled = false;
+      const clearPollTimer = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
       // 单次连接确保不超时
-      if (timer) {
-        clearTimeout(timer);
-      }
+      clearPollTimer();
       const pollAbortController = new AbortController();
-      const onParentAbort = () => pollAbortController.abort();
+      const cleanupPollAbort = () => {
+        abortSignal?.removeEventListener('abort', onParentAbort);
+      };
+      const onParentAbort = () => {
+        pollAbortController.abort();
+        if (!pollSettled) {
+          pollSettled = true;
+          clearPollTimer();
+          cleanupPollAbort();
+          reject(ERRORS.TypedError(HardwareErrorCode.CallQueueActionCancelled));
+        }
+      };
       if (abortSignal) {
         if (abortSignal.aborted) {
           pollAbortController.abort();
@@ -1320,16 +1371,70 @@ const ensureConnected = async (
           abortSignal.addEventListener('abort', onParentAbort, { once: true });
         }
       }
-      const cleanupPollAbort = () => {
-        abortSignal?.removeEventListener('abort', onParentAbort);
-      };
       let timedOut = false;
-      timer = setTimeout(() => {
-        timedOut = true;
-        pollAbortController.abort();
-        cleanupPollAbort();
-        reject(ERRORS.TypedError(HardwareErrorCode.PollingTimeout));
-      }, TIME_OUT);
+      let permissionWaitBaselineMs =
+        TransportManager.transport?.getPermissionWaitTimeMs?.() ?? 0;
+      const armPollTimeout = (delayMs = TIME_OUT) => {
+        clearPollTimer();
+        timer = setTimeout(() => {
+          timer = null;
+          if (pollSettled || timedOut || abort()) {
+            return;
+          }
+          // If the transport is awaiting a bounded system permission prompt
+          // (e.g. Android USB Host dialog), suspend the connection timeout until
+          // the prompt settles, then budget full TIME_OUT for probing/initialization.
+          const permissionWait = TransportManager.transport?.getPermissionWaitPromise?.();
+          if (permissionWait) {
+            permissionWait.then(
+              () => {
+                if (pollSettled || timedOut || abort()) {
+                  return;
+                }
+                if (!pollingManager.isActive(connectId, pollingId)) {
+                  pollSettled = true;
+                  cleanupPollAbort();
+                  reject(ERRORS.TypedError(HardwareErrorCode.PollingStop));
+                  return;
+                }
+                permissionWaitBaselineMs =
+                  TransportManager.transport?.getPermissionWaitTimeMs?.() ??
+                  permissionWaitBaselineMs;
+                armPollTimeout(TIME_OUT);
+              },
+              () => {
+                if (pollSettled || timedOut || abort()) {
+                  return;
+                }
+                permissionWaitBaselineMs =
+                  TransportManager.transport?.getPermissionWaitTimeMs?.() ??
+                  permissionWaitBaselineMs;
+                armPollTimeout(TIME_OUT);
+              }
+            );
+            return;
+          }
+          // If permission cleared shortly before this timer fired, credit the
+          // time spent waiting on the user prompt so probing keeps its full budget.
+          const currentPermissionWaitMs =
+            TransportManager.transport?.getPermissionWaitTimeMs?.() ?? permissionWaitBaselineMs;
+          const spentInPermissionMs = Math.max(
+            0,
+            currentPermissionWaitMs - permissionWaitBaselineMs
+          );
+          if (spentInPermissionMs > 0) {
+            permissionWaitBaselineMs = currentPermissionWaitMs;
+            armPollTimeout(Math.min(spentInPermissionMs, TIME_OUT));
+            return;
+          }
+          timedOut = true;
+          pollSettled = true;
+          pollAbortController.abort();
+          cleanupPollAbort();
+          reject(ERRORS.TypedError(HardwareErrorCode.PollingTimeout));
+        }, delayMs);
+      };
+      armPollTimeout();
 
       tryCount += 1;
       Log.debug('EnsureConnected function try count: ', tryCount, ' poll interval time: ', time);
@@ -1339,7 +1444,7 @@ const ensureConnected = async (
       } catch (error) {
         lastInitializeError = error;
         Log.debug('device list error: ', error);
-        if (timedOut) {
+        if (timedOut || pollSettled) {
           return;
         }
         if (
@@ -1352,9 +1457,8 @@ const ensureConnected = async (
             HardwareErrorCode.TransportProtocolMismatch,
           ].includes(error.errorCode)
         ) {
-          if (timer) {
-            clearTimeout(timer);
-          }
+          pollSettled = true;
+          clearPollTimer();
           cleanupPollAbort();
           _deviceList = undefined;
           reject(error);
@@ -1368,12 +1472,14 @@ const ensureConnected = async (
         cleanupPollAbort();
       }
 
-      if (timedOut || abort()) {
+      if (timedOut || pollSettled || abort()) {
         return;
       }
+      pollSettled = true;
+      clearPollTimer();
 
       const env = DataManager.getSettings('env');
-      let device: Device;
+      let device: Device | undefined;
       try {
         if (DataManager.isBleConnect(env)) {
           device = initDeviceForBle(method);
@@ -1453,7 +1559,11 @@ const ensureConnected = async (
             HardwareErrorCode.DeviceInterruptedFromUser,
             HardwareErrorCode.CallQueueActionCancelled,
           ].includes(error.errorCode) ||
-          (env === 'react-native' &&
+          ((env === 'react-native' ||
+            (env === 'react-native-combined' &&
+              (device?.originalDescriptor?.commType
+                ? isBleCommType(device.originalDescriptor.commType)
+                : DataManager.isBleConnect(env)))) &&
             [HardwareErrorCode.BleDeviceDisconnected, HardwareErrorCode.PollingTimeout].includes(
               error.errorCode
             )) ||
@@ -1559,7 +1669,7 @@ export const cancel = (context: CoreContext, connectId?: string) => {
     // Abort every method before rejecting its queue task. Non-BLE methods also
     // use the signal to stop recovery loops after the public promise is rejected.
     requestQueue.abortAllRequests();
-    if (DataManager.isBleConnect(env)) {
+    if (DataManager.isBleConnect(env) || env === 'react-native-combined') {
       Log.debug('Cancel Api all _deviceList: ');
       const canceledDevices: Device[] = [];
       const interruptDevice = (device?: Device, deviceConnectId?: string) => {
@@ -1596,6 +1706,13 @@ export const cancel = (context: CoreContext, connectId?: string) => {
         }
       }
       deviceCacheMap.forEach((device, cacheConnectId) => interruptDevice(device, cacheConnectId));
+      if (env === 'react-native-combined') {
+        _deviceList?.allDevices().forEach(device => {
+          if (device.hasDeviceAcquire()) {
+            interruptDevice(device);
+          }
+        });
+      }
       pollingManager.stopAll();
     } else {
       _deviceList?.allDevices().forEach(device => {
@@ -2189,6 +2306,7 @@ export default class Core extends EventEmitter {
     this.prePendingCallPromises.clear();
     this.removeAllListeners();
     cleanupSdkInstance(this.sdkInstanceId);
+    DataManager.setActiveCommType(undefined);
     if (_core === this) _core = undefined;
 
     // Transports, especially Node USB, may release native handles asynchronously.
@@ -2251,7 +2369,8 @@ export const init = async (
     if (signal?.aborted) return undefined;
     initTransport(Transport, plugin);
     enableLog(DataManager.getSettings('debug'));
-    if (DataManager.getSettings('env') !== 'react-native') {
+    const env = DataManager.getSettings('env');
+    if (env !== 'react-native' && env !== 'react-native-usb' && env !== 'react-native-combined') {
       setLoggerPostMessage(postMessage);
     }
     initCore();
