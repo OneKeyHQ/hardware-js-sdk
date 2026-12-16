@@ -135,6 +135,7 @@ export const getLanguageConfig = (deviceType: IDeviceType): Record<string, strin
       break;
     case EDeviceType.Pro2:
     case EDeviceType.Neo:
+    case EDeviceType.Classic2:
       return PRO2_LANGUAGE_OPTIONS.map(option => ({ ...option }));
     default:
       keys = [];
@@ -185,6 +186,7 @@ export const getAutoLockOptions = (
     case EDeviceType.Pro:
     case EDeviceType.Pro2:
     case EDeviceType.Neo:
+    case EDeviceType.Classic2:
       return withNever([30_000, 60_000, 120_000, 300_000, 600_000, 1_800_000], protocol);
     default:
       return [];
@@ -207,6 +209,7 @@ export const getAutoShutDownOptions = (
       return withNever([60_000, 120_000, 300_000, 600_000], protocol);
     case EDeviceType.Pro2:
     case EDeviceType.Neo:
+    case EDeviceType.Classic2:
       return withNever([60_000, 120_000, 300_000, 600_000], protocol);
     default:
       return [];

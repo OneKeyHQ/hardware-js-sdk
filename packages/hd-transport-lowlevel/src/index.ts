@@ -1,4 +1,4 @@
-import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
+import { ERRORS, HardwareErrorCode, isPro2FamilyBleName } from '@onekeyfe/hd-shared';
 import transport, {
   PROTOCOL_V1_MESSAGE_HEADER_SIZE,
   PROTOCOL_V2_BLE_FRAME_MAX_BYTES,
@@ -175,6 +175,11 @@ export default class LowlevelTransport {
 
   async enumerate() {
     const devices = await this.plugin.enumerate();
+    for (const dev of devices) {
+      if (dev?.id && isPro2FamilyBleName(dev.name)) {
+        this.deviceProtocolHints.set(dev.id, 'V2');
+      }
+    }
     return devices;
   }
 

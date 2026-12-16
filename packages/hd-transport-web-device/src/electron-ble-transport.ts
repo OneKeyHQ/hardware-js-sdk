@@ -20,6 +20,7 @@ import {
   createDeferred,
   isHeaderChunk,
   isLegacyProtocolV1BleName,
+  isPro2FamilyBleName,
 } from '@onekeyfe/hd-shared';
 
 import { resolveBlePacketCapacity } from './ble-packet-capacity';
@@ -492,6 +493,9 @@ export default class ElectronBleTransport {
       this.Log?.debug(`[Electron BLE] enumerate found ${devices.length} device(s):`);
       for (const dev of devices) {
         this.Log?.debug(`[Electron BLE]   id="${dev.id}" name="${dev.name}"`);
+        if (dev.id && isPro2FamilyBleName(dev.name)) {
+          this.deviceProtocolHints.set(dev.id, 'V2');
+        }
       }
       return devices.map(device => toBleDescriptor(device));
     } catch (error) {
@@ -614,15 +618,26 @@ export default class ElectronBleTransport {
       const connectedDevice = await this.refreshBlePacketCapacity(uuid);
       assertAcquireActive();
       const resolvedDeviceName = connectedDevice?.name || device.name;
+      const effectiveProtocolHint = expectedProtocol
+        ? undefined
+        : protocolHint ?? (isPro2FamilyBleName(resolvedDeviceName) ? 'V2' : undefined);
+      if (effectiveProtocolHint) {
+        this.deviceProtocolHints.set(uuid, effectiveProtocolHint);
+      }
 
       const cleanup = this.createNotificationSubscription(uuid);
       this.notificationCleanups.set(uuid, cleanup);
 
-      const protocolType = await this.detectProtocol(uuid, expectedProtocol, protocolHint, {
-        isKnownLegacyV1Device: isLegacyProtocolV1BleName(resolvedDeviceName),
-        onlyConnectBleDevice: input.onlyConnectBleDevice,
-        abortSignal: input.abortSignal,
-      });
+      const protocolType = await this.detectProtocol(
+        uuid,
+        expectedProtocol,
+        effectiveProtocolHint,
+        {
+          isKnownLegacyV1Device: isLegacyProtocolV1BleName(resolvedDeviceName),
+          onlyConnectBleDevice: input.onlyConnectBleDevice,
+          abortSignal: input.abortSignal,
+        }
+      );
       assertAcquireActive();
       if (protocolType === 'V2') {
         this.Log?.debug('[Electron BLE] Protocol V2 write configured', {

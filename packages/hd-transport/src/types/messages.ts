@@ -5029,6 +5029,7 @@ export enum DeviceType {
   CLASSIC1S_PURE = 6,
   PRO2 = 7,
   NEO = 8,
+  CLASSIC2 = 9,
 }
 
 export enum DeviceSeType {

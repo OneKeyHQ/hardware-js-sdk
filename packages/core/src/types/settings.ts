@@ -144,10 +144,11 @@ type IDeviceReleaseInfo = {
 };
 
 export type DeviceTypeMap = {
-  [k in Exclude<IKnownDevice, 'neo'>]: IDeviceReleaseInfo;
+  [k in Exclude<IKnownDevice, 'neo' | 'classic2'>]: IDeviceReleaseInfo;
 } & {
-  /** Optional until every remote-config producer publishes a Neo entry. */
+  /** Optional until every remote-config producer publishes Neo / Classic2 entries. */
   neo?: IDeviceReleaseInfo;
+  classic2?: IDeviceReleaseInfo;
 };
 
 export type AssetsMap = {

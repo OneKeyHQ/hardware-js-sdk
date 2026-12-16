@@ -120,6 +120,26 @@ describe('device feature selectors', () => {
     expect(getDeviceType(features)).toBe(EDeviceType.Neo);
   });
 
+  test('preserves the real Classic2 type in Protocol V2 compatibility features', () => {
+    const features = buildProtocolV2FeaturesPayload({
+      deviceInfo: {
+        hw: { Device_type: DeviceType.CLASSIC2, serial_no: 'C2-001' },
+      },
+    });
+
+    expect(features.deviceType).toBe(EDeviceType.Classic2);
+    expect(features.onekey_device_type).toBe('CLASSIC2');
+    expect(getDeviceType(features)).toBe(EDeviceType.Classic2);
+  });
+
+  test('recognizes Classic2 discovery names before initialization', () => {
+    expect(getDeviceTypeByBleName('Classic2 E991')).toBe(EDeviceType.Classic2);
+    expect(getDeviceTypeByBleName('Classic 2 E991')).toBe(EDeviceType.Classic2);
+    expect(getDeviceTypeByBleName('Classic2E991')).toBe(EDeviceType.Classic2);
+    expect(getDeviceTypeByBleName('OneKey Classic2 E991')).toBe(EDeviceType.Classic2);
+    expect(getDeviceTypeByBleName('OneKey Classic 2 E991')).toBe(EDeviceType.Classic2);
+  });
+
   test('recognizes Neo discovery names before initialization', () => {
     expect(getDeviceTypeByBleName('OneKey Neo 1234')).toBe(EDeviceType.Neo);
     expect(getDeviceTypeByBleName('Neo 1234')).toBe(EDeviceType.Neo);
@@ -139,7 +159,7 @@ describe('device feature selectors', () => {
     expect(getDeviceTypeByBleName('Pro 2D8F')).toBe(EDeviceType.Pro);
   });
 
-  test.each([EDeviceType.Pro2, EDeviceType.Neo])(
+  test.each([EDeviceType.Pro2, EDeviceType.Neo, EDeviceType.Classic2])(
     'uses the Pro2 product model as the chain capability fallback for %s',
     deviceType => {
       const checkedTypes: string[] = [];

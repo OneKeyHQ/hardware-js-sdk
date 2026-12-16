@@ -68,7 +68,7 @@ export type AllFirmwareRelease = {
   bridge?: BridgeReleaseCheckResult;
   features?: Features;
   protocol?: 'V1' | 'V2';
-  deviceType?: 'pro2' | 'neo';
+  deviceType?: 'pro2' | 'neo' | 'classic2';
   firmwareType?: EFirmwareType;
   status?: ProtocolV2FirmwareReleaseStatus;
   hasUpgrade?: boolean;

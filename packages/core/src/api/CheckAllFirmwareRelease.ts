@@ -201,7 +201,7 @@ export function buildProtocolV2FirmwareRelease({
   remotePayloadHashes?: Readonly<Record<string, string | null>>;
   firmwareType: EFirmwareType;
   release: IFirmwareReleaseInfo | undefined;
-  deviceType?: 'pro2' | 'neo';
+  deviceType?: 'pro2' | 'neo' | 'classic2';
 }): ProtocolV2FirmwareReleasePlan {
   if (!release) {
     return {
@@ -229,8 +229,12 @@ export function buildProtocolV2FirmwareRelease({
       releaseRequired: release.required,
     });
     if (
-      deviceType === 'neo' &&
-      (result.componentTarget === 'SE03' || result.componentTarget === 'SE04')
+      (deviceType === 'neo' &&
+        (result.componentTarget === 'SE03' || result.componentTarget === 'SE04')) ||
+      (deviceType === 'classic2' &&
+        (result.componentTarget === 'SE02' ||
+          result.componentTarget === 'SE03' ||
+          result.componentTarget === 'SE04'))
     ) {
       return {
         ...result,

@@ -63,6 +63,26 @@ describe('Protocol V2 firmware target contract', () => {
     ).toThrow('Neo only supports SE01 and SE02; unsupported firmware targets: se03, se04');
   });
 
+  test('allows only SE01 firmware target on Classic2', () => {
+    expect(() =>
+      assertProtocolV2FirmwareTargetsSupported(EDeviceType.Classic2, {
+        platform: 'web',
+        targetsToUpdate: ['se01'],
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      assertProtocolV2FirmwareTargetsSupported(EDeviceType.Classic2, {
+        platform: 'web',
+        targetsToUpdate: ['se02'],
+        se03Binary: new ArrayBuffer(1),
+        componentArtifacts: {
+          se04: componentArtifact,
+        },
+      })
+    ).toThrow('Classic2 only supports SE01; unsupported firmware targets: se02, se03, se04');
+  });
+
   test('ignores unselected SE binaries when the caller supplied a target subset', () => {
     const params = {
       platform: 'web' as const,

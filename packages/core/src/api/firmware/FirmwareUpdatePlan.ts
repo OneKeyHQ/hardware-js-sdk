@@ -450,7 +450,11 @@ const selectResourceUrl = ({
 
 const getExecutor = (features: Features): FirmwareUpdatePlan['executor'] => {
   const deviceType = getDeviceType(features);
-  if (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo) {
+  if (
+    deviceType === EDeviceType.Pro2 ||
+    deviceType === EDeviceType.Neo ||
+    deviceType === EDeviceType.Classic2
+  ) {
     return 'v4';
   }
   if (
@@ -679,11 +683,20 @@ export const buildProtocolV2FirmwareUpdatePlan = ({
   const requestedComponentTargets = new Set<FirmwareUpdatePlanTarget>(
     targetsToUpdate.filter(target => target !== 'resource')
   );
+  const deviceType = getDeviceType(features);
   if (
-    getDeviceType(features) === EDeviceType.Neo &&
+    deviceType === EDeviceType.Neo &&
     (requestedComponentTargets.has('se03') || requestedComponentTargets.has('se04'))
   ) {
     planError('Neo does not support Protocol V2 targets se03 or se04');
+  }
+  if (
+    deviceType === EDeviceType.Classic2 &&
+    (requestedComponentTargets.has('se02') ||
+      requestedComponentTargets.has('se03') ||
+      requestedComponentTargets.has('se04'))
+  ) {
+    planError('Classic2 does not support Protocol V2 targets se02, se03, or se04');
   }
   const protocolV2 = buildProtocolV2Artifacts(release ?? {}, {
     includeComponents: requestedComponentTargets.size > 0,

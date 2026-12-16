@@ -122,6 +122,11 @@ const PROTOCOL_V2_RESOURCE_FILE_MAX_COUNT = 512;
 const PROTOCOL_V2_RESOURCE_TOTAL_MAX_BYTES = 256 * 1024 * 1024;
 
 const PROTOCOL_V2_NEO_UNSUPPORTED_TARGETS = new Set<FirmwareUpdateV4Target>(['se03', 'se04']);
+const PROTOCOL_V2_CLASSIC2_UNSUPPORTED_TARGETS = new Set<FirmwareUpdateV4Target>([
+  'se02',
+  'se03',
+  'se04',
+]);
 
 const getProtocolV2ZipEntrySizes = (entry: JSZip.JSZipObject) => {
   // loadAsync records central-directory sizes on JSZip's documented private data object.
@@ -150,15 +155,33 @@ export function assertProtocolV2FirmwareTargetsSupported(
   params: FirmwareUpdateV4Params,
   hasExplicitTargetSelection = false
 ) {
+  const unsupportedTargetSet =
+    deviceType === EDeviceType.Classic2
+      ? PROTOCOL_V2_CLASSIC2_UNSUPPORTED_TARGETS
+      : PROTOCOL_V2_NEO_UNSUPPORTED_TARGETS;
   const requestedTargets = new Set(params.targetsToUpdate ?? []);
   const unsupportedTargets = new Set(
-    Array.from(requestedTargets).filter(target => PROTOCOL_V2_NEO_UNSUPPORTED_TARGETS.has(target))
+    Array.from(requestedTargets).filter(target => unsupportedTargetSet.has(target))
   );
+  if (
+    unsupportedTargetSet.has('se02') &&
+    params.se02Binary &&
+    (!hasExplicitTargetSelection || requestedTargets.has('se02'))
+  ) {
+    unsupportedTargets.add('se02');
+  }
   if (params.se03Binary && (!hasExplicitTargetSelection || requestedTargets.has('se03'))) {
     unsupportedTargets.add('se03');
   }
   if (params.se04Binary && (!hasExplicitTargetSelection || requestedTargets.has('se04'))) {
     unsupportedTargets.add('se04');
+  }
+  if (
+    unsupportedTargetSet.has('se02') &&
+    params.componentArtifacts?.se02 &&
+    (!hasExplicitTargetSelection || requestedTargets.has('se02'))
+  ) {
+    unsupportedTargets.add('se02');
   }
   if (
     params.componentArtifacts?.se03 &&
@@ -176,10 +199,14 @@ export function assertProtocolV2FirmwareTargetsSupported(
   if (!unsupportedTargets.size || deviceType === EDeviceType.Pro2) return;
 
   const targetList = Array.from(unsupportedTargets).join(', ');
-  const message =
-    deviceType === EDeviceType.Neo
-      ? `Neo only supports SE01 and SE02; unsupported firmware targets: ${targetList}`
-      : `Cannot safely update ${targetList} without a confirmed Pro2 device type`;
+  let message: string;
+  if (deviceType === EDeviceType.Classic2) {
+    message = `Classic2 only supports SE01; unsupported firmware targets: ${targetList}`;
+  } else if (deviceType === EDeviceType.Neo) {
+    message = `Neo only supports SE01 and SE02; unsupported firmware targets: ${targetList}`;
+  } else {
+    message = `Cannot safely update ${targetList} without a confirmed Pro2 device type`;
+  }
   throw ERRORS.TypedError(HardwareErrorCode.DeviceNotSupportMethod, message);
 }
 
@@ -872,7 +899,9 @@ export default class FirmwareUpdateV4 extends FirmwareUpdateBaseMethod<FirmwareU
     this.protocolV2LastRuntimeProbeFeatures = undefined;
     const currentDeviceType = this.device.getCurrentDeviceType();
     const capabilityDeviceType =
-      currentDeviceType === EDeviceType.Pro2 || currentDeviceType === EDeviceType.Neo
+      currentDeviceType === EDeviceType.Pro2 ||
+      currentDeviceType === EDeviceType.Neo ||
+      currentDeviceType === EDeviceType.Classic2
         ? currentDeviceType
         : getDeviceType(deviceFeatures);
     assertProtocolV2FirmwareTargetsSupported(
@@ -932,10 +961,16 @@ export default class FirmwareUpdateV4 extends FirmwareUpdateBaseMethod<FirmwareU
       }
       if (needsSdkManagedArtifacts) {
         // Remote updates must use a freshly fetched config before any reboot or file write.
+        let resourceDeviceType: EDeviceType.Pro2 | EDeviceType.Neo | EDeviceType.Classic2 =
+          EDeviceType.Pro2;
+        if (capabilityDeviceType === EDeviceType.Neo) {
+          resourceDeviceType = EDeviceType.Neo;
+        } else if (capabilityDeviceType === EDeviceType.Classic2) {
+          resourceDeviceType = EDeviceType.Classic2;
+        }
         await DataManager.forceReloadData({
           requireResources: wantsResources,
-          resourceDeviceType:
-            capabilityDeviceType === EDeviceType.Neo ? EDeviceType.Neo : EDeviceType.Pro2,
+          resourceDeviceType,
         });
       }
       if (needsRemoteFirmware) {
@@ -1492,7 +1527,11 @@ export default class FirmwareUpdateV4 extends FirmwareUpdateBaseMethod<FirmwareU
       throw ERRORS.TypedError(HardwareErrorCode.RuntimeError, 'Device features not available');
     }
     const deviceType = this.device.getCurrentDeviceType();
-    if (deviceType !== EDeviceType.Pro2 && deviceType !== EDeviceType.Neo) {
+    if (
+      deviceType !== EDeviceType.Pro2 &&
+      deviceType !== EDeviceType.Neo &&
+      deviceType !== EDeviceType.Classic2
+    ) {
       return features;
     }
     return {
@@ -1511,10 +1550,14 @@ export default class FirmwareUpdateV4 extends FirmwareUpdateBaseMethod<FirmwareU
     const currentDeviceType = this.device.getCurrentDeviceType();
     const featureDeviceType = features ? getDeviceType(features) : undefined;
     const deviceType =
-      currentDeviceType === EDeviceType.Pro2 || currentDeviceType === EDeviceType.Neo
+      currentDeviceType === EDeviceType.Pro2 ||
+      currentDeviceType === EDeviceType.Neo ||
+      currentDeviceType === EDeviceType.Classic2
         ? currentDeviceType
         : featureDeviceType;
-    return deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo
+    return deviceType === EDeviceType.Pro2 ||
+      deviceType === EDeviceType.Neo ||
+      deviceType === EDeviceType.Classic2
       ? String(deviceType)
       : undefined;
   }
@@ -1718,10 +1761,14 @@ export default class FirmwareUpdateV4 extends FirmwareUpdateBaseMethod<FirmwareU
     firmwareType: EFirmwareType
   ): Promise<ArrayBuffer> {
     const deviceType = getDeviceType(features);
-    if (deviceType !== EDeviceType.Pro2 && deviceType !== EDeviceType.Neo) {
+    if (
+      deviceType !== EDeviceType.Pro2 &&
+      deviceType !== EDeviceType.Neo &&
+      deviceType !== EDeviceType.Classic2
+    ) {
       throw ERRORS.TypedError(
         HardwareErrorCode.RuntimeError,
-        'Protocol V2 resource archive requires a Pro2 or Neo device'
+        'Protocol V2 resource archive requires a Pro2, Neo, or Classic2 device'
       );
     }
     const release = DataManager.getFirmwareLatestRelease(features, firmwareType);
@@ -1982,7 +2029,9 @@ export default class FirmwareUpdateV4 extends FirmwareUpdateBaseMethod<FirmwareU
     const deviceType = this.device.getCurrentDeviceType();
     if (
       !this.device.isProtocolV2() ||
-      (deviceType !== EDeviceType.Pro2 && deviceType !== EDeviceType.Neo)
+      (deviceType !== EDeviceType.Pro2 &&
+        deviceType !== EDeviceType.Neo &&
+        deviceType !== EDeviceType.Classic2)
     ) {
       return false;
     }

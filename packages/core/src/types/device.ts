@@ -410,13 +410,14 @@ export type IDeviceType =
   | EDeviceType.Touch
   | EDeviceType.Pro
   | EDeviceType.Pro2
-  | EDeviceType.Neo;
+  | EDeviceType.Neo
+  | EDeviceType.Classic2;
 
 /**
  * model_classic: 'classic' | 'classic1s' | 'classicpure'
  * model_mini: 'classic' | 'classic1s' | 'classicpure' | 'mini'
  * model_touch: 'touch' | 'pro'
- * model_pro2: 'pro2' | 'neo'
+ * model_pro2: 'pro2' | 'neo' | 'classic2'
  */
 export type IDeviceModel =
   | 'model_classic'
@@ -433,7 +434,7 @@ export const DeviceModelToTypes: { [deviceModel in IDeviceModel]: IDeviceType[] 
     EDeviceType.Mini,
   ],
   model_touch: [EDeviceType.Touch, EDeviceType.Pro],
-  model_pro2: [EDeviceType.Pro2, EDeviceType.Neo],
+  model_pro2: [EDeviceType.Pro2, EDeviceType.Neo, EDeviceType.Classic2],
   model_classic: [EDeviceType.Classic, EDeviceType.Classic1s, EDeviceType.ClassicPure],
   model_classic1s: [EDeviceType.Classic1s, EDeviceType.ClassicPure],
 };
@@ -447,6 +448,7 @@ export const DeviceTypeToModels: { [deviceType in IDeviceType]: IDeviceModel[] }
   [EDeviceType.Pro]: ['model_touch'],
   [EDeviceType.Pro2]: ['model_pro2'],
   [EDeviceType.Neo]: ['model_pro2'],
+  [EDeviceType.Classic2]: ['model_pro2'],
   [EDeviceType.Unknown]: [],
 };
 

@@ -1067,7 +1067,12 @@ export async function prepareSession(
   }
 
   // ── Step 4: Check passphrase protection ──────────────────────────
-  if (passphraseProtection === false && deviceType !== EDeviceType.Pro2) {
+  if (
+    passphraseProtection === false &&
+    deviceType !== EDeviceType.Pro2 &&
+    deviceType !== EDeviceType.Neo &&
+    deviceType !== EDeviceType.Classic2
+  ) {
     return undefined;
   }
 

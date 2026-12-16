@@ -31,6 +31,7 @@ test('generation refuses firmware definition drift, remapped IDs and ID collisio
 test('latest additive V2 fields and settings values survive regeneration without replacing existing fields', () => {
   const data = copy();
   delete data.nested.ViewVerifyPage.fields.multisig_policy;
+  delete data.nested.DeviceType.values.CLASSIC2;
   for (const name of [
     'DeviceNameDisplay',
     'DeviceUsbLock',

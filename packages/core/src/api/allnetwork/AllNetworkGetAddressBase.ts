@@ -557,7 +557,8 @@ export default abstract class AllNetworkGetAddressBase extends BaseMethod<
       if (
         this.device.isProtocolV2() &&
         (this.device.getCurrentDeviceType() === EDeviceType.Pro2 ||
-          this.device.getCurrentDeviceType() === EDeviceType.Neo)
+          this.device.getCurrentDeviceType() === EDeviceType.Neo ||
+          this.device.getCurrentDeviceType() === EDeviceType.Classic2)
       ) {
         const protocolInfo = await this.device.ensureProtocolV2RuntimeContext();
         if (supportsProtocolV2Message(protocolInfo, 60461)) {

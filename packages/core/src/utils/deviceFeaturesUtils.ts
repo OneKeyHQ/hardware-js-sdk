@@ -74,7 +74,8 @@ export const supportInputPinOnSoftware = (features?: Features): SupportFeatureTy
     deviceType === EDeviceType.Touch ||
     deviceType === EDeviceType.Pro ||
     deviceType === EDeviceType.Pro2 ||
-    deviceType === EDeviceType.Neo
+    deviceType === EDeviceType.Neo ||
+    deviceType === EDeviceType.Classic2
   ) {
     return { support: false };
   }
@@ -91,7 +92,8 @@ export const supportNewPassphrase = (features?: Features): SupportFeatureType =>
     deviceType === EDeviceType.Touch ||
     deviceType === EDeviceType.Pro ||
     deviceType === EDeviceType.Pro2 ||
-    deviceType === EDeviceType.Neo
+    deviceType === EDeviceType.Neo ||
+    deviceType === EDeviceType.Classic2
   ) {
     return { support: true };
   }
@@ -147,7 +149,8 @@ export const getPassphraseStateWithRefreshDeviceInfo = async (
     deviceType === EDeviceType.Touch ||
     deviceType === EDeviceType.Pro ||
     deviceType === EDeviceType.Pro2 ||
-    deviceType === EDeviceType.Neo;
+    deviceType === EDeviceType.Neo ||
+    deviceType === EDeviceType.Classic2;
 
   // 如果可以获取到 passphraseState，但是设备 features 显示设备未开启 passphrase，需要刷新设备状态
   // if passphraseState can be obtained, but the device features show that the device has not enabled passphrase, the device status needs to be refreshed
@@ -331,7 +334,11 @@ export const getFirmwareUpdateField = ({
   if (deviceType === EDeviceType.Pro) {
     return latestFirmwareField;
   }
-  if (deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo) {
+  if (
+    deviceType === EDeviceType.Pro2 ||
+    deviceType === EDeviceType.Neo ||
+    deviceType === EDeviceType.Classic2
+  ) {
     return 'firmware-v1';
   }
   return 'firmware';
@@ -377,7 +384,7 @@ export const getFirmwareUpdateFieldArray = (
     return ['firmware-v8'];
   }
 
-  if (deviceType === 'pro2' || deviceType === 'neo') {
+  if (deviceType === 'pro2' || deviceType === 'neo' || deviceType === 'classic2') {
     return ['firmware-v1'];
   }
 
