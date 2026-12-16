@@ -1,7 +1,8 @@
-import { EFirmwareType, canonicalizePro2BleAdvertisementName } from '@onekeyfe/hd-shared';
+import { EFirmwareType } from '@onekeyfe/hd-shared';
 
 import { buildProtocolV1FeaturesPayload } from '../deviceProfile/buildDeviceFeatures';
 import { resolveProtocolV2DeviceIdentity } from '../deviceProfile/protocolV2DeviceIdentity';
+import { formatPro2BleDisplayName } from '../utils/deviceFeaturesCompat';
 import {
   mapLanguageFromProtocolV2,
   mapLanguageToProtocolV2,
@@ -248,7 +249,7 @@ export const mapProtocolV2DeviceInfoToState = (
       vendor: 'onekey.so',
       serialNo: info.hw?.serial_no,
       bleName: info.coprocessor?.bt_adv_name
-        ? canonicalizePro2BleAdvertisementName(info.coprocessor.bt_adv_name)
+        ? formatPro2BleDisplayName(info.coprocessor.bt_adv_name)
         : undefined,
       deviceId: loader ? null : undefined,
     }),

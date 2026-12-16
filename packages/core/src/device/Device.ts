@@ -9,12 +9,12 @@ import {
   ERROR_CODES_REQUIRE_RELEASE,
   HardwareError,
   HardwareErrorCode,
-  canonicalizePro2BleAdvertisementName,
   createDeferred,
   createDeviceNotSupportMethodError,
 } from '@onekeyfe/hd-shared';
 
 import { LoggerNames, getLogger } from '../utils';
+import { formatPro2BleDisplayName } from '../utils/deviceFeaturesCompat';
 import {
   fixFeaturesFirmwareVersion,
   getPassphraseStateWithRefreshDeviceInfo,
@@ -777,7 +777,7 @@ export class Device extends EventEmitter {
 
   getCurrentBleName() {
     const bleName = this.state?.identity.bleName ?? null;
-    return bleName ? canonicalizePro2BleAdvertisementName(bleName) : null;
+    return bleName ? formatPro2BleDisplayName(bleName) : null;
   }
 
   getCurrentLabel() {

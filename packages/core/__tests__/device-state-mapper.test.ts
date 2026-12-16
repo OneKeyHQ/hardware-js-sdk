@@ -207,22 +207,22 @@ describe('DeviceStateMapper', () => {
     });
   });
 
-  test('removes a truncated Find My suffix from the Protocol V2 BLE name', () => {
+  test('preserves a truncated Find My suffix in the Protocol V2 BLE name', () => {
     const patch = mapProtocolV2DeviceInfoToState({
       hw: { Device_type: DeviceType.PRO2, serial_no: 'SERIAL-1' },
       coprocessor: { bt_adv_name: 'Pro2 22D8 - Fin' },
     });
 
-    expect(patch.identity?.bleName).toBe('Pro 2 22D8');
+    expect(patch.identity?.bleName).toBe('Pro2 22D8 - Fin');
   });
 
-  test('canonicalizes a spaced Pro2 advertisement name from DeviceInfo', () => {
+  test('preserves a spaced Find My advertisement name from DeviceInfo', () => {
     const patch = mapProtocolV2DeviceInfoToState({
       hw: { Device_type: DeviceType.PRO2, serial_no: 'SERIAL-1' },
       coprocessor: { bt_adv_name: 'Pro 2 0088 - Find My' },
     });
 
-    expect(patch.identity?.bleName).toBe('Pro 2 0088');
+    expect(patch.identity?.bleName).toBe('Pro 2 0088 - Find My');
   });
 
   test('maps the hardware model independently from Protocol V2', () => {
