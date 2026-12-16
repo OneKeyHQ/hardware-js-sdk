@@ -47,6 +47,7 @@ export interface ThirdPartyBleApi {
   /** Write a framed payload; main chunks and zero-pads `padded`, writes `raw` as-is. */
   write(id: string, hexData: string): Promise<void>;
   checkAvailability(): Promise<ThirdPartyBleAvailability>;
+  onAvailabilityChanged?(handler: (state: string) => void): () => void;
   /** Look up a previously-scanned device by id without re-scanning. */
   getDevice(id: string): Promise<ThirdPartyBleDeviceInfo | null>;
   /** Read current RSSI (dBm) of a *connected* peripheral. */

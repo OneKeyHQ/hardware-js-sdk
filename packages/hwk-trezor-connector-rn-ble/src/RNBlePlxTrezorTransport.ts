@@ -113,7 +113,7 @@ type BleManagerConstructor = new () => BlePlxManager;
 type ConnectedDeviceRecord = {
   device: BlePlxDevice;
   writeCharacteristic?: BlePlxCharacteristic;
-  notifyCharacteristic?: BlePlxCharacteristic;
+  subscriptions: BlePlxSubscription[];
 };
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
@@ -205,12 +205,6 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
   private _idleStopTimer?: ReturnType<typeof setTimeout>;
 
   private readonly _connectedDevices = new Map<string, ConnectedDeviceRecord>();
-
-  private readonly _notifySubscriptions = new Map<string, BlePlxSubscription>();
-
-  private readonly _disconnectSubscriptions = new Map<string, BlePlxSubscription>();
-
-  private readonly _closingDevices = new Set<string>();
 
   private readonly _disconnectHandlers = new Map<string, Set<() => void>>();
 
@@ -331,7 +325,8 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
 
   async connect(connectId: string): Promise<TrezorConnectedDevice> {
     this._log('info', 'ble.connect.start', { connectId, timeoutMs: this._connectTimeoutMs });
-    let ready: BlePlxDevice;
+    const previous = this._connectedDevices.get(connectId);
+    let record: ConnectedDeviceRecord | undefined;
     try {
       // Pause the scan before connecting (keep the cache); avoids racing it.
       this._pauseScan();
@@ -345,13 +340,18 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
         mtu: connected.mtu,
         name: connected.name ?? connected.localName,
       });
-      const discovered = await this._discoverAndTestCharacteristics(connectId, connected);
-      ready = discovered.device;
+      if (this._connectedDevices.get(connectId) !== previous) {
+        throw disconnectError('Trezor BLE connection changed during connect');
+      }
+      if (previous) this._clearLink(connectId);
+      record = { device: connected, subscriptions: [] };
+      this._connectedDevices.set(connectId, record);
+      await this._discoverAndTestCharacteristics(connectId, record);
       this._log('info', 'ble.connect.pairingProbe.done', { connectId });
-      this._connectedDevices.set(connectId, discovered);
-      this._startNotifications(connectId, discovered.notifyCharacteristic);
-      this._startDisconnectWatcher(connectId);
     } catch (error) {
+      if (record && this._connectedDevices.get(connectId) === record) {
+        await this.disconnect(connectId).catch(() => undefined);
+      }
       const normalizedError = normalizeConnectError(connectId, error);
       this._log('error', 'ble.connect.error', {
         connectId,
@@ -362,21 +362,53 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     }
 
     return {
-      ...this._deviceToDescriptor(ready),
+      ...this._deviceToDescriptor(record.device),
       id: connectId,
     };
   }
 
+  /** @internal A late init failure must not close a replacement link under the same id. */
+  createLinkCloser(connectId: string): () => Promise<void> {
+    const record = this._connectedDevices.get(connectId);
+    return async () => {
+      if (record && this._connectedDevices.get(connectId) === record) {
+        await this.disconnect(connectId);
+      }
+    };
+  }
+
+  private _onDisconnected(connectId: string, record: ConnectedDeviceRecord): void {
+    if (this._connectedDevices.get(connectId) !== record) return;
+    this._log('warn', 'ble.disconnect.event', { connectId });
+    this._clearLink(connectId);
+    this._disconnectHandlers.get(connectId)?.forEach(handler => handler());
+  }
+
+  private _clearLink(
+    connectId: string,
+    reason = `Trezor BLE device disconnected: ${connectId}`
+  ): void {
+    const record = this._connectedDevices.get(connectId);
+    // Detach first: native remove() may itself trigger a final callback.
+    this._connectedDevices.delete(connectId);
+    this._rejectReaders(connectId, disconnectError(reason));
+    this._pendingNotifications.delete(connectId);
+    record?.subscriptions.forEach(subscription => {
+      try {
+        subscription.remove();
+      } catch (error) {
+        this._log('warn', 'ble.disconnect.unsubscribe.error', {
+          connectId,
+          error: errorToLog(error),
+        });
+      }
+    });
+  }
+
   async disconnect(connectId: string): Promise<void> {
     this._log('info', 'ble.disconnect.start', { connectId });
-    this._closingDevices.add(connectId);
-    this._notifySubscriptions.get(connectId)?.remove();
-    this._notifySubscriptions.delete(connectId);
-    this._disconnectSubscriptions.get(connectId)?.remove();
-    this._disconnectSubscriptions.delete(connectId);
-    this._rejectReaders(connectId, disconnectError(`Trezor BLE device disconnected: ${connectId}`));
-    this._pendingNotifications.delete(connectId);
     const record = this._connectedDevices.get(connectId);
+    this._clearLink(connectId);
     try {
       if (record?.device.cancelConnection) {
         await record.device.cancelConnection();
@@ -389,11 +421,6 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
         error: errorToLog(error),
       });
       throw error;
-    } finally {
-      // Always drop tracking state even if cancelConnection threw, so a failed
-      // disconnect can't leave the device stuck "connected"/"closing" forever.
-      this._connectedDevices.delete(connectId);
-      this._closingDevices.delete(connectId);
     }
     this._log('info', 'ble.disconnect.done', { connectId });
   }
@@ -418,44 +445,43 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     }
   }
 
-  async read(connectId: string, timeoutMs = DEFAULT_EXCHANGE_TIMEOUT_MS): Promise<Uint8Array> {
+  private _queueRead(connectId: string, timeoutMs: number) {
     this._ensureConnected(connectId);
-    const queued = this._pendingNotifications.get(connectId);
-    const first = queued?.shift();
-    if (first) {
-      return first;
-    }
+    const first = this._pendingNotifications.get(connectId)?.shift();
+    if (first) return { response: Promise.resolve(first) };
 
-    return new Promise((resolve, reject) => {
+    let cancel: ((error: unknown) => void) | undefined;
+    const response = new Promise<Uint8Array>((resolve, reject) => {
+      const readers = this._pendingReaders.get(connectId) ?? [];
       const timeout = setTimeout(() => {
-        const readers = this._pendingReaders.get(connectId) ?? [];
-        // Identify this reader by its unique timer handle. The old check
-        // (`reader.resolve !== resolve`) never matched — `reader.resolve` is a
-        // wrapper closure, not the raw promise `resolve` — so the timed-out
-        // reader stayed in the queue and swallowed the next notification frame,
-        // desyncing the session after a slow on-device confirm.
-        this._pendingReaders.set(
-          connectId,
-          readers.filter(reader => reader.timeout !== timeout)
-        );
-        const error = disconnectError(`Trezor BLE notify timeout after ${timeoutMs}ms`);
         this._log('error', 'ble.read.timeout', { connectId, timeoutMs });
-        reject(error);
+        cancel?.(disconnectError(`Trezor BLE notify timeout after ${timeoutMs}ms`));
       }, timeoutMs);
 
-      const readers = this._pendingReaders.get(connectId) ?? [];
-      readers.push({
-        resolve: data => {
-          resolve(data);
-        },
-        reject: error => {
+      const reader = {
+        resolve,
+        reject: (error: unknown) => {
           this._log('error', 'ble.read.reject', { connectId, error: errorToLog(error) });
           reject(error);
         },
         timeout,
-      });
+      };
+      readers.push(reader);
       this._pendingReaders.set(connectId, readers);
+      cancel = error => {
+        const index = readers.indexOf(reader);
+        if (index < 0 || this._pendingReaders.get(connectId) !== readers) return;
+        clearTimeout(timeout);
+        readers.splice(index, 1);
+        if (!readers.length) this._pendingReaders.delete(connectId);
+        reject(error);
+      };
     });
+    return { response, cancel };
+  }
+
+  async read(connectId: string, timeoutMs = DEFAULT_EXCHANGE_TIMEOUT_MS): Promise<Uint8Array> {
+    return this._queueRead(connectId, timeoutMs).response;
   }
 
   async exchange(
@@ -463,9 +489,16 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     data: Uint8Array,
     timeoutMs = DEFAULT_EXCHANGE_TIMEOUT_MS
   ): Promise<Uint8Array> {
-    const responsePromise = this.read(connectId, timeoutMs);
-    await this.write(connectId, data);
-    return responsePromise;
+    const { response, cancel } = this._queueRead(connectId, timeoutMs);
+    // The read can reject before the native write settles. Still return its original result.
+    void response.catch(() => undefined);
+    try {
+      await this.write(connectId, data);
+    } catch (error) {
+      cancel?.(error);
+      throw error;
+    }
+    return response;
   }
 
   onDisconnect(connectId: string, handler: () => void): () => void {
@@ -482,20 +515,8 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
 
   reset(): void {
     this._log('info', 'ble.reset.start');
-    this._notifySubscriptions.forEach(subscription => subscription.remove());
-    this._notifySubscriptions.clear();
-    this._disconnectSubscriptions.forEach(subscription => subscription.remove());
-    this._disconnectSubscriptions.clear();
+    this._connectedDevices.forEach((_, id) => this._clearLink(id, 'Trezor BLE transport reset'));
     this._disconnectHandlers.clear();
-    this._pendingNotifications.clear();
-    this._pendingReaders.forEach(readers => {
-      readers.forEach(reader => {
-        clearTimeout(reader.timeout);
-        reader.reject(disconnectError('Trezor BLE transport reset'));
-      });
-    });
-    this._pendingReaders.clear();
-    this._connectedDevices.clear();
     this._clearIdleStop();
     this._scanning = false;
     this._discovered.clear();
@@ -516,7 +537,7 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
   }
 
   private _ensureConnected(connectId: string): void {
-    if (!this._connectedDevices.has(connectId)) {
+    if (!this._connectedDevices.get(connectId)?.writeCharacteristic) {
       throw disconnectError(`Trezor BLE device is not connected: ${connectId}`);
     }
   }
@@ -729,8 +750,9 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
 
   private async _discoverAndTestCharacteristics(
     connectId: string,
-    device: BlePlxDevice
-  ): Promise<ConnectedDeviceRecord> {
+    record: ConnectedDeviceRecord
+  ): Promise<void> {
+    const { device, subscriptions } = record;
     const discoveredDevice = (await device.discoverAllServicesAndCharacteristics()) ?? device;
     this._log('info', 'ble.connect.servicesDiscovered', { connectId });
 
@@ -760,18 +782,32 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
       throw connectFailedError('Trezor BLE notify characteristic not found.');
     }
 
+    const checkLink = () => {
+      if (this._connectedDevices.get(connectId) !== record) {
+        throw disconnectError('Trezor BLE connection changed during discovery');
+      }
+    };
+    checkLink();
     await this._pairingProbe(connectId, writeCharacteristic);
+    checkLink();
+    record.device = discoveredDevice;
+    record.writeCharacteristic = writeCharacteristic;
     if (pushCharacteristic) {
-      this._startCharacteristicMonitor(connectId, pushCharacteristic, 'push');
+      subscriptions.push(
+        this._startCharacteristicMonitor(connectId, record, pushCharacteristic, 'push')
+      );
     } else {
       this._log('warn', 'ble.connect.characteristics.pushMissing', { connectId });
     }
-
-    return {
-      device: discoveredDevice,
-      writeCharacteristic,
-      notifyCharacteristic,
-    };
+    subscriptions.push(
+      this._startCharacteristicMonitor(connectId, record, notifyCharacteristic, 'notify')
+    );
+    if (this._manager.onDeviceDisconnected) {
+      const watcher = this._manager.onDeviceDisconnected(connectId, () =>
+        this._onDisconnected(connectId, record)
+      );
+      subscriptions.push(watcher);
+    }
   }
 
   private async _getCharacteristics(
@@ -827,94 +863,43 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     );
   }
 
-  private _startNotifications(
-    connectId: string,
-    notifyCharacteristic?: BlePlxCharacteristic
-  ): void {
-    // connect() re-discovers characteristics each call, so replace any existing
-    // subscription (early-returning would leave it bound to a stale handle).
-    this._notifySubscriptions.get(connectId)?.remove();
-    this._notifySubscriptions.delete(connectId);
-    const transactionId = this._transactionId(connectId, 'notify');
-    if (notifyCharacteristic?.monitor) {
-      const subscription = this._startCharacteristicMonitor(
-        connectId,
-        notifyCharacteristic,
-        'notify'
-      );
-      this._notifySubscriptions.set(connectId, subscription);
-      return;
-    }
-    const subscription = this._manager.monitorCharacteristicForDevice(
-      connectId,
-      TREZOR_BLE_UUIDS.service,
-      TREZOR_BLE_UUIDS.notify,
-      (error, characteristic) => {
-        if (error) {
-          this._log('error', 'ble.notify.error', { connectId, error: errorToLog(error) });
-          this._rejectReaders(connectId, error);
-          return;
-        }
-        if (characteristic?.value) {
-          const data = base64ToBytes(characteristic.value);
-          this._pushNotification(connectId, data);
-        }
-      },
-      transactionId
-    );
-    this._notifySubscriptions.set(connectId, subscription);
-  }
-
   private _startCharacteristicMonitor(
     connectId: string,
+    record: ConnectedDeviceRecord,
     characteristic: BlePlxCharacteristic,
     name: 'notify' | 'push'
   ): BlePlxSubscription {
-    const subscription = characteristic.monitor?.((error, monitoredCharacteristic) => {
+    const listener = (error: unknown, packet: BlePlxCharacteristic | null) => {
+      if (this._connectedDevices.get(connectId) !== record) return;
       if (error) {
         const level =
-          this._closingDevices.has(connectId) ||
-          isOperationCancelled(error) ||
-          isDeviceDisconnected(error)
-            ? 'debug'
-            : 'error';
+          isOperationCancelled(error) || isDeviceDisconnected(error) ? 'debug' : 'error';
         this._log(level, `ble.${name}.error`, { connectId, error: errorToLog(error) });
-        if (name === 'notify') {
+        if (hasDisconnectCode(error)) {
+          this._onDisconnected(connectId, record);
+        } else if (name === 'notify') {
           this._rejectReaders(connectId, error);
         }
         return;
       }
-      if (monitoredCharacteristic?.value) {
-        const data = base64ToBytes(monitoredCharacteristic.value);
-        if (name === 'notify') {
-          this._pushNotification(connectId, data);
-        }
+      if (name === 'notify' && packet?.value) {
+        this._pushNotification(connectId, base64ToBytes(packet.value));
       }
-    });
-
+    };
+    if (name === 'notify' && !characteristic.monitor) {
+      return this._manager.monitorCharacteristicForDevice(
+        connectId,
+        TREZOR_BLE_UUIDS.service,
+        TREZOR_BLE_UUIDS.notify,
+        listener,
+        this._transactionId(connectId, 'notify')
+      );
+    }
+    const subscription = characteristic.monitor?.(listener);
     if (!subscription) {
       throw connectFailedError(`Trezor BLE ${name} characteristic does not support monitor.`);
     }
     return subscription;
-  }
-
-  private _startDisconnectWatcher(connectId: string): void {
-    if (this._disconnectSubscriptions.has(connectId) || !this._manager.onDeviceDisconnected) {
-      return;
-    }
-    const subscription = this._manager.onDeviceDisconnected(connectId, () => {
-      this._log('warn', 'ble.disconnect.event', { connectId });
-      this._connectedDevices.delete(connectId);
-      this._notifySubscriptions.get(connectId)?.remove();
-      this._notifySubscriptions.delete(connectId);
-      this._rejectReaders(
-        connectId,
-        disconnectError(`Trezor BLE device disconnected: ${connectId}`)
-      );
-      this._pendingNotifications.delete(connectId);
-      this._disconnectHandlers.get(connectId)?.forEach(handler => handler());
-    });
-    this._disconnectSubscriptions.set(connectId, subscription);
   }
 
   private _pushNotification(connectId: string, data: Uint8Array): void {
@@ -1040,11 +1025,15 @@ function isOperationCancelled(error: unknown): boolean {
   );
 }
 
+function hasDisconnectCode(error: unknown): boolean {
+  const { errorCode } = (error ?? {}) as { errorCode?: unknown };
+  return errorCode === 'DeviceDisconnected' || errorCode === BLE_PLX_ERROR.deviceDisconnected;
+}
+
 function isDeviceDisconnected(error: unknown): boolean {
-  const maybeError = error as { errorCode?: unknown; message?: unknown };
+  const maybeError = error as { message?: unknown };
   return (
-    maybeError?.errorCode === 'DeviceDisconnected' ||
-    maybeError?.errorCode === BLE_PLX_ERROR.deviceDisconnected ||
+    hasDisconnectCode(error) ||
     String(maybeError?.message ?? '')
       .toLowerCase()
       .includes('disconnected')

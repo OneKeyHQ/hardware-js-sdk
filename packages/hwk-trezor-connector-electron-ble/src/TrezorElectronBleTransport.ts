@@ -113,8 +113,9 @@ export class TrezorElectronBleTransport {
     }
     await Promise.all(
       Array.from(ids, async id => {
+        const queue = this._readQueues.get(id);
         await this._bridge.cancelPairing({ vendor: TREZOR_BLE_VENDOR, id });
-        if (this._connected.has(id)) this._handleDeviceDisconnected(id);
+        if (queue && this._readQueues.get(id) === queue) this._handleDeviceDisconnected(id);
       })
     );
     if (connectId === undefined) await this.stopScan();
@@ -153,6 +154,14 @@ export class TrezorElectronBleTransport {
     }
   }
 
+  /** @internal A late failure must not close a replacement link under the same id. */
+  createLinkCloser(connectId: string): () => Promise<void> {
+    const queue = this._readQueues.get(connectId);
+    return async () => {
+      if (queue && this._readQueues.get(connectId) === queue) await this.disconnect(connectId);
+    };
+  }
+
   async disconnect(connectId: string): Promise<void> {
     this._connected.delete(connectId);
     this._failPendingReads(connectId, notConnectedError(connectId));
@@ -162,7 +171,8 @@ export class TrezorElectronBleTransport {
     } catch (error) {
       this._log('warn', 'unsubscribe.error', { connectId, error: String(error) });
     }
-    await this._bridge.disconnect(connectId);
+    // Unsubscribe can finish after a new link has already subscribed.
+    if (!this._connected.has(connectId)) await this._bridge.disconnect(connectId);
   }
 
   async write(connectId: string, data: Uint8Array): Promise<void> {
@@ -248,7 +258,7 @@ export class TrezorElectronBleTransport {
     const pending = this._pendingReads.get(connectId);
     if (!pending) return;
     for (const item of pending) item.reject(error);
-    this._pendingReads.set(connectId, []);
+    this._pendingReads.delete(connectId);
   }
 
   private _log(level: TrezorDebugLogLevel, event: string, data?: Record<string, unknown>): void {
