@@ -1,4 +1,5 @@
 import { Buffer } from 'buffer';
+import { jest as timerJest } from '@jest/globals';
 import { HardwareErrorCode } from '@onekeyfe/hwk-adapter-core';
 import { TREZOR_BLE_UUIDS } from '@onekeyfe/hwk-trezor-adapter';
 
@@ -572,5 +573,125 @@ describe('targeted pairing cancellation', () => {
     await transport.connect('BLE-1');
     expect(bridge.connect).toHaveBeenCalledTimes(3);
     transport.reset();
+  });
+
+  it('read(id, signal) removes only the aborted waiter and delivers to remaining waiters', async () => {
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    await transport.connect('BLE-1');
+
+    const controller = new AbortController();
+    const first = transport.read('BLE-1', controller.signal);
+    const second = transport.read('BLE-1');
+    controller.abort(new Error('cancelled-first'));
+
+    await expect(first).rejects.toThrow('cancelled-first');
+    bridge.emitNotification('BLE-1', 'cafe');
+    await expect(second).resolves.toEqual(Uint8Array.of(0xca, 0xfe));
+    transport.reset();
+  });
+
+  it('connectSupportsAbortSignal aborts an in-flight Electron BLE connect and initializeSession', async () => {
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    const connector = new TrezorElectronBleConnector({
+      transport,
+      deviceSessionFactory: ({ transport: byteTransport }) =>
+        ({
+          initialize: async () => {
+            await byteTransport.read();
+            return { model: 'T3W1' };
+          },
+        } as never),
+    });
+    expect(connector.connectSupportsAbortSignal).toBe(true);
+
+    // 1. Abort during bridge.connect
+    let finishConnect!: () => void;
+    bridge.connect.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          finishConnect = () => resolve({ id: 'BLE-1', name: 'Trezor Safe 7' });
+        })
+    );
+    const ac1 = new AbortController();
+    const connecting = connector.connect('BLE-1', { signal: ac1.signal });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    ac1.abort(new Error('abort-connect'));
+    await expect(connecting).rejects.toThrow('abort-connect');
+    expect(bridge.cancelPairing).toHaveBeenCalledWith({
+      vendor: TREZOR_BLE_CONNECT_PROFILE.vendor,
+      id: 'BLE-1',
+    });
+    finishConnect();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    // 2. Abort during initializeSession read
+    const ac2 = new AbortController();
+    const initializing = connector.connect('BLE-1', { signal: ac2.signal });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    ac2.abort(new Error('abort-init'));
+    await expect(initializing).rejects.toThrow('abort-init');
+    transport.reset();
+  });
+
+  it('bounds init reads (5s first frame, 120s interactive) and leaves post-init THP reads unbounded', async () => {
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    timerJest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    try {
+      const bridge = new FakeBridge();
+      const transport = new TrezorElectronBleTransport({ bridge });
+      let byteTransportRef!: { read: (signal?: AbortSignal) => Promise<Buffer> };
+
+      // 1. First frame during init times out at 5s with OperationTimeout (origin: transport).
+      const timeoutConnector = new TrezorElectronBleConnector({
+        transport,
+        deviceSessionFactory: ({ transport: bt }) =>
+          ({
+            initialize: async () => {
+              await bt.read();
+              return { model: 'T3W1' };
+            },
+          } as never),
+      });
+      const firstFramePending = timeoutConnector.connect('BLE-1');
+      await flush();
+      timerJest.advanceTimersByTime(5_000);
+      await expect(firstFramePending).rejects.toMatchObject({
+        code: HardwareErrorCode.OperationTimeout,
+        origin: 'transport',
+      });
+
+      // 2. After first frame arrives during init, interactive init waits up to 120s, and post-init stays unbounded.
+      const connector = new TrezorElectronBleConnector({
+        transport,
+        deviceSessionFactory: ({ transport: bt }) => {
+          byteTransportRef = bt;
+          return {
+            initialize: async () => {
+              await bt.read(); // frame 1
+              await bt.read(); // interactive frame 2 (>5s, <120s)
+              return { model: 'T3W1' };
+            },
+          } as never;
+        },
+      });
+      const initPromise = connector.connect('BLE-1');
+      await flush();
+      bridge.emitNotification('BLE-1', '01');
+      await flush();
+      timerJest.advanceTimersByTime(60_000);
+      bridge.emitNotification('BLE-1', '02');
+      await expect(initPromise).resolves.toMatchObject({ sessionId: 'BLE-1' });
+
+      // Post-init THP READ_RESPONSE survives past 120s without a transport timeout.
+      const postInitRead = byteTransportRef.read();
+      timerJest.advanceTimersByTime(300_000);
+      bridge.emitNotification('BLE-1', '03');
+      await expect(postInitRead).resolves.toEqual(Buffer.from([0x03]));
+      transport.reset();
+    } finally {
+      timerJest.useRealTimers();
+    }
   });
 });

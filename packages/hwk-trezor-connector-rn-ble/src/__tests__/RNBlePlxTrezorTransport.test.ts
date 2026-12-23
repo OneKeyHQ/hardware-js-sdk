@@ -159,10 +159,17 @@ describe('RNBlePlxTrezorTransport', () => {
     expect(device.discoverAllServicesAndCharacteristics).toHaveBeenCalled();
     expect(device.characteristicsForService).toHaveBeenCalledWith(TREZOR_BLE_UUIDS.service);
     expect(writeCharacteristic.writeWithResponse).toHaveBeenCalledWith(
-      'UHJvb2Ygb2YgY29ubmVjdGlvbg=='
+      'UHJvb2Ygb2YgY29ubmVjdGlvbg==',
+      expect.any(String)
     );
     expect(manager.writeCharacteristicWithResponseForDevice).not.toHaveBeenCalled();
-    expect(writeCharacteristic.writeWithoutResponse).toHaveBeenCalledWith(expect.any(String));
+    expect(writeCharacteristic.writeWithoutResponse).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String)
+    );
+    expect(writeCharacteristic.writeWithResponse.mock.calls[0][1]).not.toBe(
+      writeCharacteristic.writeWithoutResponse.mock.calls[0][1]
+    );
     const writtenBase64 = writeCharacteristic.writeWithoutResponse.mock.calls[0][0];
     const writtenBytes = Buffer.from(writtenBase64, 'base64');
     expect(writtenBytes).toHaveLength(244);
@@ -648,7 +655,7 @@ describe('RNBlePlxTrezorTransport', () => {
     await transport.connect(device.id);
     timerJest.useFakeTimers({ doNotFake: ['performance'] });
     try {
-      const before = transport.read(device.id);
+      const before = transport.read(device.id, 10_000);
       write.writeWithoutResponse.mockRejectedValueOnce(new Error('write failed'));
       await expect(transport.exchange(device.id, Uint8Array.of(1))).rejects.toMatchObject({
         code: HardwareErrorCode.DeviceDisconnected,
@@ -740,5 +747,99 @@ describe('RNBlePlxTrezorTransport', () => {
       code: HardwareErrorCode.DeviceDisconnected,
       message: 'Trezor BLE device disconnected during connect: safe-7',
     });
+  });
+
+  it('keeps read() unbounded when timeoutMs is omitted (#15026) and removes only an aborted waiter', async () => {
+    const { device, transport, notify } = createLink();
+    await transport.connect(device.id);
+    timerJest.useFakeTimers({ doNotFake: ['performance'] });
+    try {
+      const unbounded = transport.read(device.id);
+      expect(timerJest.getTimerCount()).toBe(0);
+      timerJest.advanceTimersByTime(60_000);
+
+      const ac = new AbortController();
+      const abortedWaiter = transport.read(device.id, undefined, ac.signal);
+      const bounded = transport.read(device.id, 500);
+      ac.abort(new Error('waiter-cancelled'));
+      await expect(abortedWaiter).rejects.toThrow('waiter-cancelled');
+
+      notify.monitor.mock.calls[0][0](null, { value: 'AQ==' });
+      await expect(unbounded).resolves.toEqual(Uint8Array.of(1));
+
+      timerJest.advanceTimersByTime(500);
+      await expect(bounded).rejects.toMatchObject({
+        code: HardwareErrorCode.OperationTimeout,
+        origin: 'transport',
+      });
+    } finally {
+      timerJest.useRealTimers();
+    }
+  });
+
+  it('retires dead notify monitor on non-201, non-cancel error with TransportError', async () => {
+    const { transport, device, notify, expectReleased } = createLink();
+    const disconnected = jest.fn();
+    await transport.connect(device.id);
+    transport.onDisconnect(device.id, disconnected);
+
+    const pending = transport.read(device.id);
+    notify.monitor.mock.calls[0][0]({ errorCode: 400, message: 'GATT notify error' }, null);
+
+    await expect(pending).rejects.toMatchObject({
+      code: HardwareErrorCode.TransportError,
+      params: { connectId: device.id, nativeError: { errorCode: 400 } },
+    });
+    expect(disconnected).toHaveBeenCalledTimes(1);
+    expectReleased();
+    await expect(transport.read(device.id)).rejects.toMatchObject({
+      code: HardwareErrorCode.DeviceDisconnected,
+    });
+  });
+
+  it('skips MTU-fallback cancelDeviceConnection when a newer connect generation owns the device', async () => {
+    let rejectFirstConnect!: (err: unknown) => void;
+    const staleDevice = {
+      ...createConnectedDevice('safe-7'),
+      isConnected: jest.fn().mockResolvedValue(false),
+      connect: jest.fn().mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirstConnect = reject;
+          })
+      ),
+    };
+    const freshDevice = createConnectedDevice('safe-7');
+    const manager = {
+      startDeviceScan: jest.fn(),
+      stopDeviceScan: jest.fn(),
+      devices: jest.fn().mockResolvedValueOnce([staleDevice]).mockResolvedValueOnce([]),
+      connectToDevice: jest.fn().mockResolvedValue(freshDevice),
+      cancelDeviceConnection: jest.fn().mockResolvedValue({}),
+      writeCharacteristicWithResponseForDevice: jest.fn(),
+      monitorCharacteristicForDevice: jest.fn(),
+      destroy: jest.fn(),
+    };
+    const transport = new RNBlePlxTrezorTransport({ manager });
+
+    const first = transport.connect('safe-7');
+    await new Promise(resolve => setTimeout(resolve, 350));
+    const second = transport.connect('safe-7');
+    rejectFirstConnect(Object.assign(new Error('MTU failed'), { errorCode: 206 }));
+
+    await expect(first).rejects.toMatchObject({ code: HardwareErrorCode.DeviceDisconnected });
+    await expect(second).resolves.toMatchObject({ id: 'safe-7' });
+    expect(manager.cancelDeviceConnection).not.toHaveBeenCalled();
+  });
+
+  it('reset() only calls manager.destroy() when ownsManager is true', () => {
+    const external = createLink();
+    external.transport.reset();
+    expect(external.manager.destroy).not.toHaveBeenCalled();
+
+    const ownedManager = createLink().manager;
+    const owned = new RNBlePlxTrezorTransport({ manager: ownedManager, ownsManager: true });
+    owned.reset();
+    expect(ownedManager.destroy).toHaveBeenCalledTimes(1);
   });
 });

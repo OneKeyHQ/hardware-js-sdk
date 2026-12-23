@@ -2,6 +2,7 @@ import { Buffer } from 'buffer';
 import {
   HardwareErrorCode,
   createHwkError,
+  isHardwareErrorCode,
   rehydrateElectronBleErrors,
 } from '@onekeyfe/hwk-adapter-core';
 import {
@@ -25,6 +26,17 @@ const disconnectError = (message: string): Error =>
 
 const notConnectedError = (id: string): Error =>
   disconnectError(`Trezor Electron BLE device is not connected: ${id}`);
+
+const abortError = (signal: AbortSignal): Error => {
+  const { reason } = signal as AbortSignal & { reason?: unknown };
+  if (reason instanceof Error || isHardwareErrorCode((reason as { code?: unknown } | null)?.code)) {
+    return reason as Error;
+  }
+  return createHwkError({
+    code: HardwareErrorCode.UserAborted,
+    message: typeof reason === 'string' && reason ? reason : 'Trezor BLE operation aborted',
+  });
+};
 
 const resolveBridge = (options?: TrezorElectronBleTransportOptions): ThirdPartyBleApi => {
   if (options?.bridge) return options.bridge;
@@ -121,13 +133,15 @@ export class TrezorElectronBleTransport {
     if (connectId === undefined) await this.stopScan();
   }
 
-  async connect(connectId: string): Promise<void> {
+  async connect(connectId: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw abortError(signal);
     if (this._connected.has(connectId)) return;
     // The shared handler holds no vendor defaults: every GATT uuid and the
     // padded-write framing travel with the call.
     const claim = { cancelled: false };
     this._connecting.set(connectId, claim);
     const assertActive = () => {
+      if (signal?.aborted) throw abortError(signal);
       if (claim.cancelled) {
         throw createHwkError({
           code: HardwareErrorCode.BlePairingCancelled,
@@ -135,22 +149,44 @@ export class TrezorElectronBleTransport {
         });
       }
     };
-    try {
-      await this._bridge.connect(connectId, TREZOR_BLE_CONNECT_PROFILE);
+    const connectWork = (async () => {
       try {
-        assertActive();
-        await this._bridge.subscribe(connectId);
-        assertActive();
-      } catch (error) {
-        // Main already owns the link; reject late completion without leaving it open.
-        await this._bridge.disconnect(connectId).catch(() => undefined);
-        throw error;
+        await this._bridge.connect(connectId, TREZOR_BLE_CONNECT_PROFILE);
+        try {
+          assertActive();
+          await this._bridge.subscribe(connectId);
+          assertActive();
+        } catch (error) {
+          // Main already owns the link; reject late completion without closing a newer link.
+          if (!this._connected.has(connectId) && this._connecting.get(connectId) === claim) {
+            await this._bridge.disconnect(connectId).catch(() => undefined);
+          }
+          throw error;
+        }
+        this._connected.add(connectId);
+        this._readQueues.set(connectId, []);
+        this._pendingReads.set(connectId, []);
+      } finally {
+        if (this._connecting.get(connectId) === claim) this._connecting.delete(connectId);
       }
-      this._connected.add(connectId);
-      this._readQueues.set(connectId, []);
-      this._pendingReads.set(connectId, []);
+    })();
+    if (!signal) return connectWork;
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => {
+        claim.cancelled = true;
+        void this._bridge
+          .cancelPairing({ vendor: TREZOR_BLE_VENDOR, id: connectId })
+          .catch(() => undefined);
+        void connectWork.catch(() => undefined);
+        reject(abortError(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await Promise.race([connectWork, aborted]);
     } finally {
-      if (this._connecting.get(connectId) === claim) this._connecting.delete(connectId);
+      signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -181,8 +217,9 @@ export class TrezorElectronBleTransport {
     await this._bridge.write(connectId, hex);
   }
 
-  async read(connectId: string): Promise<Uint8Array> {
+  async read(connectId: string, signal?: AbortSignal): Promise<Uint8Array> {
     if (!this._connected.has(connectId)) throw notConnectedError(connectId);
+    if (signal?.aborted) throw abortError(signal);
     const queue = this._readQueues.get(connectId);
     if (queue && queue.length > 0) {
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -194,7 +231,25 @@ export class TrezorElectronBleTransport {
         reject(notConnectedError(connectId));
         return;
       }
-      pending.push({ resolve, reject });
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        fn();
+      };
+      const onAbort = () =>
+        finish(() => {
+          const index = pending.indexOf(entry);
+          if (index >= 0) pending.splice(index, 1);
+          reject(abortError(signal!));
+        });
+      const entry: PendingRead = {
+        resolve: data => finish(() => resolve(data)),
+        reject: error => finish(() => reject(error)),
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      pending.push(entry);
     });
   }
 
@@ -218,6 +273,8 @@ export class TrezorElectronBleTransport {
     this._disposeDisconnectListener = undefined;
     for (const handlers of this._disconnectHandlers.values()) handlers.clear();
     this._disconnectHandlers.clear();
+    for (const claim of this._connecting.values()) claim.cancelled = true;
+    this._connecting.clear();
     for (const id of this._connected) this._failPendingReads(id, notConnectedError(id));
     this._connected.clear();
     this._readQueues.clear();

@@ -96,6 +96,8 @@ const DEFAULT_NOBLE_FACTORY: NobleFactory = () => {
 
 interface ConnectClaim {
   abandoned: boolean;
+  /** Superseded by a newer same-ID connect; must not tear down the replacement link. */
+  superseded?: boolean;
   cancelScan?: () => void;
   cancelNative?: () => void;
   /** Connecting by id to a device the scan never saw. */
@@ -405,7 +407,7 @@ export class NobleBleHandler {
   private readonly _connectAttempts = new Set<{
     id: string;
     vendor: string;
-    abandon: (error: Error) => void;
+    abandon: (error: Error, superseded?: boolean) => void;
     cancelNative: () => void;
     settled: Promise<unknown>;
   }>();
@@ -949,14 +951,28 @@ export class NobleBleHandler {
     options: ElectronBleConnectOptions
   ): Promise<{ id: string; name?: string }> {
     this._assertActive();
+    // Abandon older in-flight connects for the same peripheral so a late discovery
+    // cannot overwrite the newer entry or drop its notification subscription.
+    for (const older of this._connectAttempts) {
+      if (older.id !== id) continue;
+      older.abandon(
+        createHwkError({
+          code: HardwareErrorCode.DeviceDisconnected,
+          message: `BLE connect superseded: ${id}`,
+          params: { phase: 'connect' },
+        }),
+        true
+      );
+    }
     // Promise.race cannot stop _connectInner; the claim makes a late success tear
     // its link down instead of committing an unowned one that silences the device.
     const claim: ConnectClaim = { abandoned: false };
-    // Shared by the timeout and cancelPairing.
-    let abandon!: (error: Error) => void;
+    // Shared by the timeout, supersede, and cancelPairing.
+    let abandon!: (error: Error, superseded?: boolean) => void;
     const abandoned = new Promise<never>((_, reject) => {
-      abandon = (error: Error) => {
+      abandon = (error: Error, superseded = false) => {
         claim.abandoned = true;
+        if (superseded) claim.superseded = true;
         reject(error);
         claim.cancelScan?.();
       };
@@ -976,8 +992,8 @@ export class NobleBleHandler {
           },
         })
       );
-      // A link a committed connection owns stays up, same guard as abortIfAbandoned.
-      if (this._connected.has(id)) return;
+      // A link a committed connection or newer attempt owns stays up, same guard as abortIfAbandoned.
+      if (claim.superseded || this._connected.has(id)) return;
       // Like cancelPairing: a native connect left pending completes whenever the
       // device returns, and its late teardown can then drop the next attempt's link.
       try {
@@ -1001,7 +1017,9 @@ export class NobleBleHandler {
       } catch (error) {
         const peripheral = this._discovered.get(id);
         // Tear down only a link nobody owns, same guard as _connectInner.abortIfAbandoned.
-        if (peripheral && !this._connected.has(id)) await this._safeDisconnect(peripheral);
+        if (peripheral && !claim.superseded && !this._connected.has(id)) {
+          await this._safeDisconnect(peripheral);
+        }
         this._log('warn', 'connect.error', {
           id,
           error: String(error),
@@ -1040,8 +1058,13 @@ export class NobleBleHandler {
     // unobservable because Promise.race already settled.
     const abortIfAbandoned = async (stage: string) => {
       if (!claim.abandoned && !this._disposed) return;
-      // A link still held in _connected belongs to a previous connect.
-      if (peripheral && peripheral.state === 'connected' && !this._connected.has(id)) {
+      // A link still held in _connected or superseded by a newer attempt belongs to it.
+      if (
+        peripheral &&
+        peripheral.state === 'connected' &&
+        !claim.superseded &&
+        !this._connected.has(id)
+      ) {
         await this._safeDisconnect(peripheral);
       }
       this._log('warn', 'connect.abandoned', { id, route, stage });
@@ -1136,6 +1159,18 @@ export class NobleBleHandler {
       // Last gate before commit: service discovery can also outlast the timeout.
       await abortIfAbandoned('discovery');
 
+      const previous = this._connected.get(id);
+      if (previous) {
+        if (previous.notifyChar && previous.notifyHandler) {
+          previous.notifyChar.removeListener('data', previous.notifyHandler);
+          previous.notifyHandler = undefined;
+        }
+        if (previous.disconnectHandler) {
+          previous.peripheral.removeListener('disconnect', previous.disconnectHandler);
+          previous.disconnectHandler = undefined;
+        }
+      }
+
       const disconnectHandler = (reason?: unknown) => {
         // One peripheral outlives many links; a stale handler must not report
         // the current link as unexpectedly dropped.
@@ -1167,7 +1202,8 @@ export class NobleBleHandler {
       // Don't leak a GATT link this call opened. A direct connect opened one even
       // though the peripheral arrives connected, unless a committed link owns it.
       const msSinceLink = Date.now() - linkedAt;
-      const openedLink = !wasConnected || (route === 'direct' && !this._connected.has(id));
+      const openedLink =
+        !claim.superseded && !this._connected.has(id) && (!wasConnected || route === 'direct');
       if (openedLink) await this._safeDisconnect(peripheral);
       // noble-win names an unreachable GATT only in its text. The Windows pairing module
       // weighs how soon the link failed against the OS bond before classifying it.
@@ -1221,8 +1257,9 @@ export class NobleBleHandler {
         // A timed-out native subscription can still complete. Retire its link so
         // another caller cannot mistake that abandoned attempt for a live subscription.
         if (this._connected.get(id) === entry) {
-          this._cleanupDevice(id, true, entry);
-          await this._safeDisconnect(entry.peripheral);
+          const hasActiveConnect = [...this._connectAttempts].some(a => a.id === id);
+          this._cleanupDevice(id, !hasActiveConnect, entry);
+          if (!hasActiveConnect) await this._safeDisconnect(entry.peripheral);
         }
         throw canonical;
       })
