@@ -873,6 +873,26 @@ describe('Protocol V2 framing and session', () => {
     expect(writeFrame).not.toHaveBeenCalled();
   });
 
+  test('session rejects an already-expired deadlineAt before writing a frame', async () => {
+    const writeFrame = jest.fn().mockResolvedValue(undefined);
+    const prepareCall = jest.fn().mockResolvedValue(undefined);
+    const createTimeoutError = jest.fn((name, ms) => new Error(`Timeout ${name} ${ms}`));
+    const session = new ProtocolV2Session({
+      schemas,
+      router: 1,
+      prepareCall,
+      writeFrame,
+      readFrame: jest.fn(),
+      createTimeoutError,
+    });
+
+    await expect(
+      session.call('Ping', { message: 'hello' }, { timeoutMs: 500, deadlineAt: Date.now() - 1 })
+    ).rejects.toThrow('Timeout Ping 0');
+    expect(prepareCall).not.toHaveBeenCalled();
+    expect(writeFrame).not.toHaveBeenCalled();
+  });
+
   test('session watchdog covers a write that never settles', async () => {
     const readFrame = jest.fn();
     let writeSignal;

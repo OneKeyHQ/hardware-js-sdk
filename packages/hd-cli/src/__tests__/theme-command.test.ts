@@ -170,4 +170,40 @@ describe('upload-theme and reset-theme CLI commands', () => {
       expect(cancel).not.toHaveBeenCalled();
     }
   });
+
+  test('preserves inner SDK timeout failures that occur before --timeout expires', async () => {
+    const cancel = jest.fn();
+    const innerResponse = {
+      success: false,
+      payload: { code: HardwareErrorCode.BleTimeoutError, error: 'DeviceInfoGet timed out' },
+    };
+    const res = await runWithCliTimeout({
+      sdk: { cancel },
+      connectId: 'PRO2-INIT-TIMEOUT',
+      timeoutMs: 1_000,
+      operationName: 'get-theme',
+      run: async () => {
+        await new Promise(resolve => {
+          setTimeout(resolve, 10);
+        });
+        return innerResponse;
+      },
+    });
+    expect(res).toBe(innerResponse);
+
+    const innerError = Object.assign(
+      new Error('Protocol V2 response timeout after 50ms for ProtocolInfoRequest'),
+      { code: 'response-timeout' }
+    );
+    await expect(
+      runWithCliTimeout({
+        sdk: { cancel },
+        connectId: 'PRO2-INIT-THROW',
+        timeoutMs: 1_000,
+        operationName: 'get-theme',
+        run: () => Promise.reject(innerError),
+      })
+    ).rejects.toBe(innerError);
+    expect(cancel).not.toHaveBeenCalled();
+  });
 });

@@ -86,6 +86,9 @@ export class ProtocolV2LinkManager<Key> {
         throw queueTimeoutError;
       }
       this.assertCallGeneration(key, generation);
+      if (options?.deadlineAt !== undefined && options.deadlineAt <= Date.now()) {
+        throw this.createQueuedCallTimeoutError(key, name, timeoutMs);
+      }
       const remainingTimeoutMs = previousQueue ? timeoutMs - (Date.now() - queuedAt) : timeoutMs;
       if (remainingTimeoutMs <= 0) {
         throw this.createQueuedCallTimeoutError(key, name, timeoutMs);

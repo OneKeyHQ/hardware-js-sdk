@@ -1177,6 +1177,29 @@ describe('DeviceGetTheme', () => {
     });
     expect(unlockedMock.unlockDevice).not.toHaveBeenCalled();
     expect(unlockedMock.typedCall).not.toHaveBeenCalled();
+
+    const unsupportedReadMock = createGetThemeDeviceMock({
+      unlocked: false,
+      themePath: PRO2_THEME_MANIFEST_PATH,
+      supportedMessages: [60411],
+    });
+    const unsupportedReadMethod = new DeviceGetTheme({
+      id: 3,
+      payload: { method: 'deviceGetTheme', unlockOnLocked: true, timeoutMs: 30_000 },
+    });
+    unsupportedReadMethod.init();
+    unsupportedReadMethod.device = unsupportedReadMock.device as any;
+
+    await expect(unsupportedReadMethod.run()).resolves.toEqual({
+      active: true,
+      themePath: PRO2_THEME_MANIFEST_PATH,
+      themeId: null,
+      manifest: null,
+      manifestPresent: false,
+      unlocked: false,
+    });
+    expect(unsupportedReadMock.unlockDevice).not.toHaveBeenCalled();
+    expect(unsupportedReadMock.typedCall).not.toHaveBeenCalled();
   });
 
   test('shares theme deadline across AskPin and StatusGet and drops timed-out USB keepSession state', async () => {

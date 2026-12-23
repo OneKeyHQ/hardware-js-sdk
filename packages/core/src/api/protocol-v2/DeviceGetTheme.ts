@@ -158,6 +158,22 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
       };
     }
 
+    const hasPathInfo = supportsProtocolV2Message(
+      protocolInfo,
+      FILESYSTEM_PATH_INFO_QUERY_MESSAGE_TYPE
+    );
+    const hasFileRead = supportsProtocolV2Message(protocolInfo, FILESYSTEM_FILE_READ_MESSAGE_TYPE);
+    if (!hasPathInfo || !hasFileRead) {
+      return {
+        active: true,
+        themePath,
+        themeId: null,
+        manifest: null,
+        manifestPresent: false,
+        unlocked,
+      };
+    }
+
     if (!unlocked) {
       if (!this.params.unlockOnLocked) {
         return {
@@ -211,22 +227,6 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
         );
       }
       unlocked = true;
-    }
-
-    const hasPathInfo = supportsProtocolV2Message(
-      protocolInfo,
-      FILESYSTEM_PATH_INFO_QUERY_MESSAGE_TYPE
-    );
-    const hasFileRead = supportsProtocolV2Message(protocolInfo, FILESYSTEM_FILE_READ_MESSAGE_TYPE);
-    if (!hasPathInfo || !hasFileRead) {
-      return {
-        active: true,
-        themePath,
-        themeId: null,
-        manifest: null,
-        manifestPresent: false,
-        unlocked,
-      };
     }
 
     this.throwIfAborted();

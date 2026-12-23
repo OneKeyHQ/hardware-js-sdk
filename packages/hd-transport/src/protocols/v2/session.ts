@@ -365,6 +365,9 @@ export class ProtocolV2Session {
       generation = 0,
     } = this.options;
     const rawTimeoutMs = resolveProtocolV2CallTimeoutMs(callOptions.timeoutMs);
+    if (callOptions.deadlineAt !== undefined && callOptions.deadlineAt <= Date.now()) {
+      return Promise.reject(this.createCallTimeoutError(name, 0));
+    }
     const timeoutMs =
       callOptions.deadlineAt !== undefined
         ? Math.max(Math.min(rawTimeoutMs, callOptions.deadlineAt - Date.now()), 1)
@@ -388,6 +391,9 @@ export class ProtocolV2Session {
       // the continuous receive queue until the next call consumes that response.
       if (!this.pendingResponseAfterWrite) {
         await prepareCall?.(baseCallContext);
+      }
+      if (callOptions.deadlineAt !== undefined && callOptions.deadlineAt <= Date.now()) {
+        throw this.createCallTimeoutError(name, 0);
       }
       const { seq: protoSeq, frame } = this.encodeRequestFrame(name, data);
 
@@ -574,6 +580,9 @@ export class ProtocolV2Session {
     const { prepareCall, writeFrame, readFrame, generation = 0 } = this.options;
     const rawTimeoutMs = resolveProtocolV2CallTimeoutMs(callOptions.timeoutMs);
     const overallDeadline = callOptions.deadlineAt;
+    if (overallDeadline !== undefined && overallDeadline <= Date.now()) {
+      return Promise.reject(this.createCallTimeoutError(name, 0));
+    }
     const getBoundedTimeoutMs = (baseMs = rawTimeoutMs) => {
       if (overallDeadline === undefined) {
         return baseMs;
