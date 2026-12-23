@@ -86,6 +86,7 @@ export {
   buildPro2ThemePackageFromEncodedIcons,
   encodePro2ThemeHeroIcon,
   parsePro2ThemeColor,
+  parsePro2ThemeManifest,
 } from './pro2Theme';
 export type {
   Pro2ThemeColorInput,

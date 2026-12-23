@@ -19,6 +19,14 @@ describe('upload-theme and reset-theme CLI commands', () => {
     expect(resetTheme).toBeDefined();
     expect(resetTheme?.description()).toBe('Reset a Pro2 custom homescreen theme to defaults');
     expect(resetTheme?.options.some(option => option.long === '--timeout')).toBe(true);
+
+    const getTheme = program.commands.find(item => item.name() === 'get-theme');
+    expect(getTheme).toBeDefined();
+    expect(getTheme?.description()).toBe(
+      'Read the active Pro2 homescreen theme metadata from device storage'
+    );
+    expect(getTheme?.options.some(option => option.long === '--no-unlock')).toBe(true);
+    expect(getTheme?.options.some(option => option.long === '--timeout')).toBe(true);
   });
 
   test('parses manifest files, inline flags, and repeatable hero icons cleanly', () => {

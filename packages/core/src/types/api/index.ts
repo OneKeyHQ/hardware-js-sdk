@@ -1,5 +1,6 @@
 import type {
   deviceGetOnboardingStatus,
+  deviceGetTheme,
   deviceReboot,
   deviceResetTheme,
   deviceUploadNft,
@@ -181,6 +182,8 @@ export type {
 } from './openWalletSession';
 export type { ClearSessionCacheParams, ClearSessionCachePayload } from './sessionCache';
 export type {
+  DeviceGetThemeParams,
+  DeviceGetThemeResponse,
   DeviceResetThemeParams,
   DeviceResetThemeResponse,
   DeviceUploadThemeHeroIcons,
@@ -282,6 +285,7 @@ export type CoreApi = {
   deviceReboot: typeof deviceReboot;
   deviceGetOnboardingStatus: typeof deviceGetOnboardingStatus;
   deviceUploadNft: typeof deviceUploadNft;
+  deviceGetTheme: typeof deviceGetTheme;
   deviceUploadTheme: typeof deviceUploadTheme;
   deviceResetTheme: typeof deviceResetTheme;
   deviceUploadWallpaper: typeof deviceUploadWallpaper;

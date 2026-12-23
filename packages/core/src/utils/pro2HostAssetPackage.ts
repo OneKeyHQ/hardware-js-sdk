@@ -372,6 +372,57 @@ export function encodeUtf8(value: string): Uint8Array {
   return encodeUtf8Fallback(value);
 }
 
+function decodeUtf8Fallback(bytes: Uint8Array): string {
+  const codePoints: number[] = [];
+  for (let index = 0; index < bytes.byteLength; index += 1) {
+    const byte1 = bytes[index];
+    let codePoint = 0xfffd;
+    if (byte1 <= 0x7f) {
+      codePoint = byte1;
+    } else if ((byte1 & 0xe0) === 0xc0 && index + 1 < bytes.byteLength) {
+      const byte2 = bytes[index + 1];
+      if ((byte2 & 0xc0) === 0x80) {
+        const cp = ((byte1 & 0x1f) << 6) | (byte2 & 0x3f);
+        if (cp >= 0x80) {
+          codePoint = cp;
+          index += 1;
+        }
+      }
+    } else if ((byte1 & 0xf0) === 0xe0 && index + 2 < bytes.byteLength) {
+      const byte2 = bytes[index + 1];
+      const byte3 = bytes[index + 2];
+      if ((byte2 & 0xc0) === 0x80 && (byte3 & 0xc0) === 0x80) {
+        const cp = ((byte1 & 0x0f) << 12) | ((byte2 & 0x3f) << 6) | (byte3 & 0x3f);
+        if (cp >= 0x800 && (cp < 0xd800 || cp > 0xdfff)) {
+          codePoint = cp;
+          index += 2;
+        }
+      }
+    } else if ((byte1 & 0xf8) === 0xf0 && index + 3 < bytes.byteLength) {
+      const byte2 = bytes[index + 1];
+      const byte3 = bytes[index + 2];
+      const byte4 = bytes[index + 3];
+      if ((byte2 & 0xc0) === 0x80 && (byte3 & 0xc0) === 0x80 && (byte4 & 0xc0) === 0x80) {
+        const cp =
+          ((byte1 & 0x07) << 18) | ((byte2 & 0x3f) << 12) | ((byte3 & 0x3f) << 6) | (byte4 & 0x3f);
+        if (cp >= 0x10000 && cp <= 0x10ffff) {
+          codePoint = cp;
+          index += 3;
+        }
+      }
+    }
+    codePoints.push(codePoint);
+  }
+  return String.fromCodePoint(...codePoints);
+}
+
+export function decodeUtf8(bytes: Uint8Array): string {
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+  return decodeUtf8Fallback(bytes);
+}
+
 // OKAR archive writer
 // -------------------
 function buildArchive(entries: Pro2HostAssetPackageEntry[]): Uint8Array {

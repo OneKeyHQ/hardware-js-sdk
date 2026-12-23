@@ -7,6 +7,10 @@ import type {
   DeviceUploadWallpaperResponse,
 } from '../../api/protocol-v2/DeviceUploadWallpaper';
 import type {
+  DeviceGetThemeParams,
+  DeviceGetThemeResponse,
+} from '../../api/protocol-v2/DeviceGetTheme';
+import type {
   DeviceUploadThemeParams,
   DeviceUploadThemeResponse,
 } from '../../api/protocol-v2/DeviceUploadTheme';
@@ -26,6 +30,10 @@ export type {
   DeviceUploadWallpaperParams,
   DeviceUploadWallpaperResponse,
 } from '../../api/protocol-v2/DeviceUploadWallpaper';
+export type {
+  DeviceGetThemeParams,
+  DeviceGetThemeResponse,
+} from '../../api/protocol-v2/DeviceGetTheme';
 export type {
   DeviceUploadThemeHeroIcons,
   DeviceUploadThemeParams,
@@ -78,6 +86,11 @@ export declare function deviceUploadWallpaper(
   connectId: string,
   params: CommonParams & DeviceUploadWallpaperParams
 ): Response<DeviceUploadWallpaperResponse>;
+
+export declare function deviceGetTheme(
+  connectId: string,
+  params?: CommonParams & DeviceGetThemeParams
+): Response<DeviceGetThemeResponse>;
 
 export declare function deviceUploadTheme(
   connectId: string,

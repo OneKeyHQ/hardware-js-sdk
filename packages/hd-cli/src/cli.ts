@@ -120,6 +120,31 @@ program
   );
 
 program
+  .command('get-theme')
+  .description('Read the active Pro2 homescreen theme metadata from device storage')
+  .option('--no-unlock', 'Do not prompt to unlock a locked device when reading theme.json')
+  .option('--timeout <ms>', 'Operation timeout in milliseconds')
+  .action((opts: { unlock?: boolean; timeout?: string }) =>
+    runCommand({}, async ({ sdk, globalOpts, params }) => {
+      const timeoutMs = opts.timeout ? parsePositiveInt(opts.timeout, '--timeout') : undefined;
+      const unlockOnLocked = opts.unlock !== false;
+      const result = await runWithCliTimeout({
+        sdk,
+        connectId: globalOpts.connectId,
+        timeoutMs,
+        operationName: 'get-theme',
+        run: () =>
+          sdk.deviceGetTheme(globalOpts.connectId, {
+            ...params,
+            unlockOnLocked,
+            timeoutMs,
+          }),
+      });
+      outputResult(globalOpts, result);
+    })
+  );
+
+program
   .command('upload-theme')
   .description('Upload and activate a Pro2 custom homescreen theme')
   .option('--id <id>', 'Optional theme identifier')

@@ -1,3 +1,4 @@
+import { encodeUtf8 } from '../src/utils/pro2HostAssetPackage';
 import {
   PRO2_THEME_HERO_ICON_FILES,
   PRO2_THEME_HERO_ICON_FILE_SIZE,
@@ -11,6 +12,7 @@ import {
   buildPro2ThemePackageFromEncodedIcons,
   encodePro2ThemeHeroIcon,
   parsePro2ThemeColor,
+  parsePro2ThemeManifest,
 } from '../src/utils/pro2Theme';
 
 function createSolidRgba(width: number, height: number, r = 0x10, g = 0x20, b = 0x30, a = 0x80) {
@@ -213,6 +215,50 @@ describe('pro2Theme utilities', () => {
     } finally {
       Object.defineProperty(globalThis, 'TextEncoder', {
         value: originalTextEncoder,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  test('parses theme.json manifests cleanly with and without global TextDecoder', () => {
+    const manifestJson = JSON.stringify({
+      v: 1,
+      id: 'softies-主题🎨',
+      portfolioColors: [0xff0000, '#00ff00', 0x0000ff, 0xabcdef, 0x123456],
+      portfolioOtherColor: '#64748b',
+      portfolioGradient: true,
+      extraIgnoredField: 'kept-compatible',
+    });
+    const manifestBytes = encodeUtf8(`\ufeff${manifestJson}`);
+
+    const expected = {
+      v: 1,
+      id: 'softies-主题🎨',
+      portfolioColors: [0xff0000, 0x00ff00, 0x0000ff, 0xabcdef, 0x123456],
+      portfolioOtherColor: 0x64748b,
+      portfolioGradient: true,
+    };
+
+    expect(parsePro2ThemeManifest(manifestBytes)).toEqual(expected);
+    expect(parsePro2ThemeManifest('not json')).toBeNull();
+    expect(parsePro2ThemeManifest(JSON.stringify({ v: 2, id: 'future' }))).toBeNull();
+    expect(
+      parsePro2ThemeManifest(JSON.stringify({ v: 1, portfolioColors: ['#112233'] }))
+    ).toBeNull();
+    expect(parsePro2ThemeManifest(JSON.stringify({ v: 1, portfolioGradient: 'yes' }))).toBeNull();
+
+    const originalTextDecoder = globalThis.TextDecoder;
+    Object.defineProperty(globalThis, 'TextDecoder', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      expect(parsePro2ThemeManifest(manifestBytes)).toEqual(expected);
+    } finally {
+      Object.defineProperty(globalThis, 'TextDecoder', {
+        value: originalTextDecoder,
         configurable: true,
         writable: true,
       });

@@ -1,6 +1,6 @@
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
-import { buildPro2HostAssetPackage, encodeUtf8 } from './pro2HostAssetPackage';
+import { buildPro2HostAssetPackage, decodeUtf8, encodeUtf8 } from './pro2HostAssetPackage';
 import { encodePro2Image } from './pro2Wallpaper';
 
 import type { Pro2HostAssetPackageEntry } from './pro2HostAssetPackage';
@@ -213,6 +213,84 @@ export function buildPro2ThemeManifest(input: Pro2ThemeManifestInput): {
     hasPortfolioOverride,
     hasManifestData,
   };
+}
+
+function tryParsePro2ThemeColor(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 0 && value <= PRO2_THEME_RGB888_MAX
+      ? value
+      : undefined;
+  }
+  if (typeof value === 'string' && HEX_COLOR_PATTERN.test(value)) {
+    return Number.parseInt(value.slice(1), 16);
+  }
+  return undefined;
+}
+
+export function parsePro2ThemeManifest(input: Uint8Array | string): Pro2ThemeManifest | null {
+  const rawText = typeof input === 'string' ? input : decodeUtf8(input);
+  const text = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+
+  const candidate = parsed as Record<string, unknown>;
+  if (candidate.v !== PRO2_THEME_SCHEMA_VERSION) {
+    return null;
+  }
+
+  const manifest: Pro2ThemeManifest = { v: PRO2_THEME_SCHEMA_VERSION };
+
+  if (candidate.id !== undefined) {
+    if (typeof candidate.id === 'string' && candidate.id.trim().length > 0) {
+      manifest.id = candidate.id.trim();
+    } else if (typeof candidate.id !== 'string') {
+      return null;
+    }
+  }
+
+  if (candidate.portfolioColors !== undefined) {
+    if (
+      !Array.isArray(candidate.portfolioColors) ||
+      candidate.portfolioColors.length !== PRO2_THEME_PORTFOLIO_COLOR_COUNT
+    ) {
+      return null;
+    }
+    const colors: number[] = [];
+    for (const item of candidate.portfolioColors) {
+      const parsedColor = tryParsePro2ThemeColor(item);
+      if (parsedColor === undefined) {
+        return null;
+      }
+      colors.push(parsedColor);
+    }
+    manifest.portfolioColors = colors as [number, number, number, number, number];
+  }
+
+  if (candidate.portfolioOtherColor !== undefined) {
+    const parsedOther = tryParsePro2ThemeColor(candidate.portfolioOtherColor);
+    if (parsedOther === undefined) {
+      return null;
+    }
+    manifest.portfolioOtherColor = parsedOther;
+  }
+
+  if (candidate.portfolioGradient !== undefined) {
+    if (typeof candidate.portfolioGradient !== 'boolean') {
+      return null;
+    }
+    manifest.portfolioGradient = candidate.portfolioGradient;
+  }
+
+  return manifest;
 }
 
 export function buildPro2ThemePackageFromEncodedIcons(

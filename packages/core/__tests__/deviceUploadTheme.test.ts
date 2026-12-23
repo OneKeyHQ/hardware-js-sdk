@@ -2,6 +2,7 @@ import { HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
 import { encode as encodeJpeg } from 'jpeg-js';
 
+import DeviceGetTheme from '../src/api/protocol-v2/DeviceGetTheme';
 import DeviceResetTheme from '../src/api/protocol-v2/DeviceResetTheme';
 import DeviceUploadTheme from '../src/api/protocol-v2/DeviceUploadTheme';
 import DataManager from '../src/data-manager/DataManager';
@@ -10,10 +11,12 @@ import { projectFeatures } from '../src/device/DeviceStateProjector';
 import { DeviceStateStore, createEmptyDeviceState } from '../src/device/DeviceStateStore';
 import { UI_REQUEST } from '../src/events/ui-request';
 import { LoggerNames, getLogger } from '../src/utils';
+import { encodeUtf8 } from '../src/utils/pro2HostAssetPackage';
 import {
   PRO2_THEME_DIRECTORY,
   PRO2_THEME_HERO_ICON_FILES,
   PRO2_THEME_HERO_ICON_SIZE,
+  PRO2_THEME_MANIFEST_MAX_SIZE,
   PRO2_THEME_MANIFEST_PATH,
   PRO2_THEME_PACKAGE_PATH,
 } from '../src/utils/pro2Theme';
@@ -698,5 +701,282 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+describe('DeviceGetTheme', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function createGetThemeDeviceMock(options?: {
+    supportedMessages?: number[];
+    mode?: 'normal' | 'bootloader' | 'romloader';
+    unlocked?: boolean;
+    themePath?: string | null;
+    manifestBytes?: Uint8Array | null;
+    ble?: boolean;
+    unlockResultUnlocked?: boolean;
+  }) {
+    const supportedMessages = options?.supportedMessages ?? [60411, 60802, 60804];
+    const mode = options?.mode ?? 'normal';
+    let unlocked = options?.unlocked ?? true;
+    const themePath =
+      options?.themePath !== undefined ? options.themePath : PRO2_THEME_MANIFEST_PATH;
+    const manifestBytes =
+      options?.manifestBytes !== undefined
+        ? options.manifestBytes
+        : encodeUtf8(
+            JSON.stringify({
+              v: 1,
+              id: 'softies',
+              portfolioColors: [0xf6afc8, 0xc0adf9, 0xe683ad, 0xeedffe, 0x9b82db],
+              portfolioOtherColor: 0x9d93a8,
+              portfolioGradient: true,
+            })
+          );
+
+    const typedCall = jest.fn(
+      (
+        name: string,
+        _responseType: string,
+        params: { file?: { offset?: number }; chunk_len?: number }
+      ) => {
+        if (name === 'FilesystemPathInfoQuery') {
+          if (!manifestBytes) {
+            return Promise.resolve({ message: { exist: false, directory: false, size: 0 } });
+          }
+          return Promise.resolve({
+            message: { exist: true, directory: false, size: manifestBytes.byteLength },
+          });
+        }
+        if (name === 'FilesystemFileRead') {
+          if (!manifestBytes) {
+            return Promise.reject(new Error('Unexpected FilesystemFileRead when manifest missing'));
+          }
+          const offset = params.file?.offset ?? 0;
+          const chunkLen = params.chunk_len ?? manifestBytes.byteLength;
+          return Promise.resolve({
+            message: {
+              data: manifestBytes.slice(offset, offset + chunkLen),
+            },
+          });
+        }
+        return Promise.reject(new Error(`Unexpected typedCall: ${name}`));
+      }
+    );
+
+    const getDeviceState = jest.fn(() =>
+      Promise.resolve({
+        status: { mode, unlocked },
+        settings: { themePath },
+      })
+    );
+
+    const unlockDevice = jest.fn(() => {
+      unlocked = options?.unlockResultUnlocked ?? true;
+      return Promise.resolve({ unlocked });
+    });
+
+    const device = {
+      commands: {
+        typedCall,
+        isProtocolV2BleTransport: () => Boolean(options?.ble),
+      },
+      isProtocolV2: () => true,
+      getCurrentFirmwareType: () => 'all',
+      toMessageObject: () => ({ connectId: 'connect-id', features: {} }),
+      ensureProtocolV2RuntimeContext: jest.fn(() =>
+        Promise.resolve({
+          supported_messages: supportedMessages,
+        })
+      ),
+      getDeviceState,
+      unlockDevice,
+    };
+
+    return { device, typedCall, getDeviceState, unlockDevice };
+  }
+
+  test('validates unlockOnLocked and timeoutMs parameters cleanly', () => {
+    const badUnlock = new DeviceGetTheme({
+      id: 1,
+      payload: { method: 'deviceGetTheme', unlockOnLocked: 'yes' } as any,
+    });
+    expect(() => badUnlock.init()).toThrow(/must be a boolean/i);
+
+    const badTimeout = new DeviceGetTheme({
+      id: 2,
+      payload: { method: 'deviceGetTheme', timeoutMs: 0 },
+    });
+    expect(() => badTimeout.init()).toThrow(/positive integer/i);
+  });
+
+  test('short-circuits default themes without unlocking or filesystem reads', async () => {
+    const { device, typedCall, unlockDevice } = createGetThemeDeviceMock({
+      unlocked: false,
+      themePath: '',
+    });
+    const method = new DeviceGetTheme({ id: 1, payload: { method: 'deviceGetTheme' } });
+    method.init();
+    method.device = device as any;
+
+    await expect(method.run()).resolves.toEqual({
+      active: false,
+      themePath: null,
+      themeId: null,
+      manifest: null,
+      manifestPresent: false,
+      unlocked: false,
+    });
+    expect(unlockDevice).not.toHaveBeenCalled();
+    expect(typedCall).not.toHaveBeenCalled();
+  });
+
+  test('returns locked status cleanly when unlockOnLocked is false and unlocks when true', async () => {
+    const passiveMock = createGetThemeDeviceMock({ unlocked: false });
+    const passiveMethod = new DeviceGetTheme({ id: 1, payload: { method: 'deviceGetTheme' } });
+    passiveMethod.init();
+    passiveMethod.device = passiveMock.device as any;
+
+    await expect(passiveMethod.run()).resolves.toEqual({
+      active: true,
+      themePath: PRO2_THEME_MANIFEST_PATH,
+      themeId: null,
+      manifest: null,
+      manifestPresent: false,
+      unlocked: false,
+    });
+    expect(passiveMock.unlockDevice).not.toHaveBeenCalled();
+    expect(passiveMock.typedCall).not.toHaveBeenCalled();
+
+    const interactiveMock = createGetThemeDeviceMock({ unlocked: false });
+    const postMessage = jest.fn();
+    const interactiveMethod = new DeviceGetTheme({
+      id: 2,
+      payload: { method: 'deviceGetTheme', unlockOnLocked: true, timeoutMs: 30_000 },
+    });
+    interactiveMethod.postMessage = postMessage;
+    interactiveMethod.init();
+    interactiveMethod.device = interactiveMock.device as any;
+
+    const interactiveRes = await interactiveMethod.run();
+    expect(interactiveMock.unlockDevice).toHaveBeenCalledWith(
+      DeviceSessionPinType.Any,
+      expect.objectContaining({ emitUiEvent: false })
+    );
+    expect(postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: UI_REQUEST.REQUEST_PIN })
+    );
+    expect(interactiveRes).toEqual({
+      active: true,
+      themePath: PRO2_THEME_MANIFEST_PATH,
+      themeId: 'softies',
+      manifest: {
+        v: 1,
+        id: 'softies',
+        portfolioColors: [0xf6afc8, 0xc0adf9, 0xe683ad, 0xeedffe, 0x9b82db],
+        portfolioOtherColor: 0x9d93a8,
+        portfolioGradient: true,
+      },
+      manifestPresent: true,
+      unlocked: true,
+    });
+  });
+
+  test('reads chunked theme.json over BLE and handles missing or invalid manifests gracefully', async () => {
+    const largeManifest = encodeUtf8(
+      JSON.stringify({
+        v: 1,
+        id: 'custom-ble-theme',
+        portfolioColors: [0x111111, 0x222222, 0x333333, 0x444444, 0x555555],
+        note: 'x'.repeat(1100),
+      })
+    );
+    expect(largeManifest.byteLength).toBeGreaterThan(900);
+    expect(largeManifest.byteLength).toBeLessThanOrEqual(PRO2_THEME_MANIFEST_MAX_SIZE);
+
+    const bleMock = createGetThemeDeviceMock({
+      unlocked: true,
+      ble: true,
+      manifestBytes: largeManifest,
+    });
+    const bleMethod = new DeviceGetTheme({ id: 1, payload: { method: 'deviceGetTheme' } });
+    bleMethod.init();
+    bleMethod.device = bleMock.device as any;
+
+    const bleRes = await bleMethod.run();
+    expect(bleRes.themeId).toBe('custom-ble-theme');
+    expect(bleRes.manifestPresent).toBe(true);
+    expect(bleMock.typedCall).toHaveBeenCalledWith(
+      'FilesystemPathInfoQuery',
+      'FilesystemPathInfo',
+      {
+        path: PRO2_THEME_MANIFEST_PATH,
+      }
+    );
+    expect(bleMock.typedCall).toHaveBeenNthCalledWith(2, 'FilesystemFileRead', 'FilesystemFile', {
+      file: { path: PRO2_THEME_MANIFEST_PATH, offset: 0, total_size: 0 },
+      chunk_len: 900,
+      ui_percentage: 0,
+    });
+    expect(bleMock.typedCall).toHaveBeenNthCalledWith(3, 'FilesystemFileRead', 'FilesystemFile', {
+      file: { path: PRO2_THEME_MANIFEST_PATH, offset: 900, total_size: 0 },
+      chunk_len: largeManifest.byteLength - 900,
+      ui_percentage: 100,
+    });
+
+    const missingMock = createGetThemeDeviceMock({ unlocked: true, manifestBytes: null });
+    const missingMethod = new DeviceGetTheme({ id: 2, payload: { method: 'deviceGetTheme' } });
+    missingMethod.init();
+    missingMethod.device = missingMock.device as any;
+    await expect(missingMethod.run()).resolves.toEqual({
+      active: true,
+      themePath: PRO2_THEME_MANIFEST_PATH,
+      themeId: null,
+      manifest: null,
+      manifestPresent: false,
+      unlocked: true,
+    });
+
+    const corruptMock = createGetThemeDeviceMock({
+      unlocked: true,
+      manifestBytes: encodeUtf8('{corrupt'),
+    });
+    const corruptMethod = new DeviceGetTheme({ id: 3, payload: { method: 'deviceGetTheme' } });
+    corruptMethod.init();
+    corruptMethod.device = corruptMock.device as any;
+    await expect(corruptMethod.run()).resolves.toEqual({
+      active: true,
+      themePath: PRO2_THEME_MANIFEST_PATH,
+      themeId: null,
+      manifest: null,
+      manifestPresent: true,
+      unlocked: true,
+    });
+  });
+
+  test('rejects bootloader mode and unsupported firmware cleanly', async () => {
+    const bootloaderMock = createGetThemeDeviceMock({ mode: 'bootloader' });
+    const bootloaderMethod = new DeviceGetTheme({
+      id: 1,
+      payload: { method: 'deviceGetTheme' },
+    });
+    bootloaderMethod.init();
+    bootloaderMethod.device = bootloaderMock.device as any;
+    await expect(bootloaderMethod.run()).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.NotAllowInBootloaderMode,
+    });
+
+    const unsupportedMock = createGetThemeDeviceMock({ supportedMessages: [60802, 60804] });
+    const unsupportedMethod = new DeviceGetTheme({
+      id: 2,
+      payload: { method: 'deviceGetTheme' },
+    });
+    unsupportedMethod.init();
+    unsupportedMethod.device = unsupportedMock.device as any;
+    await expect(unsupportedMethod.run()).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceNotSupportMethod,
+    });
   });
 });
