@@ -1,5 +1,5 @@
 import BleUtilsModule from '@onekeyfe/react-native-ble-utils';
-import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
+import { ERRORS, HardwareErrorCode, normalizeBleConnectId } from '@onekeyfe/hd-shared';
 
 import { bleLogger } from './logger';
 
@@ -33,7 +33,8 @@ export const getConnectedDeviceIds = (serviceUuids: string[]) =>
 
 export const getBondedDevices = () => BleUtils.getBondedPeripherals();
 
-export const pairDevice = (macAddress: string) => BleUtils.pairDevice(macAddress);
+export const pairDevice = (macAddress: string) =>
+  BleUtils.pairDevice(normalizeBleConnectId(macAddress, 'upper'));
 
 const SYSTEM_BONDING_RESTART_WINDOW_MS = 1500;
 

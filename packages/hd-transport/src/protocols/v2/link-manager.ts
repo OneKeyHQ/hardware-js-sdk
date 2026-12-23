@@ -25,9 +25,11 @@ export type ProtocolV2LinkManagerOptions<Key> = {
   getSchemas: () => ProtocolV2Schemas;
   classifyError: (error: unknown) => ProtocolV2LinkErrorClassification;
   onLinkInvalidated?: (key: Key, reason: string) => Promise<void> | void;
+  normalizeKey?: (key: Key) => Key;
 };
 
-type ProtocolV2Link = {
+type ProtocolV2Link<Key> = {
+  key: Key;
   adapter: ProtocolV2LinkAdapter;
   session: ProtocolV2Session;
   state: {
@@ -36,7 +38,7 @@ type ProtocolV2Link = {
 };
 
 export class ProtocolV2LinkManager<Key> {
-  private readonly links = new Map<Key, ProtocolV2Link>();
+  private readonly links = new Map<Key, ProtocolV2Link<Key>>();
 
   private readonly sequences = new Map<Key, ProtocolV2SequenceCursor>();
 
@@ -54,6 +56,10 @@ export class ProtocolV2LinkManager<Key> {
     this.options = options;
   }
 
+  private normalizeLookupKey(key: Key): Key {
+    return this.options.normalizeKey ? this.options.normalizeKey(key) : key;
+  }
+
   call(
     key: Key,
     createAdapter: () => ProtocolV2LinkAdapter,
@@ -61,8 +67,9 @@ export class ProtocolV2LinkManager<Key> {
     data: Record<string, unknown>,
     options?: TransportCallOptions
   ): Promise<MessageFromOneKey> {
-    const generation = this.generations.get(key) ?? 0;
-    const previousQueue = this.callQueues.get(key);
+    const lookupKey = this.normalizeLookupKey(key);
+    const generation = this.generations.get(lookupKey) ?? 0;
+    const previousQueue = this.callQueues.get(lookupKey);
     const timeoutMs =
       options?.timeoutMs && options.timeoutMs > 0
         ? options.timeoutMs
@@ -73,7 +80,7 @@ export class ProtocolV2LinkManager<Key> {
     const timeoutWhileQueued = new Promise<never>((_, reject) => {
       queueTimeout = setTimeout(() => {
         queueTimeout = undefined;
-        queueTimeoutError = this.createQueuedCallTimeoutError(key, name, timeoutMs);
+        queueTimeoutError = this.createQueuedCallTimeoutError(lookupKey, name, timeoutMs);
         reject(queueTimeoutError);
       }, timeoutMs);
     });
@@ -85,15 +92,15 @@ export class ProtocolV2LinkManager<Key> {
       if (queueTimeoutError) {
         throw queueTimeoutError;
       }
-      this.assertCallGeneration(key, generation);
+      this.assertCallGeneration(lookupKey, generation);
       if (options?.deadlineAt !== undefined && options.deadlineAt <= Date.now()) {
-        throw this.createQueuedCallTimeoutError(key, name, timeoutMs);
+        throw this.createQueuedCallTimeoutError(lookupKey, name, timeoutMs);
       }
       const remainingTimeoutMs = previousQueue ? timeoutMs - (Date.now() - queuedAt) : timeoutMs;
       if (remainingTimeoutMs <= 0) {
-        throw this.createQueuedCallTimeoutError(key, name, timeoutMs);
+        throw this.createQueuedCallTimeoutError(lookupKey, name, timeoutMs);
       }
-      return this.executeCall(key, createAdapter, name, data, {
+      return this.executeCall(key, lookupKey, createAdapter, name, data, {
         ...options,
         timeoutMs: remainingTimeoutMs,
       });
@@ -102,11 +109,11 @@ export class ProtocolV2LinkManager<Key> {
     const execution = previous.then(run, run);
     const result = Promise.race([execution, timeoutWhileQueued]);
     const queue = execution.catch(() => undefined);
-    this.callQueues.set(key, queue);
+    this.callQueues.set(lookupKey, queue);
     execution
       .then(
-        () => this.clearSettledCallQueue(key, queue),
-        () => this.clearSettledCallQueue(key, queue)
+        () => this.clearSettledCallQueue(lookupKey, queue),
+        () => this.clearSettledCallQueue(lookupKey, queue)
       )
       .catch(() => undefined);
     return result;
@@ -118,48 +125,56 @@ export class ProtocolV2LinkManager<Key> {
     name: string,
     data: Record<string, unknown>
   ): Promise<MessageFromOneKey> {
-    const generation = this.generations.get(key) ?? 0;
-    this.assertCallGeneration(key, generation);
-    return this.getOrCreateLink(key, createAdapter).session.sendFlowControl(name, data);
+    const lookupKey = this.normalizeLookupKey(key);
+    const generation = this.generations.get(lookupKey) ?? 0;
+    this.assertCallGeneration(lookupKey, generation);
+    return this.getOrCreateLink(key, lookupKey, createAdapter).session.sendFlowControl(name, data);
   }
 
   async invalidateLink(key: Key, reason: string): Promise<void> {
-    const generation = (this.generations.get(key) ?? 0) + 1;
-    this.generations.set(key, generation);
-    this.invalidationReasons.set(key, { generation, reason });
+    const lookupKey = this.normalizeLookupKey(key);
+    await this.invalidateLinkByLookupKey(lookupKey, reason);
+  }
 
-    const pendingInvalidation = this.invalidations.get(key);
-    const link = this.links.get(key);
+  private async invalidateLinkByLookupKey(lookupKey: Key, reason: string): Promise<void> {
+    const generation = (this.generations.get(lookupKey) ?? 0) + 1;
+    this.generations.set(lookupKey, generation);
+    this.invalidationReasons.set(lookupKey, { generation, reason });
+
+    const pendingInvalidation = this.invalidations.get(lookupKey);
+    const link = this.links.get(lookupKey);
     if (!link) {
       await pendingInvalidation;
       return;
     }
 
-    this.links.delete(key);
+    this.links.delete(lookupKey);
     link.state.invalidatedReason = reason;
     const invalidation = (async () => {
       await pendingInvalidation?.catch(() => undefined);
       await link.adapter.reset(reason);
-      await this.options.onLinkInvalidated?.(key, reason);
+      await this.options.onLinkInvalidated?.(link.key, reason);
     })();
-    this.invalidations.set(key, invalidation);
+    this.invalidations.set(lookupKey, invalidation);
 
     try {
       await invalidation;
     } finally {
-      if (this.invalidations.get(key) === invalidation) {
-        this.invalidations.delete(key);
+      if (this.invalidations.get(lookupKey) === invalidation) {
+        this.invalidations.delete(lookupKey);
       }
     }
   }
 
   async invalidateAllLinks(reason: string): Promise<void> {
-    const keys = new Set([
+    const lookupKeys = new Set([
       ...this.links.keys(),
       ...this.callQueues.keys(),
       ...this.invalidations.keys(),
     ]);
-    await Promise.all(Array.from(keys, key => this.invalidateLink(key, reason)));
+    await Promise.all(
+      Array.from(lookupKeys, lookupKey => this.invalidateLinkByLookupKey(lookupKey, reason))
+    );
   }
 
   async dispose(reason: string): Promise<void> {
@@ -169,21 +184,25 @@ export class ProtocolV2LinkManager<Key> {
     this.invalidations.clear();
   }
 
-  private getOrCreateLink(key: Key, createAdapter: () => ProtocolV2LinkAdapter): ProtocolV2Link {
-    const existing = this.links.get(key);
+  private getOrCreateLink(
+    originalKey: Key,
+    lookupKey: Key,
+    createAdapter: () => ProtocolV2LinkAdapter
+  ): ProtocolV2Link<Key> {
+    const existing = this.links.get(lookupKey);
     if (existing) return existing;
 
     const adapter = createAdapter();
-    const state: ProtocolV2Link['state'] = {};
+    const state: ProtocolV2Link<Key>['state'] = {};
     const assertLinkActive = () => {
       if (state.invalidatedReason) {
         throw new Error(state.invalidatedReason);
       }
     };
-    let sequenceCursor = this.sequences.get(key);
+    let sequenceCursor = this.sequences.get(lookupKey);
     if (!sequenceCursor) {
       sequenceCursor = new ProtocolV2SequenceCursor();
-      this.sequences.set(key, sequenceCursor);
+      this.sequences.set(lookupKey, sequenceCursor);
     }
     const session = new ProtocolV2Session({
       schemas: this.options.getSchemas(),
@@ -211,37 +230,45 @@ export class ProtocolV2LinkManager<Key> {
       logPrefix: adapter.logPrefix,
       createTimeoutError: adapter.createTimeoutError,
     });
-    const link = { adapter, session, state };
-    this.links.set(key, link);
+    const link: ProtocolV2Link<Key> = { key: originalKey, adapter, session, state };
+    this.links.set(lookupKey, link);
     return link;
   }
 
   private async executeCall(
-    key: Key,
+    originalKey: Key,
+    lookupKey: Key,
     createAdapter: () => ProtocolV2LinkAdapter,
     name: string,
     data: Record<string, unknown>,
     options?: TransportCallOptions
   ): Promise<MessageFromOneKey> {
     try {
-      return await this.getOrCreateLink(key, createAdapter).session.call(name, data, options);
+      return await this.getOrCreateLink(originalKey, lookupKey, createAdapter).session.call(
+        name,
+        data,
+        options
+      );
     } catch (error) {
       if (this.options.classifyError(error) === 'link-fatal') {
         const errorMessage = getErrorMessage(error) || 'unknown error';
-        await this.invalidateLink(key, `Protocol V2 link-fatal error: ${errorMessage}`);
+        await this.invalidateLinkByLookupKey(
+          lookupKey,
+          `Protocol V2 link-fatal error: ${errorMessage}`
+        );
       }
       throw error;
     }
   }
 
-  private clearSettledCallQueue(key: Key, queue: Promise<unknown>) {
-    if (this.callQueues.get(key) === queue) {
-      this.callQueues.delete(key);
+  private clearSettledCallQueue(lookupKey: Key, queue: Promise<unknown>) {
+    if (this.callQueues.get(lookupKey) === queue) {
+      this.callQueues.delete(lookupKey);
     }
   }
 
-  private createQueuedCallTimeoutError(key: Key, name: string, timeoutMs: number): Error {
-    const adapterTimeoutError = this.links.get(key)?.adapter.createTimeoutError;
+  private createQueuedCallTimeoutError(lookupKey: Key, name: string, timeoutMs: number): Error {
+    const adapterTimeoutError = this.links.get(lookupKey)?.adapter.createTimeoutError;
     return adapterTimeoutError
       ? adapterTimeoutError(name, timeoutMs)
       : new ProtocolV2LinkError(
@@ -250,11 +277,11 @@ export class ProtocolV2LinkManager<Key> {
         );
   }
 
-  private assertCallGeneration(key: Key, generation: number) {
-    const currentGeneration = this.generations.get(key) ?? 0;
+  private assertCallGeneration(lookupKey: Key, generation: number) {
+    const currentGeneration = this.generations.get(lookupKey) ?? 0;
     if (currentGeneration === generation) return;
 
-    const invalidation = this.invalidationReasons.get(key);
+    const invalidation = this.invalidationReasons.get(lookupKey);
     const reason =
       invalidation?.generation === currentGeneration
         ? invalidation.reason
