@@ -51,17 +51,21 @@ describe('getLogBlockLabel', () => {
     }
   );
 
-  it.each(['deviceUploadNft', 'deviceUploadWallpaper', 'uploadPortfolio', 'fileWrite', 'fileRead'])(
-    'skips large resource or binary payload logging for %s',
-    method => {
-      const request = { method, path: 'resource.bin', data: 'A'.repeat(1024) };
-      expect(getLogBlockLabel(request)).toBe(method);
-      expect(getSafeLogPayload(request, method)).toEqual({
-        method,
-        payload: '[REDACTED]',
-      });
-    }
-  );
+  it.each([
+    'deviceUploadNft',
+    'deviceUploadTheme',
+    'deviceUploadWallpaper',
+    'uploadPortfolio',
+    'fileWrite',
+    'fileRead',
+  ])('skips large resource or binary payload logging for %s', method => {
+    const request = { method, path: 'resource.bin', data: 'A'.repeat(1024) };
+    expect(getLogBlockLabel(request)).toBe(method);
+    expect(getSafeLogPayload(request, method)).toEqual({
+      method,
+      payload: '[REDACTED]',
+    });
+  });
 
   it.each([false, true])('redacts btcSignMessage logs with debug=%s', enabled => {
     const method = 'btcSignMessage';

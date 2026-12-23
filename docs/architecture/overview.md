@@ -170,7 +170,7 @@ flowchart TD
   Install -->|resource files only| Done
 ```
 
-Application mode only allows the host to access `vol1:/wallpapers`, `vol1:/portfolio`, and `vol1:/nft`; reading
+Application mode only allows the host to access `vol1:/wallpapers`, `vol1:/portfolio`, `vol1:/nft`, and `vol1:/theme`; reading
 `vol0:/bundles/**` returns `Path not allowed`. Therefore version checks in normal mode leave resource status as
 `unknown`; `FirmwareUpdateV4` first switches to Bootloader, then compares resource size and file-header hashes via `FilesystemPathInfoQuery` and
 `FilesystemFileRead`, and finally downloads and writes only resources that differ. If the device is already in

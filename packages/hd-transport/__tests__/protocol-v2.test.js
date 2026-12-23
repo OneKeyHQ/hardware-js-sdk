@@ -19,6 +19,7 @@ const {
   PROTOCOL_V2_DEFAULT_RESPONSE_TIMEOUT_MS,
   PROTOCOL_V2_FRAME_MAX_BYTES,
 } = require('../src/constants');
+const productionProtocolV2Schema = require('../messages-protocol-v2.json');
 
 test('keeps sensitive acknowledgements separate from high-throughput calls', () => {
   expect(isProtocolV2HighThroughputCall('PassphraseAck')).toBe(false);
@@ -238,7 +239,7 @@ const schemas = {
   protocolV1: protocolV1Messages,
   protocolV2: protocolV2Messages,
 };
-const productionProtocolV2Messages = parseConfigure(require('../messages-protocol-v2.json'));
+const productionProtocolV2Messages = parseConfigure(productionProtocolV2Schema);
 
 const legacyProtocolInfoMessage = parseConfigure({
   nested: {
@@ -325,6 +326,29 @@ describe('Protocol V2 framing and session', () => {
         supported_messages: [60200, 60201],
       },
     });
+  });
+
+  test('encodes and decodes DeviceSettings.theme_path in production Protocol V2 frames', () => {
+    expect(productionProtocolV2Schema.nested.DeviceSettings.fields.theme_path).toEqual({
+      id: 12,
+      type: 'string',
+    });
+
+    const productionSchemas = {
+      protocolV1: protocolV1Messages,
+      protocolV2: productionProtocolV2Messages,
+    };
+
+    for (const themePath of ['vol1:/theme/theme.okpkg', '']) {
+      const frame = ProtocolV2.encodeFrame(productionSchemas, 'DeviceSettingsSet', {
+        settings: {
+          theme_path: themePath,
+        },
+      });
+      const decoded = ProtocolV2.decodeFrame(productionSchemas, frame);
+      expect(decoded.type).toBe('DeviceSettingsSet');
+      expect(decoded.message.settings.theme_path).toBe(themePath);
+    }
   });
 
   test('encodes Solana v1 off-chain required signers as firmware field 6', () => {
@@ -520,6 +544,7 @@ describe('Protocol V2 framing and session', () => {
     };
     const fixedPaths = [
       'vol1:/wallpapers/wallpaper.okpkg',
+      'vol1:/theme/theme.okpkg',
       'vol0:/bootloader.bin',
       'vol0:/application_p1.bin',
       'vol0:/application_p2.bin',

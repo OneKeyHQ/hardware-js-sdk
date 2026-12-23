@@ -15,6 +15,7 @@ import { selectSearchDevice } from './deviceSelection';
 import { getCanonicalDeviceState, getCompatibleFeatures } from './deviceStateCommands';
 import { createSDK, disposeSDK } from './sdk';
 import { clearSessionFromKeychain, preloadSessionFromKeychain } from './session';
+import { buildUploadThemeParams, parsePositiveInt } from './themeCommand';
 
 import type {
   DeviceStateScope,
@@ -23,6 +24,7 @@ import type {
   Features,
   SearchDevice,
 } from '@onekeyfe/hd-core';
+import type { UploadThemeCliOptions } from './themeCommand';
 
 /** SearchDevice enriched with features fetched after discovery */
 type EnrichedSearchDevice = SearchDevice & { features?: Features };
@@ -105,74 +107,61 @@ program
   .action(opts =>
     runCommand({}, async ({ sdk, globalOpts, params }) => {
       const jpegBase64 = readFileSync(opts.jpeg).toString('base64');
-
-      let transferStartedAt: number | undefined;
-      let transferEndedAt: number | undefined;
-      let lastProgress = -1;
-      let lastPrintedProgress = -10;
-      let progressTotalBytes = 0;
-      let transferredBytes = 0;
-      const totalStartedAt = Date.now();
-      const onUiEvent = (message: unknown) => {
-        if (!message || typeof message !== 'object') return;
-        const event = message as {
-          type?: string;
-          payload?: {
-            progress?: number;
-            transferredBytes?: number;
-            totalBytes?: number;
-            rateBytesPerSecond?: number;
-          };
-        };
-        if (event.type !== UI_REQUEST.DEVICE_PROGRESS || !event.payload) return;
-        const progress = Number(event.payload.progress);
-        if (!Number.isFinite(progress)) return;
-        transferStartedAt ??= Date.now();
-        lastProgress = Math.max(lastProgress, progress);
-        const totalBytes = Number(event.payload.totalBytes);
-        if (Number.isFinite(totalBytes) && totalBytes > 0) progressTotalBytes = totalBytes;
-        const confirmedBytes = Number(event.payload.transferredBytes);
-        if (Number.isFinite(confirmedBytes) && confirmedBytes >= 0) {
-          transferredBytes = Math.max(transferredBytes, confirmedBytes);
-        }
-        const printableProgress = Math.floor(progress / 10) * 10;
-        if (printableProgress > lastPrintedProgress || progress >= 100) {
-          const rate = Number(event.payload.rateBytesPerSecond);
-          const rateText =
-            Number.isFinite(rate) && rate > 0 ? ` ${(rate / 1024).toFixed(2)} KiB/s` : '';
-          process.stderr.write(
-            `[onekey-hw] Wallpaper transfer: ${Math.round(progress)}%${rateText}\n`
-          );
-          lastPrintedProgress = progress >= 100 ? 100 : printableProgress;
-        }
-        if (progress >= 100) transferEndedAt ??= Date.now();
-      };
-
-      sdk.on(UI_EVENT, onUiEvent);
-      let result: any;
-      try {
-        result = await sdk.deviceUploadWallpaper(globalOpts.connectId, {
+      const output = await runAssetUploadWithProgress(sdk, 'Wallpaper transfer', () =>
+        sdk.deviceUploadWallpaper(globalOpts.connectId, {
           ...params,
           jpegBase64,
           fileName: opts.fileName,
           chunkSize: opts.chunkSize ? safeParseInt(opts.chunkSize, '--chunk-size') : undefined,
-        });
-      } finally {
-        sdk.off?.(UI_EVENT, onUiEvent);
-      }
+        })
+      );
+      outputResult(globalOpts, output);
+    })
+  );
 
-      const endedAt = transferEndedAt ?? Date.now();
-      const totalBytes = Number(result?.payload?.size) || progressTotalBytes;
-      outputResult(globalOpts, {
-        ...result,
-        metrics: buildWallpaperUploadMetrics({
-          totalBytes,
-          transferredBytes: result?.success ? totalBytes : transferredBytes,
-          startedAt: transferStartedAt ?? totalStartedAt,
-          endedAt,
-          lastProgress,
-        }),
+program
+  .command('upload-theme')
+  .description('Upload and activate a Pro2 custom homescreen theme')
+  .option('--id <id>', 'Optional theme identifier')
+  .option('--manifest <path>', 'Optional JSON manifest file containing theme metadata and colors')
+  .option(
+    '--portfolio-colors <colors>',
+    'Comma-separated list of 5 RGB888 colors (#RRGGBB or integer)'
+  )
+  .option('--portfolio-other-color <color>', 'Other-assets RGB888 color (#RRGGBB or integer)')
+  .option('--portfolio-gradient <boolean>', 'Enable portfolio radial gradient (true or false)')
+  .option(
+    '--hero-icon <slot=path>',
+    '255x255 hero icon JPEG mapping (repeatable: <slot>=<path>)',
+    (value: string, prev: string[] = []) => [...prev, value],
+    [] as string[]
+  )
+  .option('--chunk-size <bytes>', 'Transfer chunk size in bytes')
+  .option('--timeout <ms>', 'Operation timeout in milliseconds')
+  .action((opts: UploadThemeCliOptions) =>
+    runCommand({}, async ({ sdk, globalOpts, params }) => {
+      const themeParams = buildUploadThemeParams(opts);
+      const output = await runAssetUploadWithProgress(sdk, 'Theme transfer', () =>
+        sdk.deviceUploadTheme(globalOpts.connectId, {
+          ...params,
+          ...themeParams,
+        })
+      );
+      outputResult(globalOpts, output);
+    })
+  );
+
+program
+  .command('reset-theme')
+  .description('Reset a Pro2 custom homescreen theme to defaults')
+  .option('--timeout <ms>', 'Operation timeout in milliseconds')
+  .action((opts: { timeout?: string }) =>
+    runCommand({}, async ({ sdk, globalOpts, params }) => {
+      const result = await sdk.deviceResetTheme(globalOpts.connectId, {
+        ...params,
+        timeoutMs: opts.timeout ? parsePositiveInt(opts.timeout, '--timeout') : undefined,
       });
+      outputResult(globalOpts, result);
     })
   );
 
@@ -1312,6 +1301,74 @@ export function buildWallpaperUploadMetrics({
     transferKiBPerSecond:
       elapsedMs > 0 ? Number((transferredBytes / 1024 / (elapsedMs / 1000)).toFixed(2)) : null,
     lastProgress,
+  };
+}
+
+async function runAssetUploadWithProgress(
+  sdk: Awaited<ReturnType<typeof createSDK>>,
+  label: string,
+  runUpload: () => Promise<any>
+) {
+  let transferStartedAt: number | undefined;
+  let transferEndedAt: number | undefined;
+  let lastProgress = -1;
+  let lastPrintedProgress = -10;
+  let progressTotalBytes = 0;
+  let transferredBytes = 0;
+  const totalStartedAt = Date.now();
+
+  const onUiEvent = (message: unknown) => {
+    if (!message || typeof message !== 'object') return;
+    const event = message as {
+      type?: string;
+      payload?: {
+        progress?: number;
+        transferredBytes?: number;
+        totalBytes?: number;
+        rateBytesPerSecond?: number;
+      };
+    };
+    if (event.type !== UI_REQUEST.DEVICE_PROGRESS || !event.payload) return;
+    const progress = Number(event.payload.progress);
+    if (!Number.isFinite(progress)) return;
+    transferStartedAt ??= Date.now();
+    lastProgress = Math.max(lastProgress, progress);
+    const totalBytes = Number(event.payload.totalBytes);
+    if (Number.isFinite(totalBytes) && totalBytes > 0) progressTotalBytes = totalBytes;
+    const confirmedBytes = Number(event.payload.transferredBytes);
+    if (Number.isFinite(confirmedBytes) && confirmedBytes >= 0) {
+      transferredBytes = Math.max(transferredBytes, confirmedBytes);
+    }
+    const printableProgress = Math.floor(progress / 10) * 10;
+    if (printableProgress > lastPrintedProgress || progress >= 100) {
+      const rate = Number(event.payload.rateBytesPerSecond);
+      const rateText =
+        Number.isFinite(rate) && rate > 0 ? ` ${(rate / 1024).toFixed(2)} KiB/s` : '';
+      process.stderr.write(`[onekey-hw] ${label}: ${Math.round(progress)}%${rateText}\n`);
+      lastPrintedProgress = progress >= 100 ? 100 : printableProgress;
+    }
+    if (progress >= 100) transferEndedAt ??= Date.now();
+  };
+
+  sdk.on(UI_EVENT, onUiEvent);
+  let result: any;
+  try {
+    result = await runUpload();
+  } finally {
+    sdk.off?.(UI_EVENT, onUiEvent);
+  }
+
+  const endedAt = transferEndedAt ?? Date.now();
+  const totalBytes = Number(result?.payload?.size) || progressTotalBytes;
+  return {
+    ...result,
+    metrics: buildWallpaperUploadMetrics({
+      totalBytes,
+      transferredBytes: result?.success ? totalBytes : transferredBytes,
+      startedAt: transferStartedAt ?? totalStartedAt,
+      endedAt,
+      lastProgress,
+    }),
   };
 }
 

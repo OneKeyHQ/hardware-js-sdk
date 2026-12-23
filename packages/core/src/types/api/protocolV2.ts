@@ -7,6 +7,14 @@ import type {
   DeviceUploadWallpaperResponse,
 } from '../../api/protocol-v2/DeviceUploadWallpaper';
 import type {
+  DeviceUploadThemeParams,
+  DeviceUploadThemeResponse,
+} from '../../api/protocol-v2/DeviceUploadTheme';
+import type {
+  DeviceResetThemeParams,
+  DeviceResetThemeResponse,
+} from '../../api/protocol-v2/DeviceResetTheme';
+import type {
   DeviceUploadNftParams,
   DeviceUploadNftResponse,
 } from '../../api/protocol-v2/DeviceUploadNft';
@@ -18,6 +26,15 @@ export type {
   DeviceUploadWallpaperParams,
   DeviceUploadWallpaperResponse,
 } from '../../api/protocol-v2/DeviceUploadWallpaper';
+export type {
+  DeviceUploadThemeHeroIcons,
+  DeviceUploadThemeParams,
+  DeviceUploadThemeResponse,
+} from '../../api/protocol-v2/DeviceUploadTheme';
+export type {
+  DeviceResetThemeParams,
+  DeviceResetThemeResponse,
+} from '../../api/protocol-v2/DeviceResetTheme';
 export type {
   DeviceUploadNftParams,
   DeviceUploadNftResponse,
@@ -61,6 +78,16 @@ export declare function deviceUploadWallpaper(
   connectId: string,
   params: CommonParams & DeviceUploadWallpaperParams
 ): Response<DeviceUploadWallpaperResponse>;
+
+export declare function deviceUploadTheme(
+  connectId: string,
+  params: CommonParams & DeviceUploadThemeParams
+): Response<DeviceUploadThemeResponse>;
+
+export declare function deviceResetTheme(
+  connectId: string,
+  params?: CommonParams & DeviceResetThemeParams
+): Response<DeviceResetThemeResponse>;
 
 export declare function deviceUploadNft(
   connectId: string,

@@ -614,4 +614,42 @@ describe('getDeviceState', () => {
     expect(device.state?.status.mode).toBe('bootloader');
     expect(device.state?.identity.deviceId).toBeNull();
   });
+
+  it('projects themePath from DeviceSettingsGet into device state and features', async () => {
+    const typedCall = jest.fn((requestType: string) => {
+      if (requestType === 'ProtocolInfoRequest') {
+        return Promise.resolve({ message: protocolV2ApplicationInfo });
+      }
+      if (requestType === 'DeviceSettingsGet') {
+        return Promise.resolve({ message: { theme_path: 'vol1:/theme/theme.json' } });
+      }
+      if (requestType === 'DeviceStatusGet') {
+        return Promise.resolve({ message: {} });
+      }
+      return Promise.reject(new Error(`Unexpected request: ${requestType}`));
+    });
+    const device = createV2Device(typedCall);
+    device.updateState(
+      {
+        protocol: 'V2',
+        status: { mode: 'normal' },
+        raw: { protocolV2ProtocolInfo: protocolV2ApplicationInfo },
+      },
+      'initialize'
+    );
+
+    const state = await device.getDeviceState({ refreshSections: ['settings'] });
+    expect(state.settings.themePath).toBe('vol1:/theme/theme.json');
+    expect(device.features?.themePath).toBe('vol1:/theme/theme.json');
+
+    typedCall.mockImplementation((requestType: string) => {
+      if (requestType === 'DeviceSettingsGet') {
+        return Promise.resolve({ message: { theme_path: '' } });
+      }
+      return Promise.reject(new Error(`Unexpected request: ${requestType}`));
+    });
+    const resetState = await device.getDeviceState({ refreshSections: ['settings'] });
+    expect(resetState.settings.themePath).toBe('');
+    expect(device.features?.themePath).toBe('');
+  });
 });

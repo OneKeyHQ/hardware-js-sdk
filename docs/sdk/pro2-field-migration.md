@@ -234,6 +234,7 @@ DeviceSettingsPageShow open a settings page that must be confirmed on the device
 | Connection | `bt_enable` | Whether Bluetooth is enabled |
 | Localization | `language` | Full BCP-47 language identifier |
 | Appearance | `wallpaper_path` | On-device wallpaper file path |
+| Appearance | `theme_path` | Active custom homescreen theme path (`vol1:/theme/theme.json`, `vol1:/theme`, or `""`) |
 | Appearance | `brightness` | Screen brightness |
 | Appearance | `animation_enable` | Whether animation is enabled |
 | Wake and feedback | `tap_to_wake` | Tap to wake |

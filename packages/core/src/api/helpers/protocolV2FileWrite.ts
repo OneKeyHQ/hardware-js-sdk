@@ -148,7 +148,7 @@ function shouldPipelineAssetFileWrite(options: ProtocolV2FileWriteOptions) {
     (options.offset ?? 0) !== 0 ||
     (options.paceMs ?? 0) > 0 ||
     options.writeWithResponse === true ||
-    !/^vol1:\/(?:wallpapers\/wallpaper\.okpkg|nft\/nft-[0-9a-f]{8}-[1-9][0-9]*\.okpkg|portfolio\/portfolio\.okpkg\.pending)$/.test(
+    !/^vol1:\/(?:wallpapers\/wallpaper\.okpkg|theme\/theme\.okpkg|nft\/nft-[0-9a-f]{8}-[1-9][0-9]*\.okpkg|portfolio\/portfolio\.okpkg\.pending)$/.test(
       options.path
     )
   ) {

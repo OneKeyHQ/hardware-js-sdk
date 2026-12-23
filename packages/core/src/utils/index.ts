@@ -60,9 +60,42 @@ export {
   getHomeScreenDefaultList,
   getHomeScreenSize,
   getNftSize,
+  getThemeIconSize,
 } from './homescreen';
 export { encodePro2Wallpaper, PRO2_WALLPAPER_HEIGHT, PRO2_WALLPAPER_WIDTH } from './pro2Wallpaper';
 export type { Pro2WallpaperColorFormat } from './pro2Wallpaper';
+export {
+  PRO2_THEME_BLE_CHUNK_SIZE,
+  PRO2_THEME_DIRECTORY,
+  PRO2_THEME_HERO_ICON_FILE_SIZE,
+  PRO2_THEME_HERO_ICON_FILES,
+  PRO2_THEME_HERO_ICON_HEIGHT,
+  PRO2_THEME_HERO_ICON_RADIUS,
+  PRO2_THEME_HERO_ICON_SIZE,
+  PRO2_THEME_HERO_ICON_STRIDE,
+  PRO2_THEME_HERO_ICON_WIDTH,
+  PRO2_THEME_MANIFEST_MAX_SIZE,
+  PRO2_THEME_MANIFEST_NAME,
+  PRO2_THEME_MANIFEST_PATH,
+  PRO2_THEME_PACKAGE_NAME,
+  PRO2_THEME_PACKAGE_PATH,
+  PRO2_THEME_PORTFOLIO_COLOR_COUNT,
+  PRO2_THEME_RGB888_MAX,
+  PRO2_THEME_SCHEMA_VERSION,
+  buildPro2ThemeManifest,
+  buildPro2ThemePackageFromEncodedIcons,
+  encodePro2ThemeHeroIcon,
+  parsePro2ThemeColor,
+} from './pro2Theme';
+export type {
+  Pro2ThemeColorInput,
+  Pro2ThemeHeroIconKey,
+  Pro2ThemeHeroIconsEncodedInput,
+  Pro2ThemeManifest,
+  Pro2ThemeManifestInput,
+  Pro2ThemePackageFromEncodedIconsInput,
+  Pro2ThemePortfolioColors,
+} from './pro2Theme';
 
 export const wait = (ms: number) =>
   new Promise(resolve => {

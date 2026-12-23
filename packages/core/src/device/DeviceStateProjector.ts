@@ -119,6 +119,7 @@ export const projectFeatures = (state: StoredDeviceState): Features => {
     displayRotation: snapshot.settings.displayRotation,
     experimentalFeatures: snapshot.settings.experimentalFeatures,
     wallpaperPath: snapshot.settings.wallpaperPath,
+    themePath: snapshot.settings.themePath,
     brightness: snapshot.settings.brightness,
     animationEnabled: snapshot.settings.animationEnabled,
     tapToWake: snapshot.settings.tapToWake,
