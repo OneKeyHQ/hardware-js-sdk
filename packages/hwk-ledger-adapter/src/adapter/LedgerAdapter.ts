@@ -11,6 +11,7 @@ import {
   UI_REQUEST,
   UI_REQUEST_PREEMPTED_TAG,
   UiRequestRegistry,
+  abortWithReason,
   canReplayHardwareMethodAfterTransportFailure,
   createHwkError,
   deriveDeviceFingerprint,
@@ -77,9 +78,9 @@ import type {
   EvmSignTypedDataParams,
   EvmSignature,
   EvmSignedTx,
+  HardwareConnectionTransport,
   HardwareEvent,
   HardwareEventMap,
-  HardwareConnectionTransport,
   HardwareTransportPolicy,
   HwkError,
   ICommonCallParams,
@@ -418,7 +419,9 @@ export class LedgerAdapter implements IHardwareWallet {
     const cleanup: Promise<void>[] = [];
     if (this._activeConnectionType === transport) {
       this._activeConnectionType = undefined;
-      this._doConnectAbortController?.abort(reason);
+      if (this._doConnectAbortController) {
+        abortWithReason(this._doConnectAbortController, reason);
+      }
       if (this._connectingConnectId) {
         const connectId = this._connectingConnectId;
         cancelConnection(connectId);
@@ -1770,8 +1773,8 @@ export class LedgerAdapter implements IHardwareWallet {
         for (const sid of this._sessions.values()) void this.connector.cancel(sid);
       }
     }
-    if (this._connectingPromise && ownsPendingConnect) {
-      this._doConnectAbortController?.abort(userAbortReason);
+    if (this._connectingPromise && ownsPendingConnect && this._doConnectAbortController) {
+      abortWithReason(this._doConnectAbortController, userAbortReason);
     }
     if (connectingConnectId && ownsPendingConnect) void this.connector.cancel(connectingConnectId);
   }

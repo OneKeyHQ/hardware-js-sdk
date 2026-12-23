@@ -8,6 +8,18 @@
  * can look, decide, and submit in one turn without racing an in-flight enqueue.
  */
 
+export function abortWithReason(controller: AbortController, reason?: unknown): void {
+  const { signal } = controller;
+  if (signal.aborted) return;
+  if (reason !== undefined && !('reason' in signal)) {
+    Object.defineProperty(signal, 'reason', { value: reason, configurable: true });
+  }
+  controller.abort(reason);
+  if (reason !== undefined && (signal as { reason?: unknown }).reason === undefined) {
+    Object.defineProperty(signal, 'reason', { value: reason, configurable: true });
+  }
+}
+
 export interface JobOptions {
   label?: string;
   rejectIfBusy?: boolean;
@@ -127,7 +139,7 @@ export class DeviceJobQueue {
   cancelActive(deviceId?: string, reason?: Error): boolean {
     if (!this._active) return false;
     if (deviceId && this._active.deviceId !== deviceId) return false;
-    this._active.abortController.abort(reason ?? new Error('Cancelled'));
+    abortWithReason(this._active.abortController, reason ?? new Error('Cancelled'));
     return true;
   }
 
@@ -143,7 +155,7 @@ export class DeviceJobQueue {
       for (const map of targets) {
         for (const target of map.values()) {
           if (target.deviceId !== deviceId) continue;
-          target.abortController.abort(cancelReason);
+          abortWithReason(target.abortController, cancelReason);
           cancelled = true;
         }
       }
@@ -176,10 +188,10 @@ export class DeviceJobQueue {
       }
     }
     if (this._active) {
-      this._active.abortController.abort(cancelReason);
+      abortWithReason(this._active.abortController, cancelReason);
     }
     for (const scope of this._cancelScopes.values()) {
-      scope.abortController.abort(cancelReason);
+      abortWithReason(scope.abortController, cancelReason);
     }
   }
 }

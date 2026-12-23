@@ -1,5 +1,10 @@
 import { Buffer } from 'buffer';
-import { HardwareErrorCode, createHwkError, isHardwareErrorCode } from '@onekeyfe/hwk-adapter-core';
+import {
+  HardwareErrorCode,
+  abortWithReason,
+  createHwkError,
+  isHardwareErrorCode,
+} from '@onekeyfe/hwk-adapter-core';
 import {
   TrezorConnectorBase,
   type TrezorConnectorBaseOptions,
@@ -146,8 +151,14 @@ export class TrezorRnBleConnector extends TrezorConnectorBase {
     const readDuringInit = async (attemptSignal?: AbortSignal): Promise<Uint8Array> => {
       const timeoutMs = receivedFrame ? INIT_INTERACTION_READ_TIMEOUT_MS : INITIAL_READ_TIMEOUT_MS;
       const controller = connectSignal && attemptSignal ? new AbortController() : undefined;
-      const forward = () =>
-        controller?.abort(connectSignal?.aborted ? connectSignal.reason : attemptSignal?.reason);
+      const forward = () => {
+        if (controller) {
+          abortWithReason(
+            controller,
+            connectSignal?.aborted ? connectSignal.reason : attemptSignal?.reason
+          );
+        }
+      };
       if (controller) {
         if (connectSignal!.aborted || attemptSignal!.aborted) forward();
         else {

@@ -3276,7 +3276,7 @@ export class TrezorAdapter implements IHardwareWallet {
   }
 
   private _errorToFailure(error: unknown) {
-    const typed = error as {
+    const typed = (error ?? {}) as {
       code?: unknown;
       message?: string;
       recovery?: unknown;

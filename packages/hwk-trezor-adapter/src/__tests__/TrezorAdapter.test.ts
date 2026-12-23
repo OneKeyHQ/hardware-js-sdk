@@ -2411,6 +2411,80 @@ describe('TrezorAdapter', () => {
     }
   });
 
+  it('preserves abort reason on RN 0.73.7 AbortController (no signal.reason) for signing disconnect and cancel', async () => {
+    const OriginalAbortController = globalThis.AbortController;
+    // Mirror RN 0.73.7 abort-controller@3.0.0: abort() takes 0 args and signal lacks `reason`.
+    globalThis.AbortController = class Rn073AbortController {
+      readonly signal: AbortSignal;
+
+      private readonly listeners = new Set<() => void>();
+
+      constructor() {
+        const { listeners } = this;
+        this.signal = {
+          aborted: false,
+          addEventListener(_type: string, fn: () => void) {
+            listeners.add(fn);
+          },
+          removeEventListener(_type: string, fn: () => void) {
+            listeners.delete(fn);
+          },
+        } as unknown as AbortSignal;
+      }
+
+      abort(): void {
+        if (this.signal.aborted) return;
+        (this.signal as { aborted: boolean }).aborted = true;
+        for (const fn of [...this.listeners]) fn();
+        this.listeners.clear();
+      }
+    } as unknown as typeof AbortController;
+
+    const { connector, adapter } = setup();
+    try {
+      // 1. Signing disconnect preserves ambiguous outcome warning (operationMayHaveCompleted).
+      const operationId = await connectOperation(adapter);
+      const pendingSign = deferNext<unknown>();
+      (connector.call as CallMock)
+        .mockResolvedValueOnce({ protocol: 'thp', thpSessionId: 's1' })
+        .mockImplementationOnce(pendingSign.next);
+      const signing = adapter.evmSignMessage(operationId, 'safe-7', {
+        path: EVM_PATH,
+        message: 'hi',
+        operationId,
+        useEmptyPassphrase: true,
+      });
+      await pendingSign.started;
+      const disconnecting = adapter.disconnectTransport('ble');
+      await expect(signing).resolves.toMatchObject({
+        success: false,
+        payload: {
+          code: HardwareErrorCode.OperationEnded,
+          recovery: { scope: 'unknown' },
+          params: { operationId, reason: 'disconnect', operationMayHaveCompleted: true },
+        },
+      });
+      pendingSign.resolve({ signature: 'late' });
+      await disconnecting;
+
+      // 2. adapter.cancel() preserves UserAborted instead of UnknownError/TypeError.
+      const pendingCall = deferNext<unknown>();
+      (connector.call as CallMock).mockImplementationOnce(pendingCall.next);
+      const op2 = await connectOperation(adapter);
+      const calling = adapter.getFeatures(op2, { refresh: true });
+      await pendingCall.started;
+      adapter.cancel(op2);
+      await expect(calling).resolves.toMatchObject({
+        success: false,
+        payload: { code: HardwareErrorCode.UserAborted },
+      });
+      pendingCall.resolve({});
+    } finally {
+      globalThis.AbortController = OriginalAbortController;
+      await adapter.dispose();
+    }
+  });
+
   it('cancels a direct BLE-only connection without requiring discovery first', async () => {
     const { connector, adapter } = setup();
     const handshake = deferNext<Awaited<ReturnType<IConnector['connect']>>>();

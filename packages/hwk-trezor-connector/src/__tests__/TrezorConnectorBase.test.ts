@@ -4100,6 +4100,8 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
 
     onCall?: (thp: TrezorThpSessionOptions, transport: TrezorByteTransport) => Promise<unknown>;
 
+    isThp = false;
+
     private readonly initFactory: (
       connectId: string,
       thp: TrezorThpSessionOptions
@@ -4117,6 +4119,7 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
         connectionType: 'ble',
         deviceSessionFactory: ({ transport, thp }) =>
           ({
+            isThp: this.isThp,
             initialize: () => this.initFactory(this.transportIds.get(transport) ?? '', thp!),
             call: () =>
               this.onCall?.(thp!, transport) ??
@@ -4333,5 +4336,65 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
       success: false,
       error: { code: HardwareErrorCode.DeviceDisconnected },
     });
+  });
+
+  test('mid-exchange THP cancel retires the channel, emits disconnect, and serializes reconnect while pre-I/O cancel preserves it', async () => {
+    const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.isThp = true;
+    const disconnects: string[] = [];
+    connector.on('device-disconnect', e => disconnects.push(e.connectId));
+    await connector.connect('ble-1');
+
+    // 1. Pre-I/O cancel during host passphrase prompt keeps the THP session intact.
+    connector.onCall = async thp => {
+      await thp.onPassphraseRequest?.({});
+      return { type: 'Features', message: trezorFeatures() };
+    };
+    const promptCall = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    await connector.cancel('ble-1');
+    await expect(promptCall).resolves.toMatchObject({ success: false });
+    expect(disconnects).toEqual([]);
+    expect(connector.closes).toEqual([]);
+
+    // 2. Mid-exchange cancel after THP wire I/O retires synchronously, emits disconnect, and delays reconnect until close finishes.
+    const order: string[] = [];
+    let finishClose!: () => void;
+    connector.onClose = () =>
+      new Promise<void>(resolve => {
+        order.push('close-start');
+        finishClose = () => {
+          order.push('close-end');
+          resolve();
+        };
+      });
+    connector.onCreateTransport = () => {
+      order.push('reconnect-transport');
+    };
+    connector.onRead = sig =>
+      new Promise((_, reject) => {
+        sig?.addEventListener('abort', () => reject(sig.reason), { once: true });
+      });
+    connector.onCall = async (_thp, t) => {
+      await t.write(Buffer.of(1));
+      await t.read();
+      return { type: 'Features', message: trezorFeatures() };
+    };
+
+    const inFlight = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    const cancelling = connector.cancel('ble-1');
+    expect(disconnects).toEqual(['ble-1']);
+    await expect(inFlight).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.UserAborted },
+    });
+
+    const reconnecting = connector.connect('ble-1');
+    await tick();
+    expect(order).toEqual(['close-start']);
+    finishClose();
+    await Promise.all([cancelling, reconnecting]);
+    expect(order).toEqual(['close-start', 'close-end', 'reconnect-transport']);
   });
 });

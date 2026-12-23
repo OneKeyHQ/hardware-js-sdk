@@ -809,4 +809,38 @@ describe('TrezorWebUsbConnector', () => {
       message: 'Selected device is not a supported Trezor device.',
     });
   });
+
+  test('mid-exchange THP cancel closes WebUSB handle directly with abortTransfers=true', async () => {
+    const device = new FakeUSBDevice({ serialNumber: 'SAFE7-THP', productName: 'Trezor Safe 7' });
+    const usb = new FakeUSB([device]);
+    const connector = new TrezorWebUsbConnector({
+      transportOptions: { usb: usb as unknown as USB },
+      deviceSessionFactory: ({ transport }) =>
+        ({
+          isThp: true,
+          initialize: async () => ({ vendor: 'trezor.io', device_id: 'SAFE7-THP', model: 'T3W1' }),
+          call: async () => {
+            await transport.write(Buffer.alloc(64));
+            await transport.read();
+            return { type: 'Features', message: {} };
+          },
+        } as never),
+    });
+    const disconnects: string[] = [];
+    connector.on('device-disconnect', e => disconnects.push(e.connectId));
+    await connector.connect('SAFE7-THP');
+
+    device.transferIn.mockImplementationOnce(() => new Promise(() => undefined));
+    const pending = connector.call('SAFE7-THP', 'getFeatures', { refresh: true });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await connector.cancel('SAFE7-THP');
+
+    await expect(pending).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.UserAborted },
+    });
+    expect(disconnects).toEqual(['SAFE7-THP']);
+    expect(device.close).toHaveBeenCalledTimes(1);
+    expect(device.releaseInterface).not.toHaveBeenCalled();
+  });
 });

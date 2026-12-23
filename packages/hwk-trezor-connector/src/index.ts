@@ -6,6 +6,7 @@ import {
   UI_REQUEST_CANCELLED_TAG,
   UI_RESPONSE,
   UiRequestRegistry,
+  abortWithReason,
   assertTrezorDeviceIdentity,
   createHwkError,
   isKnownNonTargetHardwareVendor,
@@ -15,6 +16,7 @@ import {
   type TrezorByteTransport,
   type TrezorDebugLogLevel,
   TrezorDeviceSession,
+  TrezorFailureError,
   type TrezorPassphraseMode,
   type TrezorThpCredentials,
   type TrezorThpSessionOptions,
@@ -98,6 +100,7 @@ type TrezorSession = {
   unsubscribeDisconnect?: () => void;
   cancelUi?: (reason?: Error) => void;
   abortController: AbortController;
+  thpExchangeActive?: boolean;
 };
 
 const disconnectError = (message: string): Error =>
@@ -322,6 +325,8 @@ export abstract class TrezorConnectorBase implements IConnector {
 
   private readonly sessions = new Map<string, TrezorSession>();
 
+  private readonly closingTransports = new Map<string, Promise<void>>();
+
   private readonly pendingBleConnects = new Set<{
     connectId: string;
     cancelUi: (reason?: Error) => void;
@@ -424,6 +429,11 @@ export abstract class TrezorConnectorBase implements IConnector {
     try {
       this.log('info', 'connector.connect.transport.start', { connectId: device.connectId });
       assertCurrent();
+      const pendingClose = this.closingTransports.get(device.connectId);
+      if (pendingClose) {
+        await pendingClose;
+        assertCurrent();
+      }
       transport = await this.createByteTransport(device, signal);
       this.log('info', 'connector.connect.transport.done', { connectId: device.connectId });
     } catch (error) {
@@ -472,12 +482,16 @@ export abstract class TrezorConnectorBase implements IConnector {
       }
       const rawRead = transport.read.bind(transport);
       const rawWrite = transport.write.bind(transport);
-      transport.read = readSignal =>
-        withSessionSignal(sessionRef.current?.abortController.signal, readSignal, rawRead);
-      transport.write = (chunk, writeSignal) =>
-        withSessionSignal(sessionRef.current?.abortController.signal, writeSignal, s =>
+      transport.read = readSignal => {
+        if (sessionRef.current?.deviceSession.isThp) sessionRef.current.thpExchangeActive = true;
+        return withSessionSignal(sessionRef.current?.abortController.signal, readSignal, rawRead);
+      };
+      transport.write = (chunk, writeSignal) => {
+        if (sessionRef.current?.deviceSession.isThp) sessionRef.current.thpExchangeActive = true;
+        return withSessionSignal(sessionRef.current?.abortController.signal, writeSignal, s =>
           rawWrite(chunk, s)
         );
+      };
       deviceSession = this.deviceSessionFactory({
         transport,
         connectionType: this.connectionType,
@@ -601,6 +615,16 @@ export abstract class TrezorConnectorBase implements IConnector {
     abortWithReason(session.abortController, reason);
   }
 
+  private closeTransport(session: TrezorSession): Promise<void> {
+    const closing = Promise.resolve(session.transport.close?.()).catch(() => undefined);
+    this.closingTransports.set(session.sessionId, closing);
+    return closing.finally(() => {
+      if (this.closingTransports.get(session.sessionId) === closing) {
+        this.closingTransports.delete(session.sessionId);
+      }
+    });
+  }
+
   private async closeSession(session: TrezorSession): Promise<void> {
     this.retireSession(
       session,
@@ -630,6 +654,7 @@ export abstract class TrezorConnectorBase implements IConnector {
     const callSession = this.sessions.get(sessionId);
     try {
       const payload = await this.dispatchCall(sessionId, method, params);
+      if (callSession) callSession.thpExchangeActive = false;
       const session = this.sessions.get(sessionId);
       if (session && method !== '__readFeatures' && method !== '__acceptFeatures') {
         this.emitSupportFeatures(session);
@@ -645,6 +670,9 @@ export abstract class TrezorConnectorBase implements IConnector {
       });
       return { success: true, payload };
     } catch (error) {
+      if (callSession && error instanceof TrezorFailureError) {
+        callSession.thpExchangeActive = false;
+      }
       this.log('warn', 'connector.call.error', {
         sessionId,
         method,
@@ -929,13 +957,20 @@ export abstract class TrezorConnectorBase implements IConnector {
     }
     const session = this.sessions.get(sessionId);
     if (!session) return;
+    const cancelError = createHwkError({
+      code: HardwareErrorCode.UserAborted,
+      message: 'Trezor operation cancelled',
+    });
+    if (session.thpExchangeActive) {
+      this.retireSession(session, cancelError);
+      this.emit('device-disconnect', { connectId: session.device.connectId });
+      await this.closeTransport(session);
+      return;
+    }
     session.cancelUi?.();
     const prev = session.abortController;
     session.abortController = new AbortController();
-    abortWithReason(
-      prev,
-      createHwkError({ code: HardwareErrorCode.UserAborted, message: 'Trezor operation cancelled' })
-    );
+    abortWithReason(prev, cancelError);
   }
 
   uiResponse(_response: Parameters<IConnector['uiResponse']>[0]): void {
@@ -967,7 +1002,7 @@ export abstract class TrezorConnectorBase implements IConnector {
     this.pendingBleConnects.clear();
     for (const session of [...this.sessions.values()]) {
       this.retireSession(session, resetError);
-      void session.transport.close?.().catch(() => undefined);
+      void this.closeTransport(session);
     }
     this.sessions.clear();
     this.devices.clear();
@@ -1248,13 +1283,6 @@ function errorToLog(error: unknown) {
     };
   }
   return String(error);
-}
-
-function abortWithReason(controller: AbortController, reason: unknown): void {
-  if (reason !== undefined && !('reason' in controller.signal)) {
-    Object.defineProperty(controller.signal, 'reason', { value: reason, configurable: true });
-  }
-  controller.abort(reason);
 }
 
 async function withSessionSignal<T>(

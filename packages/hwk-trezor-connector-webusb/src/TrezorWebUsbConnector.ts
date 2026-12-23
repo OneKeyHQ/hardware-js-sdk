@@ -156,6 +156,7 @@ export class TrezorWebUsbConnector extends TrezorConnectorBase {
       usbDevice.productName?.trim().toLowerCase() === 'trezor safe 7';
     let initializing = true;
     let receivedFrame = false;
+    let transferAborted = false;
     let timeoutError: Error | undefined;
 
     const transfer = async <T>(
@@ -163,7 +164,18 @@ export class TrezorWebUsbConnector extends TrezorConnectorBase {
       attemptSignal: AbortSignal | undefined,
       direction: 'read' | 'write'
     ): Promise<T> => {
-      if (!initializing) return run(attemptSignal);
+      if (!initializing) {
+        if (attemptSignal?.aborted) transferAborted = true;
+        const markAborted = () => {
+          transferAborted = true;
+        };
+        attemptSignal?.addEventListener('abort', markAborted, { once: true });
+        try {
+          return await run(attemptSignal);
+        } finally {
+          attemptSignal?.removeEventListener('abort', markAborted);
+        }
+      }
 
       const controller = new AbortController();
       const abort = () =>
@@ -235,7 +247,7 @@ export class TrezorWebUsbConnector extends TrezorConnectorBase {
       },
       close: () =>
         transport.disconnect(connectId, {
-          abortTransfers: timeoutError !== undefined || connectSignal?.aborted,
+          abortTransfers: timeoutError !== undefined || connectSignal?.aborted || transferAborted,
         }),
       onDisconnect: handler => transport.onDisconnect(connectId, handler),
     };
