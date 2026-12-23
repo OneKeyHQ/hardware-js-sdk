@@ -3861,6 +3861,29 @@ describe('TrezorAdapter', () => {
     }
   });
 
+  it('cancels cold connectDevice BLE pairing on disconnectTransport("ble")', async () => {
+    const { sdk, usb, ble } = combinedSetup();
+    const notFound = Object.assign(new Error('no usb'), { code: HardwareErrorCode.DeviceNotFound });
+    (usb.connect as ConnectMock).mockRejectedValueOnce(notFound);
+    const blePending = deferNext<Awaited<ReturnType<IConnector['connect']>>>();
+    (ble.connect as ConnectMock).mockImplementationOnce(blePending.next);
+    const connecting = sdk.connectDevice('ble-cold');
+    await blePending.started;
+    try {
+      await sdk.disconnectTransport('ble');
+      expect(ble.cancel).toHaveBeenCalledWith('ble-cold');
+      blePending.reject(
+        Object.assign(new Error('cancelled'), { code: HardwareErrorCode.BlePairingCancelled })
+      );
+      await expect(connecting).resolves.toMatchObject({
+        success: false,
+        payload: { code: HardwareErrorCode.UserAborted },
+      });
+    } finally {
+      await sdk.dispose();
+    }
+  });
+
   it('rechecks a rejected USB locator only after a new attachment during BLE selection', async () => {
     const flush = () => new Promise<void>(resolve => setImmediate(resolve));
     timerJest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });

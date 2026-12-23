@@ -21,6 +21,8 @@ export interface TrezorElectronBleTransportOptions {
   logger?: TrezorDebugLogger;
 }
 
+const DEFAULT_WRITE_TIMEOUT_MS = 10_000;
+
 const disconnectError = (message: string): Error =>
   Object.assign(new Error(message), { code: HardwareErrorCode.DeviceDisconnected });
 
@@ -211,10 +213,39 @@ export class TrezorElectronBleTransport {
     if (!this._connected.has(connectId)) await this._bridge.disconnect(connectId);
   }
 
-  async write(connectId: string, data: Uint8Array): Promise<void> {
+  async write(
+    connectId: string,
+    data: Uint8Array,
+    signal?: AbortSignal,
+    timeoutMs = DEFAULT_WRITE_TIMEOUT_MS
+  ): Promise<void> {
     if (!this._connected.has(connectId)) throw notConnectedError(connectId);
-    const hex = Buffer.from(data).toString('hex');
-    await this._bridge.write(connectId, hex);
+    if (signal?.aborted) throw abortError(signal);
+    const writePromise = this._bridge.write(connectId, Buffer.from(data).toString('hex'));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => stop(abortError(signal!));
+    let stop!: (error: Error) => void;
+    const raced = new Promise<never>((_, reject) => {
+      stop = error => {
+        void writePromise.catch(() => undefined);
+        reject(error);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        const timeoutErr = createHwkError({
+          code: HardwareErrorCode.OperationTimeout,
+          message: `Trezor Electron BLE write timed out after ${timeoutMs}ms`,
+          origin: 'transport',
+        });
+        timer = setTimeout(() => stop(timeoutErr), timeoutMs);
+      }
+    });
+    try {
+      await Promise.race([writePromise, raced]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   async read(connectId: string, signal?: AbortSignal): Promise<Uint8Array> {
@@ -267,6 +298,7 @@ export class TrezorElectronBleTransport {
 
   /** Tear down global listeners — called by the connector's `reset()`. */
   reset(): void {
+    const activeIds = new Set([...this._connecting.keys(), ...this._connected]);
     this._disposeNotificationListener?.();
     this._disposeDisconnectListener?.();
     this._disposeNotificationListener = undefined;
@@ -279,6 +311,9 @@ export class TrezorElectronBleTransport {
     this._connected.clear();
     this._readQueues.clear();
     this._pendingReads.clear();
+    for (const id of activeIds) {
+      void this._bridge.cancelPairing?.({ vendor: TREZOR_BLE_VENDOR, id })?.catch(() => undefined);
+    }
   }
 
   private _wireGlobalListeners(): void {

@@ -210,6 +210,8 @@ export interface ConnectorConnectOptions {
   signal?: AbortSignal;
   /** Called once initialization can be cancelled. The predicate covers any subsequent setup. */
   onAbortableConnect?: (isAbortable?: () => boolean) => void;
+  /** Called when a combined connector selects a child transport for an explicit connect. */
+  onTransportSelected?: (transport: ConnectionType) => void;
 }
 
 const TREZOR_IDENTITY_MISMATCH = 'TrezorDeviceIdentityMismatch';
@@ -556,6 +558,17 @@ function combinedDeviceNotFoundError(message: string): Error {
   });
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw (
+    signal.reason ??
+    createHwkError({
+      code: HardwareErrorCode.UserAborted,
+      message: 'User aborted operation',
+    })
+  );
+}
+
 function combinedSessionNotFoundError(message: string): Error {
   return createHwkError({
     code: HardwareErrorCode.DeviceDisconnected,
@@ -733,9 +746,12 @@ export function createCombinedConnector(connectors: IConnector[]): IConnector {
     deviceId?: string,
     options?: ConnectorConnectOptions
   ) => {
-    options?.signal?.throwIfAborted();
-    if (child.connectSupportsAbortSignal && options?.signal)
-      return child.connect(deviceId, options);
+    throwIfAborted(options?.signal);
+    options?.onTransportSelected?.(child.connectionType);
+    if (child.connectSupportsAbortSignal && options?.signal) {
+      const { onTransportSelected: _ignored, ...forward } = options;
+      return child.connect(deviceId, forward);
+    }
     return options?.trezorExpectedDeviceId
       ? child.connect(deviceId, { trezorExpectedDeviceId: options.trezorExpectedDeviceId })
       : child.connect(deviceId);
@@ -785,7 +801,7 @@ export function createCombinedConnector(connectors: IConnector[]): IConnector {
     searchDevices: options => searchDevices(options),
 
     connect: async (deviceId, options) => {
-      options?.signal?.throwIfAborted();
+      throwIfAborted(options?.signal);
       let owner: IConnector;
       let session: ConnectorSession;
       if (deviceId) {

@@ -22,7 +22,12 @@ export interface TrezorBleTransport {
   scan(): Promise<TrezorBleDescriptor[]>;
   connect(connectId: string, signal?: AbortSignal): Promise<TrezorConnectedDevice>;
   disconnect(connectId: string): Promise<void>;
-  write?(connectId: string, data: Uint8Array): Promise<void>;
+  write?(
+    connectId: string,
+    data: Uint8Array,
+    signal?: AbortSignal,
+    timeoutMs?: number
+  ): Promise<void>;
   read?(connectId: string, timeoutMs?: number, signal?: AbortSignal): Promise<Uint8Array>;
   exchange?(connectId: string, data: Uint8Array, timeoutMs?: number): Promise<Uint8Array>;
   onDisconnect?(connectId: string, handler: () => void): () => void;

@@ -45,6 +45,8 @@ export interface TrezorElectronBleConnectorOptions {
 
 const INITIAL_READ_TIMEOUT_MS = 5_000;
 const INIT_INTERACTION_TIMEOUT_MS = 120_000;
+const INIT_WRITE_TIMEOUT_MS = 5_000;
+const POST_INIT_WRITE_TIMEOUT_MS = 10_000;
 
 export class TrezorElectronBleConnector extends TrezorConnectorBase {
   readonly connectSupportsAbortSignal = true;
@@ -176,8 +178,13 @@ export class TrezorElectronBleConnector extends TrezorConnectorBase {
           initializing = false;
         }
       },
-      write: async (chunk: Buffer) => {
-        await transport.write(device.connectId, Uint8Array.from(chunk));
+      write: async (chunk: Buffer, writeSignal?: AbortSignal) => {
+        await transport.write(
+          device.connectId,
+          Uint8Array.from(chunk),
+          initializing ? connectSignal ?? writeSignal : writeSignal,
+          initializing ? INIT_WRITE_TIMEOUT_MS : POST_INIT_WRITE_TIMEOUT_MS
+        );
       },
       read: async (readSignal?: AbortSignal) => {
         // Bound reads only during initialization; post-init THP READ_RESPONSE

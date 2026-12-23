@@ -223,7 +223,13 @@ export class TrezorCore {
 
       if (!response.success) {
         transportFailure.rethrow();
-        throw new Error(response.error.message ?? response.error.code);
+        const reason = response.error.message ?? response.error.code;
+        if (reason === 'Aborted by deadline' || reason === 'RetriesExceeded') {
+          throw Object.assign(new TrezorProtocolError('ThpAckTimeout', reason), {
+            origin: 'transport',
+          });
+        }
+        throw new Error(reason);
       }
 
       if (previousNonce === thpState?.sendNonce) {

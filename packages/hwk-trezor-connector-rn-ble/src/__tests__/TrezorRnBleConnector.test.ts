@@ -310,7 +310,7 @@ describe('TrezorRnBleConnector', () => {
     expect(readArgs).toEqual([
       ['safe-7', 10_000, undefined],
       ['safe-7', 120_000, undefined],
-      ['safe-7', 0, undefined],
+      ['safe-7', 0, expect.any(AbortSignal)],
     ]);
   });
 

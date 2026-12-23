@@ -647,7 +647,8 @@ export class TrezorAdapter implements IHardwareWallet {
     signal: AbortSignal | undefined,
     stateGeneration: number,
     transportType?: ConnectionType,
-    trezorExpectedDeviceId?: string
+    trezorExpectedDeviceId?: string,
+    onTransportSelected?: (transport: ConnectionType) => void
   ): Promise<string> {
     const connectOnce = async () => {
       if (signal?.aborted) {
@@ -671,11 +672,12 @@ export class TrezorAdapter implements IHardwareWallet {
       let connectPromise: ReturnType<IConnector['connect']>;
       try {
         connectPromise =
-          route || abortOptions || trezorExpectedDeviceId
+          route || abortOptions || trezorExpectedDeviceId || onTransportSelected
             ? this._connector.connect(connectId, {
                 transportType: route,
                 ...abortOptions,
                 ...(trezorExpectedDeviceId && { trezorExpectedDeviceId }),
+                ...(onTransportSelected && { onTransportSelected }),
               })
             : this._connector.connect(connectId);
       } catch (error) {
@@ -2521,6 +2523,18 @@ export class TrezorAdapter implements IHardwareWallet {
     if (pending) return pending.promise;
 
     const stateGeneration = this._stateGeneration;
+    const pendingEntry: { promise: Promise<string>; transport?: ConnectionType } = {
+      promise: Promise.resolve(''),
+      transport,
+    };
+    const onTransportSelected = transport
+      ? undefined
+      : (selected: ConnectionType) => {
+          pendingEntry.transport = selected;
+          if (this._activeJobConnection?.connectId === connectId) {
+            this._activeJobConnection.transport = selected;
+          }
+        };
     const promise = (async () => {
       if (signal?.aborted) {
         throw Object.assign(new Error('Trezor connection aborted'), {
@@ -2535,7 +2549,8 @@ export class TrezorAdapter implements IHardwareWallet {
           signal,
           stateGeneration,
           transportType ?? this._policySearchTransport(),
-          trezorExpectedDeviceId
+          trezorExpectedDeviceId,
+          onTransportSelected
         );
       } catch (error) {
         if (TrezorAdapter._isConnectionUnavailableError(error)) {
@@ -2545,7 +2560,8 @@ export class TrezorAdapter implements IHardwareWallet {
       }
     })();
 
-    this._connectingPromises.set(connectId, { promise, transport });
+    pendingEntry.promise = promise;
+    this._connectingPromises.set(connectId, pendingEntry);
     try {
       return await promise;
     } finally {

@@ -853,4 +853,62 @@ describe('RNBlePlxTrezorTransport', () => {
     owned.reset();
     expect(ownedManager.destroy).toHaveBeenCalledTimes(1);
   });
+
+  it('bounds stalled RN BLE writes (5s init / 10s post-init) and aborts on cancel (#3)', async () => {
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const { transport, manager, device, write } = createLink();
+    const cancelTransaction = jest.fn().mockResolvedValue(undefined);
+    (manager as { cancelTransaction?: typeof cancelTransaction }).cancelTransaction =
+      cancelTransaction;
+    write.writeWithoutResponse.mockImplementation(() => new Promise(() => undefined));
+    timerJest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    try {
+      const initBle = new TrezorRnBleConnector({
+        transportFactory: async () => transport,
+        deviceSessionFactory: ({ transport: bt }) =>
+          ({
+            initialize: async () => {
+              await bt.write(Buffer.of(1));
+              return { vendor: 'trezor.io', device_id: device.id };
+            },
+          } as never),
+      });
+      const initPending = initBle.connect(device.id);
+      await flush();
+      timerJest.advanceTimersByTime(300);
+      await flush();
+      timerJest.advanceTimersByTime(5_000);
+      await expect(initPending).rejects.toMatchObject({
+        code: HardwareErrorCode.OperationTimeout,
+        origin: 'transport',
+      });
+      expect(cancelTransaction).toHaveBeenCalledTimes(1);
+
+      let btRef!: { write: (chunk: Buffer) => Promise<void> };
+      const postBle = new TrezorRnBleConnector({
+        transportFactory: async () => transport,
+        deviceSessionFactory: ({ transport: bt }) => {
+          btRef = bt;
+          return {
+            initialize: async () => ({ vendor: 'trezor.io', device_id: device.id }),
+          } as never;
+        },
+      });
+      const connecting = postBle.connect(device.id);
+      await flush();
+      timerJest.advanceTimersByTime(300);
+      await connecting;
+      const postTimeout = btRef.write(Buffer.of(2));
+      timerJest.advanceTimersByTime(10_000);
+      await expect(postTimeout).rejects.toMatchObject({
+        code: HardwareErrorCode.OperationTimeout,
+        origin: 'transport',
+      });
+      const postCancel = btRef.write(Buffer.of(3));
+      await postBle.cancel(device.id);
+      await expect(postCancel).rejects.toMatchObject({ code: HardwareErrorCode.UserAborted });
+    } finally {
+      timerJest.useRealTimers();
+    }
+  });
 });

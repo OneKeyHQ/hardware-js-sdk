@@ -467,15 +467,32 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     this._log('info', 'ble.disconnect.done', { connectId });
   }
 
-  async write(connectId: string, data: Uint8Array): Promise<void> {
+  async write(
+    connectId: string,
+    data: Uint8Array,
+    signal?: AbortSignal,
+    timeoutMs = DEFAULT_EXCHANGE_TIMEOUT_MS
+  ): Promise<void> {
     this._ensureConnected(connectId);
+    if (signal?.aborted) throw abortError(signal);
     for (let offset = 0; offset < data.length; offset += TREZOR_BLE_PACKET_SIZE) {
+      if (signal?.aborted) throw abortError(signal);
       const chunk = new Uint8Array(TREZOR_BLE_PACKET_SIZE);
       chunk.set(data.slice(offset, offset + TREZOR_BLE_PACKET_SIZE));
+      const txId = this._transactionId(connectId, 'write');
       try {
-        await this._writeChunk(connectId, chunk, 'write', false);
+        const onStop = () => {
+          void this._manager.cancelTransaction?.(txId)?.catch(() => undefined);
+        };
+        await raceWrite(
+          this._writeChunk(connectId, chunk, 'write', false, undefined, txId),
+          signal,
+          timeoutMs,
+          onStop
+        );
       } catch (error) {
         this._log('error', 'ble.write.error', { connectId, error: errorToLog(error) });
+        if (signal?.aborted) throw abortError(signal);
         // Like the desktop BLE host: a failed GATT write mid-session is a lost link.
         if (isStandardHwkError(error)) throw error;
         throw createHwkError({
@@ -556,7 +573,7 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     // The read can reject before the native write settles. Still return its original result.
     void response.catch(() => undefined);
     try {
-      await this.write(connectId, data);
+      await this.write(connectId, data, undefined, timeoutMs);
     } catch (error) {
       cancel?.(error);
       throw error;
@@ -923,10 +940,10 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     data: Uint8Array,
     transactionType: string,
     withResponse: boolean,
-    writeCharacteristic = this._connectedDevices.get(connectId)?.writeCharacteristic
+    writeCharacteristic = this._connectedDevices.get(connectId)?.writeCharacteristic,
+    transactionId = this._transactionId(connectId, transactionType)
   ): Promise<void> {
     const base64 = bytesToBase64(data);
-    const transactionId = this._transactionId(connectId, transactionType);
     if (withResponse && writeCharacteristic?.writeWithResponse) {
       await writeCharacteristic.writeWithResponse(base64, transactionId);
       return;
@@ -1270,6 +1287,39 @@ function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
         reject(error);
       }
     );
+  });
+}
+
+function raceWrite<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+  onStop?: () => void
+): Promise<T> {
+  const hasTimeout = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0;
+  if (!signal && !hasTimeout) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop!: (err: Error) => void;
+  const onAbort = () => stop(abortError(signal!));
+  const raced = new Promise<never>((_, reject) => {
+    stop = err => {
+      void promise.catch(() => undefined);
+      onStop?.();
+      reject(err);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (hasTimeout) {
+      const timeoutErr = createHwkError({
+        code: HardwareErrorCode.OperationTimeout,
+        message: `Trezor BLE write timed out after ${timeoutMs}ms`,
+        origin: 'transport',
+      });
+      timer = setTimeout(() => stop(timeoutErr), timeoutMs);
+    }
+  });
+  return Promise.race([promise, raced]).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   });
 }
 

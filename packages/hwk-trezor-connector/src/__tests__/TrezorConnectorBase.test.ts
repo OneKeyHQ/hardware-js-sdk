@@ -8,6 +8,7 @@ import {
   prepareSolanaOffchainMessageV1,
   rehydrateConnectorError,
 } from '@onekeyfe/hwk-adapter-core';
+import { TrezorProtocolError } from '@onekeyfe/hwk-trezor-core';
 import { protobufManager } from '@onekeyfe/hwk-trezor-protobuf';
 import { DefaultDefinitions } from '@onekeyfe/hwk-trezor-protobuf/hwk';
 import { v1 as protocolV1 } from '@onekeyfe/hwk-trezor-protocol';
@@ -4095,6 +4096,10 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
 
     onClose?: (closeTag: string) => Promise<void> | void;
 
+    onRead?: (signal?: AbortSignal) => Promise<Buffer>;
+
+    onCall?: (thp: TrezorThpSessionOptions, transport: TrezorByteTransport) => Promise<unknown>;
+
     private readonly initFactory: (
       connectId: string,
       thp: TrezorThpSessionOptions
@@ -4113,6 +4118,9 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
         deviceSessionFactory: ({ transport, thp }) =>
           ({
             initialize: () => this.initFactory(this.transportIds.get(transport) ?? '', thp!),
+            call: () =>
+              this.onCall?.(thp!, transport) ??
+              Promise.resolve({ type: 'Features', message: trezorFeatures() }),
           } as unknown as TrezorDeviceSession),
       });
       this.initFactory = initFactory;
@@ -4131,7 +4139,7 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
       const closeTag = `${device.connectId}#${this.closes.length + 1}`;
       const byteTransport = {
         write: async () => undefined,
-        read: async () => Buffer.alloc(0),
+        read: async (readSignal?: AbortSignal) => this.onRead?.(readSignal) ?? Buffer.alloc(0),
         close: async () => {
           this.closes.push(closeTag);
           await this.onClose?.(closeTag);
@@ -4230,5 +4238,100 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
     // 5. reset() clears pendingBleConnects and disconnect listeners cleanly.
     connector.reset();
     expect(connector.disconnectCallbacks.get('ble-1')).toEqual([]);
+  });
+
+  test('cancel() aborts a pending post-init BLE read immediately and allows subsequent reads (#2)', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.onRead = sig => {
+      signals.push(sig);
+      return new Promise((_, reject) => {
+        sig?.addEventListener('abort', () => reject(sig.reason), { once: true });
+      });
+    };
+    connector.onCall = async (_thp, t) => {
+      await t.read();
+      return { type: 'Features', message: trezorFeatures() };
+    };
+    await connector.connect('ble-1');
+    const pending = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    await connector.cancel('ble-1');
+    await expect(pending).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.UserAborted },
+    });
+    expect(signals[0]?.aborted).toBe(true);
+    connector.onRead = async sig => {
+      signals.push(sig);
+      return Buffer.alloc(0);
+    };
+    await expect(connector.call('ble-1', 'getFeatures', { refresh: true })).resolves.toMatchObject({
+      success: true,
+    });
+    expect(signals[1]?.aborted).toBe(false);
+  });
+
+  test('replacement BLE connect aborts the previous session read before running init (#4)', async () => {
+    const events: string[] = [];
+    const connector = new BleLifecycleConnector(async id => {
+      events.push('init');
+      return trezorFeatures({ device_id: id });
+    });
+    connector.onRead = sig =>
+      new Promise((_, reject) => {
+        sig?.addEventListener(
+          'abort',
+          () => {
+            events.push('old-read-aborted');
+            reject(sig.reason);
+          },
+          { once: true }
+        );
+      });
+    connector.onCall = async (_thp, t) => {
+      await t.read();
+      return { type: 'Features', message: trezorFeatures() };
+    };
+    await connector.connect('ble-1');
+    const oldCall = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    await connector.connect('ble-1');
+    await expect(oldCall).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceDisconnected },
+    });
+    expect(events).toEqual(['init', 'old-read-aborted', 'init']);
+  });
+
+  test('maps ThpAckTimeout to transport OperationTimeout and evicts the dead BLE session (#5)', async () => {
+    const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.onCall = async () => {
+      throw Object.assign(new TrezorProtocolError('ThpAckTimeout', 'RetriesExceeded'), {
+        origin: 'transport',
+      });
+    };
+    await connector.connect('ble-1');
+    await expect(connector.call('ble-1', 'getFeatures', { refresh: true })).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.OperationTimeout, params: { origin: 'transport' } },
+    });
+    expect(connector.closes).toEqual(['ble-1#1']);
+  });
+
+  test('physical BLE disconnect during a host passphrase prompt surfaces DeviceDisconnected (#7)', async () => {
+    const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.onCall = async thp => {
+      await thp.onPassphraseRequest?.({});
+      return { type: 'Features', message: trezorFeatures() };
+    };
+    await connector.connect('ble-1');
+    const pending = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    connector.fireDisconnect('ble-1');
+    await expect(pending).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceDisconnected },
+    });
   });
 });

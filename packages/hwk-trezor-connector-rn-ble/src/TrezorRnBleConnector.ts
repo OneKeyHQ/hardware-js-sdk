@@ -42,6 +42,8 @@ export interface TrezorRnBleConnectorOptions {
 
 const INITIAL_READ_TIMEOUT_MS = 10_000;
 const INIT_INTERACTION_READ_TIMEOUT_MS = 120_000;
+const INIT_WRITE_TIMEOUT_MS = 5_000;
+const POST_INIT_WRITE_TIMEOUT_MS = 10_000;
 
 export class TrezorRnBleConnector extends TrezorConnectorBase {
   readonly connectSupportsAbortSignal = true;
@@ -179,11 +181,16 @@ export class TrezorRnBleConnector extends TrezorConnectorBase {
           initializing = false;
         }
       },
-      write: async (chunk: Buffer) => {
+      write: async (chunk: Buffer, writeSignal?: AbortSignal) => {
         if (!transport.write) {
           throw new Error('Trezor RN BLE transport.write is required');
         }
-        await transport.write(device.connectId, Uint8Array.from(chunk));
+        await transport.write(
+          device.connectId,
+          Uint8Array.from(chunk),
+          initializing ? connectSignal ?? writeSignal : writeSignal,
+          initializing ? INIT_WRITE_TIMEOUT_MS : POST_INIT_WRITE_TIMEOUT_MS
+        );
       },
       read: async (readSignal?: AbortSignal) => {
         if (!transport.read) {

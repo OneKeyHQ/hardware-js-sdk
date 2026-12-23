@@ -130,14 +130,15 @@ export class UiRequestRegistry {
    * Each argument narrows the cancel: none rejects every waiter (teardown); an `operationId` alone
    * rejects only that operation's prompts and leaves another operation's PIN or QR wait untouched.
    */
-  cancel(requestType?: string, requestId?: string, operationId?: string): void {
+  cancel(requestType?: string, requestId?: string, operationId?: string, reason?: Error): void {
     const reject = (type: string, entry: PendingEntry) => {
       clearTimeout(entry.timer);
       this.pending.delete(type);
       entry.reject(
-        Object.assign(new Error(`UI request '${type}' was cancelled`), {
-          _tag: UI_REQUEST_CANCELLED_TAG,
-        })
+        reason ??
+          Object.assign(new Error(`UI request '${type}' was cancelled`), {
+            _tag: UI_REQUEST_CANCELLED_TAG,
+          })
       );
     };
 
