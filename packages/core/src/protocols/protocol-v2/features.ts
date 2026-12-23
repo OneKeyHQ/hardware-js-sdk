@@ -212,14 +212,22 @@ export async function requestProtocolV2DeviceInfo({
 export async function requestProtocolV2DeviceStatus({
   commands,
   timeoutMs,
+  deadlineAt,
 }: {
   commands: DeviceCommands;
   timeoutMs?: number;
+  deadlineAt?: number;
 }): Promise<DeviceStatus> {
-  const response =
-    timeoutMs === undefined
-      ? await commands.typedCall('DeviceStatusGet', 'DeviceStatus', {})
-      : await commands.typedCall('DeviceStatusGet', 'DeviceStatus', {}, { timeoutMs });
+  const callOptions =
+    timeoutMs !== undefined || deadlineAt !== undefined
+      ? {
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+        }
+      : undefined;
+  const response = callOptions
+    ? await commands.typedCall('DeviceStatusGet', 'DeviceStatus', {}, callOptions)
+    : await commands.typedCall('DeviceStatusGet', 'DeviceStatus', {});
   const { message } = response;
   return message;
 }

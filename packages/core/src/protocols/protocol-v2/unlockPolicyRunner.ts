@@ -102,7 +102,14 @@ export async function runMethodWithUnlockPolicy<T = unknown>(
     const statusTimeoutMs = getPreflightTimeoutMs();
     const status = await refreshProtocolV2DeviceStatus(
       device,
-      statusTimeoutMs !== undefined ? { timeoutMs: statusTimeoutMs } : undefined
+      statusTimeoutMs !== undefined
+        ? {
+            timeoutMs: statusTimeoutMs,
+            ...(method.protocolV2DeadlineAt !== undefined
+              ? { deadlineAt: method.protocolV2DeadlineAt }
+              : {}),
+          }
+        : undefined
     );
     if (typeof status?.unlocked !== 'boolean') {
       throw ERRORS.TypedError(
@@ -119,18 +126,27 @@ export async function runMethodWithUnlockPolicy<T = unknown>(
         ? uiCoordinator.enterUnlockInteraction(method.name)
         : undefined;
       const unlockTimeoutMs = getPreflightTimeoutMs();
+      const unlockBudgetOptions =
+        unlockTimeoutMs !== undefined
+          ? {
+              timeoutMs: unlockTimeoutMs,
+              ...(method.protocolV2DeadlineAt !== undefined
+                ? { deadlineAt: method.protocolV2DeadlineAt }
+                : {}),
+            }
+          : {};
       const unlockOptions = shouldCoordinateUi
         ? {
             emitUiEvent: false,
             interaction: unlockInteraction,
-            ...(unlockTimeoutMs !== undefined ? { timeoutMs: unlockTimeoutMs } : {}),
+            ...unlockBudgetOptions,
           }
         : {
             source: 'unlock-coordinator' as const,
             reason: 'device-locked' as const,
             deviceOnly: true as const,
             method: method.name,
-            ...(unlockTimeoutMs !== undefined ? { timeoutMs: unlockTimeoutMs } : {}),
+            ...unlockBudgetOptions,
           };
       const unlockedStatus = await device.unlockDevice(preUnlockPinType, unlockOptions);
       if (unlockedStatus?.unlocked !== true) {

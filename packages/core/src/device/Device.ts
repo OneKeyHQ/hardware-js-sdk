@@ -1,6 +1,11 @@
 import EventEmitter from 'events';
 import semver from 'semver';
-import { DeviceRebootType, DeviceSessionPinType, Enum_Capability } from '@onekeyfe/hd-transport';
+import {
+  DeviceRebootType,
+  DeviceSessionPinType,
+  Enum_Capability,
+  isProtocolV2LinkError,
+} from '@onekeyfe/hd-transport';
 import {
   EDeviceType,
   EFirmwareType,
@@ -54,7 +59,10 @@ import {
 import { DEVICE, UI_REQUEST } from '../events';
 import { DataManager } from '../data-manager';
 import TransportManager from '../data-manager/TransportManager';
-import { getRemainingProtocolV2TimeoutMs } from '../api/helpers/protocolV2TimeoutBudget';
+import {
+  createProtocolV2Deadline,
+  getRemainingProtocolV2TimeoutMs,
+} from '../api/helpers/protocolV2TimeoutBudget';
 import { toHardened } from '../api/helpers/pathUtils';
 import {
   PROTOCOL_V2_DEVICE_STATUS_GET_MESSAGE_TYPE,
@@ -1702,6 +1710,27 @@ export class Device extends EventEmitter {
         await fn();
       } catch (e) {
         this.clearPreInitialized();
+
+        // A timed-out or link-fatal Protocol V2 USB request invalidates the
+        // transport link even under keepSession=true; drop acquisition state so
+        // the next call re-acquires instead of hitting a closed USB link.
+        if (
+          this.isProtocolV2() &&
+          !isBleEnv &&
+          (isProtocolV2LinkError(e) ||
+            (e instanceof HardwareError && e.errorCode === HardwareErrorCode.BleTimeoutError))
+        ) {
+          if (this.commands && !this.commands.disposed) {
+            await this.commands.dispose(false).catch(() => undefined);
+          }
+          if (this.mainId && this.deviceConnector?.release) {
+            await this.deviceConnector.release(this.mainId, false, false).catch(() => undefined);
+          }
+          this.updateDescriptor({ session: null } as DeviceDescriptor);
+          this.needReloadDevice = true;
+          this.markTransportDisconnected();
+        }
+
         runPromise.reject(e);
 
         if (
@@ -2120,10 +2149,15 @@ export class Device extends EventEmitter {
 
   async unlockDevice(
     pinType?: DeviceSessionPinType,
-    options?: ProtocolV2UiEventMetadata & { emitUiEvent?: boolean; timeoutMs?: number }
+    options?: ProtocolV2UiEventMetadata & {
+      emitUiEvent?: boolean;
+      timeoutMs?: number;
+      deadlineAt?: number;
+    }
   ) {
     if (this.isProtocolV2()) {
       const requestedPinType = pinType ?? DeviceSessionPinType.Main;
+      const unlockDeadlineAt = options?.deadlineAt ?? createProtocolV2Deadline(options?.timeoutMs);
       const interaction =
         options?.interaction ??
         (options?.emitUiEvent === false
@@ -2142,12 +2176,19 @@ export class Device extends EventEmitter {
         });
       }
       try {
-        if (options?.timeoutMs !== undefined) {
+        const askPinTimeoutMs =
+          unlockDeadlineAt !== undefined
+            ? getRemainingProtocolV2TimeoutMs(unlockDeadlineAt)
+            : undefined;
+        if (askPinTimeoutMs !== undefined) {
           await this.commands.typedCall(
             'DeviceSessionAskPin',
             'Success',
             { type: requestedPinType },
-            { timeoutMs: options.timeoutMs }
+            {
+              timeoutMs: askPinTimeoutMs,
+              deadlineAt: unlockDeadlineAt,
+            }
           );
         } else {
           await this.commands.typedCall('DeviceSessionAskPin', 'Success', {
@@ -2170,9 +2211,14 @@ export class Device extends EventEmitter {
         this.emit(DEVICE.PIN_ON_DEVICE_COMPLETE, this, completion);
       }
 
+      const statusTimeoutMs =
+        unlockDeadlineAt !== undefined
+          ? getRemainingProtocolV2TimeoutMs(unlockDeadlineAt)
+          : undefined;
       const status = await requestProtocolV2DeviceStatus({
         commands: this.commands,
-        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(statusTimeoutMs !== undefined ? { timeoutMs: statusTimeoutMs } : {}),
+        ...(unlockDeadlineAt !== undefined ? { deadlineAt: unlockDeadlineAt } : {}),
       });
       return this.updateProtocolV2Status(status);
     }

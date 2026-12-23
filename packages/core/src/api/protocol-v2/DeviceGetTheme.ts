@@ -50,6 +50,10 @@ const DEVICE_SETTINGS_GET_MESSAGE_TYPE = 60411;
 const FILESYSTEM_PATH_INFO_QUERY_MESSAGE_TYPE = 60802;
 const FILESYSTEM_FILE_READ_MESSAGE_TYPE = 60804;
 
+function hasThemeManifestPath(themePath: string): boolean {
+  return themePath.trim().toLowerCase().endsWith('.json');
+}
+
 function resolveThemeManifestPath(themePath: string): string {
   const trimmed = themePath.trim();
   if (!trimmed) {
@@ -141,6 +145,19 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
       };
     }
 
+    // Icon-only themes report the theme directory (`vol1:/theme`) without a
+    // `theme.json` manifest, so there is nothing on disk that requires unlocking.
+    if (!hasThemeManifestPath(themePath)) {
+      return {
+        active: true,
+        themePath,
+        themeId: null,
+        manifest: null,
+        manifestPresent: false,
+        unlocked,
+      };
+    }
+
     if (!unlocked) {
       if (!this.params.unlockOnLocked) {
         return {
@@ -160,6 +177,13 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
       const unlockInteraction = uiCoordinator?.enterUnlockInteraction(this.name);
       const unlockTimeoutMs =
         deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
+      const unlockBudgetOptions =
+        deadlineAt !== undefined
+          ? {
+              timeoutMs: unlockTimeoutMs,
+              deadlineAt,
+            }
+          : {};
       const unlockStatus = await runWithProtocolV2Deadline(
         () =>
           this.device.unlockDevice(
@@ -168,14 +192,14 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
               ? {
                   emitUiEvent: false,
                   interaction: unlockInteraction,
-                  ...(unlockTimeoutMs !== undefined ? { timeoutMs: unlockTimeoutMs } : {}),
+                  ...unlockBudgetOptions,
                 }
               : {
                   source: 'unlock-coordinator',
                   reason: 'device-locked',
                   deviceOnly: true,
                   method: this.name,
-                  ...(unlockTimeoutMs !== undefined ? { timeoutMs: unlockTimeoutMs } : {}),
+                  ...unlockBudgetOptions,
                 }
           ),
         deadlineAt

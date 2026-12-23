@@ -1,5 +1,5 @@
 import { EDeviceType, HardwareErrorCode } from '@onekeyfe/hd-shared';
-import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
+import { DeviceSessionPinType, ProtocolV2LinkError } from '@onekeyfe/hd-transport';
 import { encode as encodeJpeg } from 'jpeg-js';
 
 import DeviceGetTheme from '../src/api/protocol-v2/DeviceGetTheme';
@@ -8,6 +8,7 @@ import DeviceUploadTheme from '../src/api/protocol-v2/DeviceUploadTheme';
 import { runWithProtocolV2Deadline } from '../src/api/helpers/protocolV2TimeoutBudget';
 import { runMethodWithUnlockPolicy } from '../src/protocols/protocol-v2/unlockPolicyRunner';
 import DataManager from '../src/data-manager/DataManager';
+import { Device } from '../src/device/Device';
 import { mapDeviceSettingsToState } from '../src/device/DeviceStateMapper';
 import { projectFeatures } from '../src/device/DeviceStateProjector';
 import { DeviceStateStore, createEmptyDeviceState } from '../src/device/DeviceStateStore';
@@ -1123,6 +1124,193 @@ describe('DeviceGetTheme', () => {
         errorCode: HardwareErrorCode.BleTimeoutError,
       });
       expect(pipelineCallCount).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+      getSettingsSpy.mockRestore();
+    }
+  });
+
+  test('skips PIN unlock and manifest reads for icon-only themes reporting the directory path', async () => {
+    const lockedMock = createGetThemeDeviceMock({
+      unlocked: false,
+      themePath: PRO2_THEME_DIRECTORY,
+    });
+    const postMessage = jest.fn();
+    const lockedMethod = new DeviceGetTheme({
+      id: 1,
+      payload: { method: 'deviceGetTheme', unlockOnLocked: true, timeoutMs: 30_000 },
+    });
+    lockedMethod.postMessage = postMessage;
+    lockedMethod.init();
+    lockedMethod.device = lockedMock.device as any;
+
+    await expect(lockedMethod.run()).resolves.toEqual({
+      active: true,
+      themePath: PRO2_THEME_DIRECTORY,
+      themeId: null,
+      manifest: null,
+      manifestPresent: false,
+      unlocked: false,
+    });
+    expect(lockedMock.unlockDevice).not.toHaveBeenCalled();
+    expect(lockedMock.typedCall).not.toHaveBeenCalled();
+    expect(postMessage).not.toHaveBeenCalled();
+
+    const unlockedMock = createGetThemeDeviceMock({
+      unlocked: true,
+      themePath: PRO2_THEME_DIRECTORY,
+    });
+    const unlockedMethod = new DeviceGetTheme({
+      id: 2,
+      payload: { method: 'deviceGetTheme', unlockOnLocked: true },
+    });
+    unlockedMethod.init();
+    unlockedMethod.device = unlockedMock.device as any;
+
+    await expect(unlockedMethod.run()).resolves.toEqual({
+      active: true,
+      themePath: PRO2_THEME_DIRECTORY,
+      themeId: null,
+      manifest: null,
+      manifestPresent: false,
+      unlocked: true,
+    });
+    expect(unlockedMock.unlockDevice).not.toHaveBeenCalled();
+    expect(unlockedMock.typedCall).not.toHaveBeenCalled();
+  });
+
+  test('shares theme deadline across AskPin and StatusGet and drops timed-out USB keepSession state', async () => {
+    const getSettingsSpy = jest
+      .spyOn(DataManager, 'getSettings')
+      .mockReturnValue('electron' as any);
+    let now = 4_000_000;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const budgetDevice = Device.fromDescriptor({ path: 'usb-budget', protocolType: 'V2' } as any);
+      const askPinCallOpts: Array<{ timeoutMs?: number; deadlineAt?: number } | undefined> = [];
+      const statusCallOpts: Array<{ timeoutMs?: number; deadlineAt?: number } | undefined> = [];
+      (budgetDevice as any).commands = {
+        disposed: false,
+        typedCall: jest.fn((name: string, _res: string, _msg: unknown, opts?: any) => {
+          if (name === 'DeviceSessionAskPin') {
+            askPinCallOpts.push(opts);
+            now += 120;
+            return Promise.resolve({ message: {} });
+          }
+          if (name === 'DeviceStatusGet') {
+            statusCallOpts.push(opts);
+            return Promise.resolve({ message: { mode: 'normal', unlocked: true } });
+          }
+          return Promise.reject(new Error(`Unexpected call: ${name}`));
+        }),
+      };
+
+      const deadlineAt = now + 200;
+      await expect(
+        budgetDevice.unlockDevice(DeviceSessionPinType.Any, {
+          emitUiEvent: false,
+          timeoutMs: 200,
+          deadlineAt,
+        })
+      ).resolves.toMatchObject({ unlocked: true });
+      expect(askPinCallOpts).toEqual([{ timeoutMs: 200, deadlineAt }]);
+      expect(statusCallOpts).toEqual([{ timeoutMs: 80, deadlineAt }]);
+
+      const expiredDeadline = now + 100;
+      (budgetDevice as any).commands.typedCall = jest.fn((name: string) => {
+        if (name === 'DeviceSessionAskPin') {
+          now += 120;
+          return Promise.resolve({ message: {} });
+        }
+        return Promise.reject(new Error(`Unexpected call after expiry: ${name}`));
+      });
+      await expect(
+        budgetDevice.unlockDevice(DeviceSessionPinType.Any, {
+          emitUiEvent: false,
+          timeoutMs: 100,
+          deadlineAt: expiredDeadline,
+        })
+      ).rejects.toMatchObject({ errorCode: HardwareErrorCode.BleTimeoutError });
+
+      let sessionCounter = 0;
+      const acquire = jest.fn(() => {
+        sessionCounter += 1;
+        return Promise.resolve(`usb-session-${sessionCounter}`);
+      });
+      const release = jest.fn().mockResolvedValue(true);
+      const disconnect = jest.fn().mockResolvedValue(undefined);
+      const usbDevice = Device.fromDescriptor({ path: 'usb-path', protocolType: 'V2' } as any);
+      usbDevice.deviceConnector = { acquire, release, disconnect } as any;
+
+      const timedOutMethod = new DeviceGetTheme({
+        id: 1,
+        payload: { method: 'deviceGetTheme', unlockOnLocked: true, timeoutMs: 150 },
+      });
+      timedOutMethod.init();
+      timedOutMethod.device = usbDevice;
+
+      const askPinTimeouts: Array<number | undefined> = [];
+      let callCount = 0;
+      await expect(
+        usbDevice.run(
+          async () => {
+            (usbDevice as any).commands = {
+              disposed: false,
+              dispose: jest.fn(function (this: { disposed: boolean }) {
+                this.disposed = true;
+                return Promise.resolve();
+              }),
+              typedCall: jest.fn((name: string, _res: string, _msg: unknown, opts?: any) => {
+                callCount += 1;
+                if (name === 'DeviceInfoGet') {
+                  return Promise.resolve({
+                    message: {
+                      hw: { Device_type: 'Pro2', Serial_no: 'PRO2-001' },
+                      main_mcu: { application: { Version: '1.0.1' } },
+                    },
+                  });
+                }
+                if (name === 'ProtocolInfoRequest') {
+                  return Promise.resolve({
+                    message: {
+                      build_fingerprint: 'application__1.0.1__deadbeef__PROD__RELEASE',
+                      supported_messages: [60411, 60602, 60802, 60804],
+                    },
+                  });
+                }
+                if (name === 'DeviceStatusGet') {
+                  return Promise.resolve({ message: { unlocked: false } });
+                }
+                if (name === 'DeviceSettingsGet') {
+                  return Promise.resolve({ message: { theme_path: PRO2_THEME_MANIFEST_PATH } });
+                }
+                if (name === 'DeviceSessionAskPin') {
+                  askPinTimeouts.push(opts?.timeoutMs);
+                  return Promise.reject(
+                    new ProtocolV2LinkError(
+                      'response-timeout',
+                      'Protocol V2 response timeout after 150ms for DeviceSessionAskPin'
+                    )
+                  );
+                }
+                return Promise.reject(new Error(`Unexpected call #${callCount}: ${name}`));
+              }),
+            };
+            await timedOutMethod.run();
+          },
+          { keepSession: true, skipInitialize: true }
+        )
+      ).rejects.toMatchObject({ name: 'ProtocolV2LinkError', code: 'response-timeout' });
+
+      expect(askPinTimeouts).toEqual([150]);
+      expect(release).toHaveBeenCalledWith('usb-session-1', false, false);
+      expect(usbDevice.hasDeviceAcquire()).toBe(false);
+      expect(usbDevice.commands?.disposed).toBe(true);
+
+      await expect(
+        usbDevice.run(() => Promise.resolve(), { keepSession: true, skipInitialize: true })
+      ).resolves.toBeUndefined();
+      expect(acquire).toHaveBeenCalledTimes(2);
     } finally {
       nowSpy.mockRestore();
       getSettingsSpy.mockRestore();
