@@ -475,4 +475,26 @@ describe('Protocol V2 file write pipeline', () => {
     );
     expect(device.requests).toHaveLength(2);
   });
+
+  test('enforces deadlineAt across chunk progress when provided', async () => {
+    const device = createDevice();
+    const read = device.readFrame.getMockImplementation();
+    device.readFrame.mockImplementation(
+      () =>
+        new Promise(resolve => {
+          setTimeout(() => resolve(read()), 40);
+        })
+    );
+    const createTimeoutError = jest.fn(
+      (name, timeoutMs) => new Error(`BLE deadline ${name} ${timeoutMs}`)
+    );
+    const session = createSession(device, { createTimeoutError });
+    const { result } = runPipeline(session, chunksOf(12, 2), {
+      timeoutMs: 100,
+      deadlineAt: Date.now() + 90,
+    });
+
+    await expect(result).rejects.toThrow('BLE deadline FilesystemFileWrite');
+    expect(device.writeFrame.mock.calls.length).toBeLessThan(6);
+  });
 });

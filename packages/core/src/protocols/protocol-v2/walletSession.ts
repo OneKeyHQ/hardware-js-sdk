@@ -28,13 +28,27 @@ const utf8ByteLength = (value: string): number | undefined => {
   return length;
 };
 
-export async function requestProtocolV2DeviceStatus(device: Device) {
-  const { message } = await device.commands.typedCall('DeviceStatusGet', 'DeviceStatus', {});
+export async function requestProtocolV2DeviceStatus(
+  device: Device,
+  options?: { timeoutMs?: number }
+) {
+  const { message } =
+    options?.timeoutMs !== undefined
+      ? await device.commands.typedCall(
+          'DeviceStatusGet',
+          'DeviceStatus',
+          {},
+          { timeoutMs: options.timeoutMs }
+        )
+      : await device.commands.typedCall('DeviceStatusGet', 'DeviceStatus', {});
   return message;
 }
 
-export async function refreshProtocolV2DeviceStatus(device: Device) {
-  const status = await requestProtocolV2DeviceStatus(device);
+export async function refreshProtocolV2DeviceStatus(
+  device: Device,
+  options?: { timeoutMs?: number }
+) {
+  const status = await requestProtocolV2DeviceStatus(device, options);
   return device.updateProtocolV2Status(status);
 }
 

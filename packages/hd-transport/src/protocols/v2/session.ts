@@ -61,6 +61,7 @@ export type ProtocolV2SessionOptions = {
 
 export type ProtocolV2CallOptions = {
   timeoutMs?: number;
+  deadlineAt?: number;
   expectedTypes?: string[];
   intermediateTypes?: string[];
   onIntermediateResponse?: (response: MessageFromOneKey) => void;
@@ -363,7 +364,11 @@ export class ProtocolV2Session {
       logPrefix = 'ProtocolV2',
       generation = 0,
     } = this.options;
-    const timeoutMs = resolveProtocolV2CallTimeoutMs(callOptions.timeoutMs);
+    const rawTimeoutMs = resolveProtocolV2CallTimeoutMs(callOptions.timeoutMs);
+    const timeoutMs =
+      callOptions.deadlineAt !== undefined
+        ? Math.max(Math.min(rawTimeoutMs, callOptions.deadlineAt - Date.now()), 1)
+        : rawTimeoutMs;
     const abortController = new AbortController();
 
     const shouldReduceDebug = shouldReduceProtocolV2Debug(name);
@@ -567,7 +572,16 @@ export class ProtocolV2Session {
       throw new Error('Protocol V2 file write pipeline cannot start while a response is pending');
     }
     const { prepareCall, writeFrame, readFrame, generation = 0 } = this.options;
-    const timeoutMs = resolveProtocolV2CallTimeoutMs(callOptions.timeoutMs);
+    const rawTimeoutMs = resolveProtocolV2CallTimeoutMs(callOptions.timeoutMs);
+    const overallDeadline = callOptions.deadlineAt;
+    const getBoundedTimeoutMs = (baseMs = rawTimeoutMs) => {
+      if (overallDeadline === undefined) {
+        return baseMs;
+      }
+      // Floor at 1 ms: withProtocolTimeout treats 0 as "no timeout".
+      return Math.max(Math.min(baseMs, overallDeadline - Date.now()), 1);
+    };
+    const timeoutMs = getBoundedTimeoutMs();
     const abortController = new AbortController();
     const context: ProtocolV2CallContext = {
       messageName: name,
@@ -609,6 +623,9 @@ export class ProtocolV2Session {
     let lastConfirmed: MessageFromOneKey | undefined;
 
     const sendChunk = async (request: Record<string, unknown>) => {
+      if (overallDeadline !== undefined && overallDeadline <= Date.now()) {
+        throw this.createCallTimeoutError(name, timeoutMs);
+      }
       const chunk = parseFileWriteChunk(request);
       if (path !== undefined && (chunk.path !== path || chunk.totalSize !== totalSize)) {
         throw new Error('Protocol V2 file write pipeline chunk belongs to a different file');
@@ -624,7 +641,10 @@ export class ProtocolV2Session {
 
       const { seq, frame } = this.encodeRequestFrame(name, request);
       const writeStartedAt = Date.now();
-      await withStepTimeout(this.serializeWrite(() => writeFrame(frame, context)));
+      await withStepTimeout(
+        this.serializeWrite(() => writeFrame(frame, context)),
+        getBoundedTimeoutMs()
+      );
       inFlight.push({ seq, offset: chunk.offset, end: chunk.end });
       markProgress();
       this.reportWriteCompleted(callOptions, writeStartedAt, frame.byteLength);
@@ -646,11 +666,15 @@ export class ProtocolV2Session {
       }
 
       while (inFlight.length > 0) {
+        if (overallDeadline !== undefined && overallDeadline <= Date.now()) {
+          abortController.abort();
+          throw this.createCallTimeoutError(name, timeoutMs);
+        }
         // Floor at 1 ms: withProtocolTimeout treats 0 as "no timeout", so an expired deadline
         // must still time out.
         const rxFrame = await withStepTimeout(
           readFrame(context),
-          Math.max(progressDeadline - Date.now(), 1)
+          getBoundedTimeoutMs(Math.max(progressDeadline - Date.now(), 1))
         );
         const response = this.parseResponseFrame(
           rxFrame,

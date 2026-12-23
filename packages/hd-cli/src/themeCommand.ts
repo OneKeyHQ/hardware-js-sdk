@@ -174,15 +174,18 @@ export async function runWithCliTimeout<T>({
   connectId,
   timeoutMs,
   operationName,
+  finalizeGraceMs,
   run,
 }: {
   sdk: { cancel?: (connectId?: string) => void };
   connectId?: string;
   timeoutMs?: number;
   operationName: string;
-  run: () => Promise<T>;
+  finalizeGraceMs?: number;
+  run: (deadlineAt?: number) => Promise<T>;
 }): Promise<T> {
-  const pending = run();
+  const deadlineAt = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+  const pending = run(deadlineAt);
   if (timeoutMs === undefined) {
     return pending;
   }
@@ -190,6 +193,10 @@ export async function runWithCliTimeout<T>({
   // Observe late rejections if the overall CLI timeout resolves the race first.
   pending.catch(() => undefined);
 
+  // Allow Core's shared deadline handler to finalize a confirmed settings write
+  // (returning themePath: null when only post-confirm readback timed out) before
+  // CLI cancels the SDK call.
+  const graceMs = finalizeGraceMs ?? Math.min(250, Math.max(20, Math.floor(timeoutMs * 0.1)));
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const deadline = new Promise<never>((_, reject) => {
@@ -202,7 +209,7 @@ export async function runWithCliTimeout<T>({
         const error = new Error(`${operationName} timed out after ${timeoutMs}ms.`);
         (error as Error & { code?: string }).code = 'OPERATION_TIMEOUT';
         reject(error);
-      }, timeoutMs);
+      }, timeoutMs + graceMs);
     });
     return await Promise.race([pending, deadline]);
   } finally {

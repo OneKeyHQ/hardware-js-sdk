@@ -13,6 +13,8 @@ import {
 
 export type DeviceResetThemeParams = {
   timeoutMs?: number;
+  /** Optional epoch deadline (ms) shared across pre-unlock, confirmation, and readback. */
+  deadlineAt?: number;
 };
 
 export type DeviceResetThemeResponse = {
@@ -29,12 +31,16 @@ export default class DeviceResetTheme extends BaseMethod<DeviceResetThemeParams>
   }
 
   init() {
-    const { timeoutMs } = (this.payload ?? {}) as DeviceResetThemeParams;
+    const { timeoutMs, deadlineAt } = (this.payload ?? {}) as DeviceResetThemeParams;
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs <= 0)) {
       throw invalidParameter('Parameter [timeoutMs] must be a positive integer.');
     }
+    if (deadlineAt !== undefined && (!Number.isInteger(deadlineAt) || deadlineAt <= 0)) {
+      throw invalidParameter('Parameter [deadlineAt] must be a positive integer.');
+    }
 
-    this.params = { timeoutMs };
+    this.params = { timeoutMs, deadlineAt };
+    this.protocolV2DeadlineAt = deadlineAt ?? createProtocolV2Deadline(timeoutMs);
     this.unlockPolicy = 'unlock-before-run';
     // Theme reset modifies protected settings via DeviceSettingsSet; either PIN
     // may authorize this device-management action.
@@ -52,13 +58,15 @@ export default class DeviceResetTheme extends BaseMethod<DeviceResetThemeParams>
   }
 
   async run(): Promise<DeviceResetThemeResponse> {
-    const protocolInfo = await this.device.ensureProtocolV2RuntimeContext();
+    const deadlineAt = this.protocolV2DeadlineAt ?? createProtocolV2Deadline(this.params.timeoutMs);
+    const contextTimeoutMs =
+      deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
+    const protocolInfo = await this.device.ensureProtocolV2RuntimeContext(contextTimeoutMs);
     if (!supportsProtocolV2Message(protocolInfo, DEVICE_SETTINGS_SET_MESSAGE_TYPE)) {
       throw createDeviceNotSupportMethodError(this.name, this.device.getCurrentFirmwareType());
     }
 
     this.throwIfAborted();
-    const deadlineAt = createProtocolV2Deadline(this.params.timeoutMs);
     const confirmTimeoutMs =
       deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
     const response = await this.device.commands.typedCall(
@@ -77,7 +85,10 @@ export default class DeviceResetTheme extends BaseMethod<DeviceResetThemeParams>
     let settingsRefreshed = false;
     try {
       await runWithProtocolV2Deadline(
-        this.device.refreshProtocolV2SettingsAfterMutation(),
+        () =>
+          this.device.refreshProtocolV2SettingsAfterMutation(
+            deadlineAt !== undefined ? { deadlineAt } : undefined
+          ),
         deadlineAt
       );
       settingsRefreshed = true;

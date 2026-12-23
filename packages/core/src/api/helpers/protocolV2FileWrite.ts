@@ -473,6 +473,7 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
         createRequest(0),
         {
           timeoutMs: resolveCallTimeout(ASSET_FILE_WRITE_RESPONSE_TIMEOUT),
+          ...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
           writeWithResponse: false,
           fileWritePipeline: {
             next: () => {
@@ -480,6 +481,9 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
                 return Promise.resolve(undefined);
               try {
                 options.throwIfAborted?.();
+                if (options.deadlineAt !== undefined) {
+                  getRemainingProtocolV2TimeoutMs(options.deadlineAt);
+                }
                 const request = createRequest(sendOffset);
                 sendOffset += request.file.data.byteLength;
                 return Promise.resolve(request);
@@ -525,6 +529,9 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
     }
     while (written < dataLength) {
       options.throwIfAborted?.();
+      if (options.deadlineAt !== undefined) {
+        getRemainingProtocolV2TimeoutMs(options.deadlineAt);
+      }
       const request = createRequest(written);
       const { offset, data: chunk } = request.file;
       let chunkRetryCount = 0;

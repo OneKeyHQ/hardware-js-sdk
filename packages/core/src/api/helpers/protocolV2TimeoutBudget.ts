@@ -13,16 +13,20 @@ export function getRemainingProtocolV2TimeoutMs(deadlineAt: number): number {
 }
 
 export async function runWithProtocolV2Deadline<T>(
-  promise: Promise<T>,
+  task: Promise<T> | (() => Promise<T>),
   deadlineAt?: number
 ): Promise<T> {
+  if (typeof task !== 'function') {
+    // Observe any pre-created promise before deadline checks can throw synchronously.
+    task.catch(() => undefined);
+  }
   if (deadlineAt === undefined) {
-    return promise;
+    return typeof task === 'function' ? task() : task;
   }
   const remaining = getRemainingProtocolV2TimeoutMs(deadlineAt);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  // Observe the underlying promise in case the deadline settles the race first.
+  const promise = typeof task === 'function' ? task() : task;
   promise.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {

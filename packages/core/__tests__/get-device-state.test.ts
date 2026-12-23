@@ -652,4 +652,66 @@ describe('getDeviceState', () => {
     expect(resetState.settings.themePath).toBe('');
     expect(device.features?.themePath).toBe('');
   });
+
+  it('bounds DeviceStatusGet and DeviceSettingsGet by deadlineAt and halts on expiry', async () => {
+    let now = 10_000;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const calls: Array<{ requestType: string; timeoutMs?: number }> = [];
+      const typedCall = jest.fn(
+        (
+          requestType: string,
+          _responseType: string,
+          _msg: unknown,
+          opts?: { timeoutMs?: number }
+        ) => {
+          calls.push({ requestType, timeoutMs: opts?.timeoutMs });
+          if (requestType === 'ProtocolInfoRequest') {
+            return Promise.resolve({ message: protocolV2ApplicationInfo });
+          }
+          if (requestType === 'DeviceStatusGet') {
+            now += 150;
+            return Promise.resolve({ message: { unlocked: true } });
+          }
+          if (requestType === 'DeviceSettingsGet') {
+            return Promise.resolve({ message: { theme_path: 'vol1:/theme/theme.json' } });
+          }
+          return Promise.reject(new Error(`Unexpected request: ${requestType}`));
+        }
+      );
+      const device = createV2Device(typedCall);
+      device.updateState(
+        {
+          protocol: 'V2',
+          status: { mode: 'normal' },
+          raw: { protocolV2ProtocolInfo: protocolV2ApplicationInfo },
+        },
+        'initialize'
+      );
+
+      await expect(
+        device.getDeviceState({
+          refreshSections: ['status', 'settings'],
+          deadlineAt: now + 500,
+        })
+      ).resolves.toMatchObject({
+        settings: { themePath: 'vol1:/theme/theme.json' },
+      });
+      expect(calls).toEqual([
+        { requestType: 'DeviceStatusGet', timeoutMs: 500 },
+        { requestType: 'DeviceSettingsGet', timeoutMs: 350 },
+      ]);
+
+      calls.length = 0;
+      await expect(
+        device.getDeviceState({
+          refreshSections: ['status', 'settings'],
+          deadlineAt: now + 100,
+        })
+      ).rejects.toMatchObject({ errorCode: HardwareErrorCode.BleTimeoutError });
+      expect(calls).toEqual([{ requestType: 'DeviceStatusGet', timeoutMs: 100 }]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

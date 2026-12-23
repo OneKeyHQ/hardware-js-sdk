@@ -54,6 +54,7 @@ import {
 import { DEVICE, UI_REQUEST } from '../events';
 import { DataManager } from '../data-manager';
 import TransportManager from '../data-manager/TransportManager';
+import { getRemainingProtocolV2TimeoutMs } from '../api/helpers/protocolV2TimeoutBudget';
 import { toHardened } from '../api/helpers/pathUtils';
 import {
   PROTOCOL_V2_DEVICE_STATUS_GET_MESSAGE_TYPE,
@@ -1185,6 +1186,10 @@ export class Device extends EventEmitter {
 
   async getDeviceState(params: DeviceStateReadOptions = {}) {
     const refresh = new Set(params.refreshSections ?? []);
+    const getStepTimeoutMs = () =>
+      params.deadlineAt !== undefined
+        ? getRemainingProtocolV2TimeoutMs(params.deadlineAt)
+        : undefined;
     const getProtocolV2DeviceInfoRequest = () => {
       if (refresh.has('verification')) return PROTOCOL_V2_FULL_DEVICE_INFO_REQUEST;
       if (refresh.has('versions')) return PROTOCOL_V2_VERSIONS_DEVICE_INFO_REQUEST;
@@ -1195,11 +1200,15 @@ export class Device extends EventEmitter {
 
     if (!this.state) {
       if (this.isProtocolV2()) {
+        const infoTimeoutMs = getStepTimeoutMs();
         const deviceInfo = await requestProtocolV2DeviceInfo({
           commands: this.commands,
           request: getProtocolV2DeviceInfoRequest(),
+          ...(infoTimeoutMs !== undefined ? { timeoutMs: infoTimeoutMs } : {}),
         });
-        await this.probeProtocolV2RuntimeState(deviceInfo);
+        await this.probeProtocolV2RuntimeState(deviceInfo, undefined, {
+          ...(params.deadlineAt !== undefined ? { deadlineAt: params.deadlineAt } : {}),
+        });
         refreshedDeviceInfo = deviceInfo;
         initializedWithDeviceInfo = true;
       } else {
@@ -1221,9 +1230,11 @@ export class Device extends EventEmitter {
       const refreshDeviceInfo =
         refresh.has('identity') || refresh.has('versions') || refresh.has('verification');
       if (refreshDeviceInfo && !initializedWithDeviceInfo) {
+        const infoTimeoutMs = getStepTimeoutMs();
         const deviceInfo = await requestProtocolV2DeviceInfo({
           commands: this.commands,
           request: getProtocolV2DeviceInfoRequest(),
+          ...(infoTimeoutMs !== undefined ? { timeoutMs: infoTimeoutMs } : {}),
         });
         refreshedDeviceInfo = deviceInfo;
         if (!refresh.has('status')) {
@@ -1241,15 +1252,21 @@ export class Device extends EventEmitter {
           // during an explicit refresh so a device rebooted into application firmware
           // can leave the cached loader state.
           forceRuntimeContextRefresh: cachedMode === 'bootloader' || cachedMode === 'romloader',
+          ...(params.deadlineAt !== undefined ? { deadlineAt: params.deadlineAt } : {}),
         });
       }
 
       if (refresh.has('settings') && this.state?.status.mode === 'normal') {
-        const { message } = await this.commands.typedCall(
-          'DeviceSettingsGet',
-          'DeviceSettings',
-          {}
-        );
+        const settingsTimeoutMs = getStepTimeoutMs();
+        const { message } =
+          settingsTimeoutMs !== undefined
+            ? await this.commands.typedCall(
+                'DeviceSettingsGet',
+                'DeviceSettings',
+                {},
+                { timeoutMs: settingsTimeoutMs }
+              )
+            : await this.commands.typedCall('DeviceSettingsGet', 'DeviceSettings', {});
         this.updateState(mapDeviceSettingsToState(message), 'settings-read');
       }
     }
@@ -1260,8 +1277,11 @@ export class Device extends EventEmitter {
     return params.includeRaw ? cloneDeviceState(this.state) : createPublicDeviceState(this.state);
   }
 
-  async refreshProtocolV2SettingsAfterMutation() {
-    return this.getDeviceState({ refreshSections: ['status', 'settings'] });
+  async refreshProtocolV2SettingsAfterMutation(options?: { deadlineAt?: number }) {
+    return this.getDeviceState({
+      refreshSections: ['status', 'settings'],
+      ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
+    });
   }
 
   _updateFeatures(protoFeatures: PROTO.Features | Features, initSession?: boolean) {
@@ -1372,9 +1392,14 @@ export class Device extends EventEmitter {
     timeoutMs?: number,
     options?: {
       forceRuntimeContextRefresh?: boolean;
+      deadlineAt?: number;
     }
   ) {
-    const protocolInfo = await this.ensureProtocolV2RuntimeContext(timeoutMs, {
+    const contextTimeoutMs =
+      options?.deadlineAt !== undefined
+        ? getRemainingProtocolV2TimeoutMs(options.deadlineAt)
+        : timeoutMs;
+    const protocolInfo = await this.ensureProtocolV2RuntimeContext(contextTimeoutMs, {
       forceRefresh: options?.forceRuntimeContextRefresh,
     });
     const runtimeDeviceInfo = deviceInfo ?? this.state?.raw?.protocolV2DeviceInfo;
@@ -1413,9 +1438,13 @@ export class Device extends EventEmitter {
 
     let deviceStatus: DeviceStatus;
     try {
+      const statusTimeoutMs =
+        options?.deadlineAt !== undefined
+          ? getRemainingProtocolV2TimeoutMs(options.deadlineAt)
+          : timeoutMs;
       deviceStatus = await requestProtocolV2DeviceStatus({
         commands: this.commands,
-        timeoutMs,
+        timeoutMs: statusTimeoutMs,
       });
     } catch (error) {
       if (runtimeMode === undefined && isProtocolV2DeviceStatusUnsupportedError(error)) {
@@ -2091,7 +2120,7 @@ export class Device extends EventEmitter {
 
   async unlockDevice(
     pinType?: DeviceSessionPinType,
-    options?: ProtocolV2UiEventMetadata & { emitUiEvent?: boolean }
+    options?: ProtocolV2UiEventMetadata & { emitUiEvent?: boolean; timeoutMs?: number }
   ) {
     if (this.isProtocolV2()) {
       const requestedPinType = pinType ?? DeviceSessionPinType.Main;
@@ -2113,9 +2142,18 @@ export class Device extends EventEmitter {
         });
       }
       try {
-        await this.commands.typedCall('DeviceSessionAskPin', 'Success', {
-          type: requestedPinType,
-        });
+        if (options?.timeoutMs !== undefined) {
+          await this.commands.typedCall(
+            'DeviceSessionAskPin',
+            'Success',
+            { type: requestedPinType },
+            { timeoutMs: options.timeoutMs }
+          );
+        } else {
+          await this.commands.typedCall('DeviceSessionAskPin', 'Success', {
+            type: requestedPinType,
+          });
+        }
       } catch (error) {
         const errorText =
           error instanceof Error
@@ -2132,7 +2170,10 @@ export class Device extends EventEmitter {
         this.emit(DEVICE.PIN_ON_DEVICE_COMPLETE, this, completion);
       }
 
-      const status = await requestProtocolV2DeviceStatus({ commands: this.commands });
+      const status = await requestProtocolV2DeviceStatus({
+        commands: this.commands,
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      });
       return this.updateProtocolV2Status(status);
     }
 

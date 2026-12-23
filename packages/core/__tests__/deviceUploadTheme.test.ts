@@ -1,10 +1,12 @@
-import { HardwareErrorCode } from '@onekeyfe/hd-shared';
+import { EDeviceType, HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
 import { encode as encodeJpeg } from 'jpeg-js';
 
 import DeviceGetTheme from '../src/api/protocol-v2/DeviceGetTheme';
 import DeviceResetTheme from '../src/api/protocol-v2/DeviceResetTheme';
 import DeviceUploadTheme from '../src/api/protocol-v2/DeviceUploadTheme';
+import { runWithProtocolV2Deadline } from '../src/api/helpers/protocolV2TimeoutBudget';
+import { runMethodWithUnlockPolicy } from '../src/protocols/protocol-v2/unlockPolicyRunner';
 import DataManager from '../src/data-manager/DataManager';
 import { mapDeviceSettingsToState } from '../src/device/DeviceStateMapper';
 import { projectFeatures } from '../src/device/DeviceStateProjector';
@@ -157,7 +159,6 @@ function createThemeDeviceMock(options?: {
     },
     commands: {
       typedCall,
-      isProtocolV2BleTransport: () => options?.transportType === 'ble',
     },
     isProtocolV2: () => true,
     isBootloader: () => false,
@@ -781,7 +782,6 @@ describe('DeviceGetTheme', () => {
     const device = {
       commands: {
         typedCall,
-        isProtocolV2BleTransport: () => Boolean(options?.ble),
       },
       isProtocolV2: () => true,
       getCurrentFirmwareType: () => 'all',
@@ -896,9 +896,9 @@ describe('DeviceGetTheme', () => {
     expect(largeManifest.byteLength).toBeGreaterThan(900);
     expect(largeManifest.byteLength).toBeLessThanOrEqual(PRO2_THEME_MANIFEST_MAX_SIZE);
 
+    const bleSpy = jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native');
     const bleMock = createGetThemeDeviceMock({
       unlocked: true,
-      ble: true,
       manifestBytes: largeManifest,
     });
     const bleMethod = new DeviceGetTheme({ id: 1, payload: { method: 'deviceGetTheme' } });
@@ -906,6 +906,7 @@ describe('DeviceGetTheme', () => {
     bleMethod.device = bleMock.device as any;
 
     const bleRes = await bleMethod.run();
+    bleSpy.mockRestore();
     expect(bleRes.themeId).toBe('custom-ble-theme');
     expect(bleRes.manifestPresent).toBe(true);
     expect(bleMock.typedCall).toHaveBeenCalledWith(
@@ -978,5 +979,153 @@ describe('DeviceGetTheme', () => {
     await expect(unsupportedMethod.run()).rejects.toMatchObject({
       errorCode: HardwareErrorCode.DeviceNotSupportMethod,
     });
+  });
+
+  test('does not emit unhandledRejection when deadline expires before rejecting readback', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const preRejected = new Promise<void>((_, reject) => {
+        setTimeout(() => reject(new Error('late readback rejection')), 10);
+      });
+      await expect(runWithProtocolV2Deadline(preRejected, Date.now() - 1)).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.BleTimeoutError,
+      });
+
+      let now = 2_000_000;
+      const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+      const warn = jest.spyOn(getLogger(LoggerNames.Method), 'warn').mockImplementation(() => {});
+      const { device, typedCall } = createThemeDeviceMock();
+      typedCall.mockImplementation((name: string) => {
+        if (name === 'DeviceSettingsSet') {
+          now += 60;
+          return Promise.resolve({ message: { message: 'ok' } });
+        }
+        return Promise.reject(new Error(`Unexpected typedCall: ${name}`));
+      });
+      device.refreshProtocolV2SettingsAfterMutation = jest.fn(
+        () =>
+          new Promise<void>((_, reject) => {
+            setTimeout(() => reject(new Error('async readback error')), 10);
+          })
+      );
+
+      const reset = new DeviceResetTheme({
+        id: 1,
+        payload: { method: 'deviceResetTheme', timeoutMs: 50 },
+      });
+      reset.init();
+      reset.device = device as any;
+      const res = await reset.run();
+      nowSpy.mockRestore();
+
+      await new Promise(resolve => {
+        setTimeout(resolve, 25);
+      });
+      expect(res).toEqual({ themePath: null, message: 'ok' });
+      expect(warn).toHaveBeenCalled();
+      expect(device.refreshProtocolV2SettingsAfterMutation).not.toHaveBeenCalled();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  test('shares deadlineAt across pre-unlock and stops pipelined BLE writes when budget expires', async () => {
+    const getSettingsSpy = jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native');
+    let now = 3_000_000;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const scanJpeg = createJpegBase64(PRO2_THEME_HERO_ICON_SIZE, PRO2_THEME_HERO_ICON_SIZE, 0x33);
+      const { device, typedCall } = createThemeDeviceMock({ transportType: 'ble' });
+      (device as any).getCurrentDeviceType = () => EDeviceType.Pro2;
+      (device.commands as any).device = device;
+      let pipelineCallCount = 0;
+      typedCall.mockImplementation(
+        async (
+          name: string,
+          _resType: string,
+          params: { file?: { path: string; offset: number; total_size: number; data: Uint8Array } },
+          opts?: {
+            deadlineAt?: number;
+            fileWritePipeline?: {
+              next: () => Promise<unknown>;
+              onResponse: (resp: unknown) => void;
+            };
+          }
+        ) => {
+          if (name === 'DeviceStatusGet') {
+            return { message: { unlocked: false } };
+          }
+          if (name === 'FilesystemFileWrite' && opts?.fileWritePipeline && params.file) {
+            pipelineCallCount += 1;
+            expect(opts.deadlineAt).toBe(3_000_120);
+            now += 80;
+            const nextChunk = await opts.fileWritePipeline.next();
+            expect(nextChunk).toBeDefined();
+            now += 50;
+            await expect(opts.fileWritePipeline.next()).resolves.toBeUndefined();
+            const offset = params.file.offset + params.file.data.byteLength;
+            opts.fileWritePipeline.onResponse({
+              type: 'FilesystemFile',
+              message: {
+                path: params.file.path,
+                offset: params.file.offset,
+                total_size: params.file.total_size,
+                processed_byte: offset,
+              },
+            });
+            return {
+              type: 'FilesystemFile',
+              message: {
+                path: params.file.path,
+                offset: params.file.offset,
+                total_size: params.file.total_size,
+                processed_byte: offset,
+              },
+            };
+          }
+          if (name === 'DeviceSettingsSet') {
+            return { message: { message: 'ok' } };
+          }
+          return Promise.reject(new Error(`Unexpected typedCall: ${name}`));
+        }
+      );
+
+      const method = new DeviceUploadTheme({
+        id: 1,
+        payload: {
+          method: 'deviceUploadTheme',
+          heroIcons: { scan: scanJpeg },
+          timeoutMs: 120,
+          deadlineAt: now + 120,
+        },
+      });
+      method.postMessage = jest.fn();
+      method.init();
+      (device as any).updateProtocolV2Status = jest.fn((status: { unlocked?: boolean }) => {
+        if (typeof status?.unlocked === 'boolean') {
+          (device.state.status as any).unlocked = status.unlocked;
+        }
+        return device.state.status;
+      });
+      (device as any).unlockDevice = jest.fn(() => {
+        now += 10;
+        (device.state.status as any).unlocked = true;
+        return Promise.resolve({ unlocked: true });
+      });
+      method.device = device as any;
+
+      await expect(runMethodWithUnlockPolicy(method, device as any)).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.BleTimeoutError,
+      });
+      expect(pipelineCallCount).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+      getSettingsSpy.mockRestore();
+    }
   });
 });

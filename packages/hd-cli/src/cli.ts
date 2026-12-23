@@ -133,11 +133,12 @@ program
         connectId: globalOpts.connectId,
         timeoutMs,
         operationName: 'get-theme',
-        run: () =>
+        run: deadlineAt =>
           sdk.deviceGetTheme(globalOpts.connectId, {
             ...params,
             unlockOnLocked,
             timeoutMs,
+            ...(deadlineAt !== undefined ? { deadlineAt } : {}),
           }),
       });
       outputResult(globalOpts, result);
@@ -172,10 +173,11 @@ program
           connectId: globalOpts.connectId,
           timeoutMs: themeParams.timeoutMs,
           operationName: 'upload-theme',
-          run: () =>
+          run: deadlineAt =>
             sdk.deviceUploadTheme(globalOpts.connectId, {
               ...params,
               ...themeParams,
+              ...(deadlineAt !== undefined ? { deadlineAt } : {}),
             }),
         })
       );
@@ -195,10 +197,11 @@ program
         connectId: globalOpts.connectId,
         timeoutMs,
         operationName: 'reset-theme',
-        run: () =>
+        run: deadlineAt =>
           sdk.deviceResetTheme(globalOpts.connectId, {
             ...params,
             timeoutMs,
+            ...(deadlineAt !== undefined ? { deadlineAt } : {}),
           }),
       });
       outputResult(globalOpts, result);

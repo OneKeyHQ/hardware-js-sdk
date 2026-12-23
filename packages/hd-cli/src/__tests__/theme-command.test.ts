@@ -112,4 +112,35 @@ describe('upload-theme and reset-theme CLI commands', () => {
     ).resolves.toBe('ok');
     expect(cancel).toHaveBeenCalledTimes(1);
   });
+
+  test('shares deadlineAt and preserves confirmed upload-theme and reset-theme when readback times out', async () => {
+    for (const op of ['upload-theme', 'reset-theme'] as const) {
+      const cancel = jest.fn();
+      const observed: { deadlineAt?: number } = {};
+      const result = await runWithCliTimeout({
+        sdk: { cancel },
+        connectId: 'PRO2-SHARED',
+        timeoutMs: 80,
+        finalizeGraceMs: 40,
+        operationName: op,
+        run: async deadlineAt => {
+          observed.deadlineAt = deadlineAt;
+          // Delayed unlock (30ms) + confirmation (30ms) leaves 20ms for readback.
+          await new Promise(resolve => {
+            setTimeout(resolve, 60);
+          });
+          // Simulate slow post-confirmation readback capped cleanly at shared deadlineAt.
+          const remaining = Math.max(0, Number(deadlineAt) - Date.now());
+          await new Promise(resolve => {
+            setTimeout(resolve, remaining);
+          });
+          return { themePath: null, message: `${op}-confirmed` };
+        },
+      });
+
+      expect(typeof observed.deadlineAt).toBe('number');
+      expect(result).toEqual({ themePath: null, message: `${op}-confirmed` });
+      expect(cancel).not.toHaveBeenCalled();
+    }
+  });
 });

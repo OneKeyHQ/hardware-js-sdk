@@ -22,6 +22,7 @@ import {
 import { readProtocolV2File } from '../helpers/protocolV2FileRead';
 import {
   createProtocolV2Deadline,
+  getRemainingProtocolV2TimeoutMs,
   runWithProtocolV2Deadline,
 } from '../helpers/protocolV2TimeoutBudget';
 
@@ -32,6 +33,8 @@ export type DeviceGetThemeParams = {
    */
   unlockOnLocked?: boolean;
   timeoutMs?: number;
+  /** Optional epoch deadline (ms) shared across status read, unlock, and manifest readback. */
+  deadlineAt?: number;
 };
 
 export type DeviceGetThemeResponse = {
@@ -75,15 +78,23 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
   }
 
   init() {
-    const { unlockOnLocked = false, timeoutMs } = (this.payload ?? {}) as DeviceGetThemeParams;
+    const {
+      unlockOnLocked = false,
+      timeoutMs,
+      deadlineAt,
+    } = (this.payload ?? {}) as DeviceGetThemeParams;
     if (typeof unlockOnLocked !== 'boolean') {
       throw invalidParameter('Parameter [unlockOnLocked] must be a boolean.');
     }
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs <= 0)) {
       throw invalidParameter('Parameter [timeoutMs] must be a positive integer.');
     }
+    if (deadlineAt !== undefined && (!Number.isInteger(deadlineAt) || deadlineAt <= 0)) {
+      throw invalidParameter('Parameter [deadlineAt] must be a positive integer.');
+    }
 
-    this.params = { unlockOnLocked, timeoutMs };
+    this.params = { unlockOnLocked, timeoutMs, deadlineAt };
+    this.protocolV2DeadlineAt = deadlineAt ?? createProtocolV2Deadline(timeoutMs);
     // Never auto-unlock upfront: DeviceSettingsGet works without PIN when only default
     // theme is active, and silent callers can inspect themePath even while locked.
     this.unlockPolicy = 'none';
@@ -92,15 +103,21 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
   }
 
   async run(): Promise<DeviceGetThemeResponse> {
-    const protocolInfo = await this.device.ensureProtocolV2RuntimeContext();
+    const deadlineAt = this.protocolV2DeadlineAt ?? createProtocolV2Deadline(this.params.timeoutMs);
+    const contextTimeoutMs =
+      deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
+    const protocolInfo = await this.device.ensureProtocolV2RuntimeContext(contextTimeoutMs);
     if (!supportsProtocolV2Message(protocolInfo, DEVICE_SETTINGS_GET_MESSAGE_TYPE)) {
       throw createDeviceNotSupportMethodError(this.name, this.device.getCurrentFirmwareType());
     }
 
     this.throwIfAborted();
-    const deadlineAt = createProtocolV2Deadline(this.params.timeoutMs);
     const state = await runWithProtocolV2Deadline(
-      this.device.getDeviceState({ refreshSections: ['status', 'settings'] }),
+      () =>
+        this.device.getDeviceState({
+          refreshSections: ['status', 'settings'],
+          ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+        }),
       deadlineAt
     );
 
@@ -141,18 +158,26 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
           ? new ProtocolV2UiInteractionCoordinator(this.device, this.postMessage)
           : undefined;
       const unlockInteraction = uiCoordinator?.enterUnlockInteraction(this.name);
+      const unlockTimeoutMs =
+        deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
       const unlockStatus = await runWithProtocolV2Deadline(
-        this.device.unlockDevice(
-          DeviceSessionPinType.Any,
-          uiCoordinator
-            ? { emitUiEvent: false, interaction: unlockInteraction }
-            : {
-                source: 'unlock-coordinator',
-                reason: 'device-locked',
-                deviceOnly: true,
-                method: this.name,
-              }
-        ),
+        () =>
+          this.device.unlockDevice(
+            DeviceSessionPinType.Any,
+            uiCoordinator
+              ? {
+                  emitUiEvent: false,
+                  interaction: unlockInteraction,
+                  ...(unlockTimeoutMs !== undefined ? { timeoutMs: unlockTimeoutMs } : {}),
+                }
+              : {
+                  source: 'unlock-coordinator',
+                  reason: 'device-locked',
+                  deviceOnly: true,
+                  method: this.name,
+                  ...(unlockTimeoutMs !== undefined ? { timeoutMs: unlockTimeoutMs } : {}),
+                }
+          ),
         deadlineAt
       );
       if (unlockStatus?.unlocked !== true) {

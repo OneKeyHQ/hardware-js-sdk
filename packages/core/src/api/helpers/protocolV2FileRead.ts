@@ -13,8 +13,7 @@ import type { DeviceCommands } from '../../device/DeviceCommands';
 const MIN_FILE_READ_CHUNK_SIZE = 64;
 
 export type ProtocolV2FileReadOptions = {
-  commands: Pick<DeviceCommands, 'typedCall'> &
-    Partial<Pick<DeviceCommands, 'isProtocolV2BleTransport'>>;
+  commands: Pick<DeviceCommands, 'typedCall'>;
   path: string;
   offset?: number;
   totalSize?: number;
@@ -35,11 +34,9 @@ export type ProtocolV2FileReadResult = {
   lastMessage?: Record<string, unknown>;
 };
 
-export function getProtocolV2FileReadChunkLimit(
-  commands?: Partial<Pick<DeviceCommands, 'isProtocolV2BleTransport'>>
-): number {
+export function getProtocolV2FileReadChunkLimit(): number {
   const env = DataManager.getSettings('env');
-  if (commands?.isProtocolV2BleTransport?.() || (env && DataManager.isBleConnect(env))) {
+  if (env && DataManager.isBleConnect(env)) {
     return PROTOCOL_V2_BLE_FILE_READ_CHUNK_SIZE;
   }
   return PROTOCOL_V2_WEBUSB_FILE_CHUNK_SIZE;
@@ -99,21 +96,6 @@ function getDeviceTransferProgress(
   return Math.min(Math.max(Math.ceil((bytesAfterChunk / totalBytes) * 100), 1), 99);
 }
 
-async function typedCallWithDeadline<TMessage = Record<string, unknown>>(
-  commands: Pick<DeviceCommands, 'typedCall'>,
-  requestType: Parameters<DeviceCommands['typedCall']>[0],
-  responseType: Parameters<DeviceCommands['typedCall']>[1],
-  params: Parameters<DeviceCommands['typedCall']>[2],
-  deadlineAt: number | undefined
-): Promise<{ message?: TMessage }> {
-  if (deadlineAt === undefined) {
-    return commands.typedCall(requestType, responseType, params) as Promise<{ message?: TMessage }>;
-  }
-  return commands.typedCall(requestType, responseType, params, {
-    timeoutMs: getRemainingProtocolV2TimeoutMs(deadlineAt),
-  }) as Promise<{ message?: TMessage }>;
-}
-
 /** Reads a Protocol V2 file across chunked FilesystemFileRead calls. */
 export async function readProtocolV2File(
   options: ProtocolV2FileReadOptions & { allowMissing: true }
@@ -133,16 +115,20 @@ export async function readProtocolV2File({
   deadlineAt,
   throwIfAborted,
 }: ProtocolV2FileReadOptions): Promise<ProtocolV2FileReadResult | null> {
-  const chunkSize = normalizeChunkSize(chunkLen, getProtocolV2FileReadChunkLimit(commands));
+  const chunkSize = normalizeChunkSize(chunkLen, getProtocolV2FileReadChunkLimit());
   let totalLength = Number.isFinite(requestedLength) && requestedLength > 0 ? requestedLength : 0;
 
   if (totalLength === 0) {
     throwIfAborted?.();
-    const pathInfoRes = await typedCallWithDeadline<{
-      exist?: boolean;
-      size?: unknown;
-      directory?: boolean;
-    }>(commands, 'FilesystemPathInfoQuery', 'FilesystemPathInfo', { path }, deadlineAt);
+    const pathInfoRes =
+      deadlineAt !== undefined
+        ? await commands.typedCall(
+            'FilesystemPathInfoQuery',
+            'FilesystemPathInfo',
+            { path },
+            { timeoutMs: getRemainingProtocolV2TimeoutMs(deadlineAt) }
+          )
+        : await commands.typedCall('FilesystemPathInfoQuery', 'FilesystemPathInfo', { path });
     if (!pathInfoRes.message?.exist && allowMissing) {
       return null;
     }
@@ -178,23 +164,23 @@ export async function readProtocolV2File({
     const readLen = Math.min(chunkSize, totalLength - read);
     const offset = startOffset + read;
     const progress = uiPercentage ?? getDeviceTransferProgress(read, read + readLen, totalLength);
-    const res = await typedCallWithDeadline<Record<string, unknown>>(
-      commands,
-      'FilesystemFileRead',
-      'FilesystemFile',
-      {
-        file: {
-          path,
-          offset,
-          total_size: 0,
-        },
-        chunk_len: readLen,
-        ui_percentage: progress,
+    const fileRequest = {
+      file: {
+        path,
+        offset,
+        total_size: 0,
       },
-      deadlineAt
-    );
+      chunk_len: readLen,
+      ui_percentage: progress,
+    };
+    const res =
+      deadlineAt !== undefined
+        ? await commands.typedCall('FilesystemFileRead', 'FilesystemFile', fileRequest, {
+            timeoutMs: getRemainingProtocolV2TimeoutMs(deadlineAt),
+          })
+        : await commands.typedCall('FilesystemFileRead', 'FilesystemFile', fileRequest);
     const data = toUint8Array(res.message?.data);
-    lastMessage = res.message;
+    lastMessage = res.message as Record<string, unknown> | undefined;
 
     if (data.byteLength === 0) {
       throw ERRORS.TypedError(

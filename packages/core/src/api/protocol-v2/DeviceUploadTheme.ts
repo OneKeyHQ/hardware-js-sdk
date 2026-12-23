@@ -43,6 +43,8 @@ export type DeviceUploadThemeParams = {
   heroIcons?: DeviceUploadThemeHeroIcons;
   chunkSize?: number;
   timeoutMs?: number;
+  /** Optional epoch deadline (ms) shared across pre-unlock, transfer, confirmation, and readback. */
+  deadlineAt?: number;
 };
 
 export type DeviceUploadThemeResponse = {
@@ -78,6 +80,7 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
       heroIcons,
       chunkSize,
       timeoutMs,
+      deadlineAt,
     } = this.payload;
 
     if (chunkSize !== undefined && (!Number.isInteger(chunkSize) || chunkSize <= 0)) {
@@ -85,6 +88,9 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     }
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs <= 0)) {
       throw invalidParameter('Parameter [timeoutMs] must be a positive integer.');
+    }
+    if (deadlineAt !== undefined && (!Number.isInteger(deadlineAt) || deadlineAt <= 0)) {
+      throw invalidParameter('Parameter [deadlineAt] must be a positive integer.');
     }
 
     let encodedIcons: Pro2ThemeHeroIconsEncodedInput | undefined;
@@ -130,7 +136,9 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
       heroIcons,
       chunkSize,
       timeoutMs,
+      deadlineAt,
     };
+    this.protocolV2DeadlineAt = deadlineAt ?? createProtocolV2Deadline(timeoutMs);
     this.unlockPolicy = 'unlock-before-run';
     // Theme uploads write to storage and apply settings via DeviceSettingsSet; either PIN
     // may authorize this device-management action.
@@ -139,8 +147,10 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     this.useDevicePassphraseState = false;
   }
 
-  private async assertCapabilities() {
-    const protocolInfo = await this.device.ensureProtocolV2RuntimeContext();
+  private async assertCapabilities(deadlineAt?: number) {
+    const contextTimeoutMs =
+      deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
+    const protocolInfo = await this.device.ensureProtocolV2RuntimeContext(contextTimeoutMs);
     const hasFileWrite = supportsProtocolV2Message(
       protocolInfo,
       FILESYSTEM_FILE_WRITE_MESSAGE_TYPE
@@ -160,9 +170,9 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
       throw invalidParameter('Theme package data has not been initialized.');
     }
 
-    await this.assertCapabilities();
+    const deadlineAt = this.protocolV2DeadlineAt ?? createProtocolV2Deadline(this.params.timeoutMs);
+    await this.assertCapabilities(deadlineAt);
     this.throwIfAborted();
-    const deadlineAt = createProtocolV2Deadline(this.params.timeoutMs);
 
     await writeProtocolV2File({
       commands: this.device.commands,
@@ -219,7 +229,10 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     let settingsRefreshed = false;
     try {
       await runWithProtocolV2Deadline(
-        this.device.refreshProtocolV2SettingsAfterMutation(),
+        () =>
+          this.device.refreshProtocolV2SettingsAfterMutation(
+            deadlineAt !== undefined ? { deadlineAt } : undefined
+          ),
         deadlineAt
       );
       settingsRefreshed = true;
