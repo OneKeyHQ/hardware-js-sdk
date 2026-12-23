@@ -497,4 +497,35 @@ describe('Protocol V2 file write pipeline', () => {
     await expect(result).rejects.toThrow('BLE deadline FilesystemFileWrite');
     expect(device.writeFrame.mock.calls.length).toBeLessThan(6);
   });
+
+  test('preserves transport timeout error when deadline expires between chunks with replies pending', async () => {
+    const device = createDevice();
+    let now = 5_000_000;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    const timeoutError = Object.assign(new Error('BLE operation timed out'), {
+      name: 'HardwareError',
+      errorCode: 713,
+    });
+    const read = device.readFrame.getMockImplementation();
+    device.readFrame.mockImplementation(() => {
+      now += 60;
+      return Promise.resolve(read());
+    });
+    const createTimeoutError = jest.fn(() => timeoutError);
+    try {
+      const session = createSession(device, { createTimeoutError });
+      const { result } = runPipeline(session, chunksOf(8, 2), {
+        timeoutMs: 100,
+        deadlineAt: now + 50,
+      });
+
+      await expect(result).rejects.toBe(timeoutError);
+      await expect(result).rejects.not.toEqual(
+        expect.objectContaining({ name: 'ProtocolV2LinkError', code: 'frame' })
+      );
+      expect(device.writeFrame.mock.calls[0][1].signal.aborted).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { PRO2_THEME_HERO_ICON_FILES } from '@onekeyfe/hd-core';
+import { HardwareErrorCode } from '@onekeyfe/hd-shared';
 
 import type {
   DeviceUploadThemeHeroIcons,
@@ -169,6 +170,27 @@ export function buildUploadThemeParams(opts: UploadThemeCliOptions): DeviceUploa
   return result;
 }
 
+function createOperationTimeoutError(operationName: string, timeoutMs: number): Error {
+  const error = new Error(`${operationName} timed out after ${timeoutMs}ms.`);
+  (error as Error & { code?: string }).code = 'OPERATION_TIMEOUT';
+  return error;
+}
+
+function isTimeoutFailure(code: unknown, message: unknown): boolean {
+  if (
+    code === 'OPERATION_TIMEOUT' ||
+    code === 'response-timeout' ||
+    code === HardwareErrorCode.BleTimeoutError ||
+    code === String(HardwareErrorCode.BleTimeoutError)
+  ) {
+    return true;
+  }
+  return (
+    typeof message === 'string' &&
+    /\b(?:operation timed out|response timeout|connection has timed out)\b/i.test(message)
+  );
+}
+
 export async function runWithCliTimeout<T>({
   sdk,
   connectId,
@@ -206,12 +228,30 @@ export async function runWithCliTimeout<T>({
         } catch {
           // Best-effort SDK cancellation once the CLI operation deadline elapses.
         }
-        const error = new Error(`${operationName} timed out after ${timeoutMs}ms.`);
-        (error as Error & { code?: string }).code = 'OPERATION_TIMEOUT';
-        reject(error);
+        reject(createOperationTimeoutError(operationName, timeoutMs));
       }, timeoutMs + graceMs);
     });
-    return await Promise.race([pending, deadline]);
+    const result = await Promise.race([pending, deadline]);
+    if (
+      result &&
+      typeof result === 'object' &&
+      (result as { success?: unknown }).success === false
+    ) {
+      const { payload } = result as { payload?: { code?: unknown; error?: unknown } };
+      if (isTimeoutFailure(payload?.code, payload?.error)) {
+        throw createOperationTimeoutError(operationName, timeoutMs);
+      }
+    }
+    return result;
+  } catch (error) {
+    const candidate = error as { code?: unknown; errorCode?: unknown; message?: unknown } | null;
+    if (
+      candidate?.code !== 'OPERATION_TIMEOUT' &&
+      isTimeoutFailure(candidate?.errorCode ?? candidate?.code, candidate?.message)
+    ) {
+      throw createOperationTimeoutError(operationName, timeoutMs);
+    }
+    throw error;
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { HardwareErrorCode } from '@onekeyfe/hd-shared';
 
 import { program } from '../cli';
 import { buildUploadThemeParams, parsePositiveInt, runWithCliTimeout } from '../themeCommand';
@@ -140,6 +141,32 @@ describe('upload-theme and reset-theme CLI commands', () => {
 
       expect(typeof observed.deadlineAt).toBe('number');
       expect(result).toEqual({ themePath: null, message: `${op}-confirmed` });
+      expect(cancel).not.toHaveBeenCalled();
+    }
+  });
+
+  test('normalizes SDK timeout payloads returned during finalize grace period to OPERATION_TIMEOUT', async () => {
+    for (const payload of [
+      { code: HardwareErrorCode.BleTimeoutError, error: 'Operation timed out.' },
+      { code: 'response-timeout', error: 'Protocol V2 response timeout after 80ms' },
+    ]) {
+      const cancel = jest.fn();
+      const err = await runWithCliTimeout({
+        sdk: { cancel },
+        connectId: 'PRO2-PIN-TIMEOUT',
+        timeoutMs: 60,
+        finalizeGraceMs: 80,
+        operationName: 'get-theme',
+        run: async () => {
+          await new Promise(resolve => {
+            setTimeout(resolve, 75);
+          });
+          return { success: false, payload };
+        },
+      }).catch(e => e);
+
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error & { code?: string }).code).toBe('OPERATION_TIMEOUT');
       expect(cancel).not.toHaveBeenCalled();
     }
   });

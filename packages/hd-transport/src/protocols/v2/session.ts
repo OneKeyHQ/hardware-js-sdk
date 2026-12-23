@@ -608,6 +608,12 @@ export class ProtocolV2Session {
         transportFailure = error;
         throw error;
       });
+    const raiseTimeoutError = (): never => {
+      abortController.abort();
+      const timeoutError = this.createCallTimeoutError(name, timeoutMs);
+      transportFailure = timeoutError;
+      throw timeoutError;
+    };
     // ACKs and skipped frames must not extend the wait for an in-flight chunk's response.
     let progressDeadline = 0;
     const markProgress = () => {
@@ -624,7 +630,7 @@ export class ProtocolV2Session {
 
     const sendChunk = async (request: Record<string, unknown>) => {
       if (overallDeadline !== undefined && overallDeadline <= Date.now()) {
-        throw this.createCallTimeoutError(name, timeoutMs);
+        raiseTimeoutError();
       }
       const chunk = parseFileWriteChunk(request);
       if (path !== undefined && (chunk.path !== path || chunk.totalSize !== totalSize)) {
@@ -667,8 +673,7 @@ export class ProtocolV2Session {
 
       while (inFlight.length > 0) {
         if (overallDeadline !== undefined && overallDeadline <= Date.now()) {
-          abortController.abort();
-          throw this.createCallTimeoutError(name, timeoutMs);
+          raiseTimeoutError();
         }
         // Floor at 1 ms: withProtocolTimeout treats 0 as "no timeout", so an expired deadline
         // must still time out.
