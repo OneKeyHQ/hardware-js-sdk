@@ -16,3 +16,178 @@ enum DeviceSettingsPage {
 message ViewVerifyPage {
   optional string multisig_policy = 10;
 }
+
+// Experimental Pro 2 V3 leanSPHINCS + ECDSA dual-sign demo (PRO2_PQ_DEMO, USB Protocol V2, devnet 31337).
+// Also retains Starknet schema from commit 533821205 on top of pinned submodules/firmware-pro2.
+enum MessageType {
+  MessageType_StarknetGetPublicKey = 12500;
+  MessageType_StarknetPublicKey = 12501;
+  MessageType_StarknetSignTx = 12502;
+  MessageType_StarknetSignedTx = 12503;
+  MessageType_StarknetExportPrivacyViewingKey = 12504;
+  MessageType_StarknetPrivacyViewingKey = 12505;
+  MessageType_StarknetGetAddress = 12506;
+  MessageType_StarknetAddress = 12507;
+  MessageType_StarknetCalldataRequest = 12508;
+  MessageType_StarknetCalldataAck = 12509;
+  MessageType_EthereumPQCreateSessionOneKey = 20130;
+  MessageType_EthereumPQSignTransferOneKey = 20131;
+  MessageType_EthereumPQChunkOneKey = 20132;
+  MessageType_EthereumPQChunkAckOneKey = 20133;
+  MessageType_EthereumPQDoneOneKey = 20134;
+}
+
+enum StarknetPublicKeyType {
+  SECP256K1 = 0;
+  STARK = 1;
+}
+
+enum StarknetPrivacyViewingKeyDerivation {
+  STARKNET_PRIVACY_VIEWING_KEY_DERIVATION_UNSPECIFIED = 0;
+  STARKNET_PRIVACY_VIEWING_KEY_DERIVATION_ACCOUNT_LEAF_V1 = 1;
+}
+
+enum StarknetDAMode {
+  STARKNET_DA_MODE_L1 = 0;
+  STARKNET_DA_MODE_L2 = 1;
+}
+
+message StarknetGetPublicKey {
+  repeated uint32 address_n = 1 [packed = false];
+  optional bool show_display = 2;
+  optional StarknetPublicKeyType type = 3 [default = STARK];
+}
+
+message StarknetPublicKey {
+  required bytes public_key = 1;
+}
+
+message StarknetGetAddress {
+  repeated uint32 address_n = 1 [packed = false];
+  optional bool show_display = 2;
+  required StarknetPublicKeyType public_key_type = 3;
+  required bytes class_hash = 4;
+  required bytes contract_address_salt = 5;
+  repeated bytes constructor_calldata = 6;
+}
+
+message StarknetAddress {
+  required string address = 1;
+}
+
+message StarknetExportPrivacyViewingKey {
+  repeated uint32 address_n = 1 [packed = false];
+  required StarknetPublicKeyType public_key_type = 2;
+  required bytes chain_id = 3;
+  required bytes account_address = 6;
+  required bytes pool_address = 4;
+  required StarknetPrivacyViewingKeyDerivation derivation_version = 5;
+}
+
+message StarknetPrivacyViewingKey {
+  required bytes viewing_key = 1;
+}
+
+message StarknetResourceBounds {
+  required uint64 max_amount = 1;
+  required bytes max_price_per_unit = 2;
+}
+
+message StarknetResourceBoundsMapping {
+  required StarknetResourceBounds l1_gas = 1;
+  required StarknetResourceBounds l2_gas = 2;
+  required StarknetResourceBounds l1_data_gas = 3;
+}
+
+message StarknetInvokeV3 {
+  required bytes sender_address = 1;
+  required uint32 calldata_count = 2;
+  repeated bytes account_deployment_data = 3;
+  repeated bytes proof_facts = 4;
+}
+
+message StarknetDeployAccountV3 {
+  required bytes class_hash = 1;
+  required bytes contract_address_salt = 2;
+  repeated bytes constructor_calldata = 3;
+  optional bytes expected_contract_address = 4;
+}
+
+message StarknetSignTx {
+  repeated uint32 address_n = 1 [packed = false];
+  required StarknetPublicKeyType public_key_type = 2;
+  optional uint32 version = 3 [default = 3];
+  required bytes chain_id = 4;
+  required bytes nonce = 5;
+  required StarknetResourceBoundsMapping resource_bounds = 6;
+  optional uint64 tip = 7 [default = 0];
+  repeated bytes paymaster_data = 8;
+  optional StarknetDAMode nonce_data_availability_mode = 9 [default = STARKNET_DA_MODE_L1];
+  optional StarknetDAMode fee_data_availability_mode = 10 [default = STARKNET_DA_MODE_L1];
+  optional StarknetPrivacyViewingKeyDerivation privacy_viewing_key_derivation_version = 11;
+  optional StarknetInvokeV3 invoke_v3 = 20;
+  optional StarknetDeployAccountV3 deploy_account_v3 = 21;
+}
+
+message StarknetCalldataRequest {
+  required uint32 offset = 1;
+  required uint32 count = 2;
+}
+
+message StarknetCalldataAck {
+  repeated bytes calldata = 1;
+}
+
+message StarknetSignedTx {
+  required bytes transaction_hash = 1;
+  required bytes signature = 2;
+}
+
+message EthereumPQCreateSessionOneKey {
+  repeated uint32 address_n = 1;
+  required bytes expected_address = 2;
+  required uint32 chain_id = 3;
+  required bytes account = 4;
+  required bytes token = 5;
+}
+
+message EthereumPQSignTransferOneKey {
+  repeated uint32 address_n = 1;
+  required bytes expected_address = 2;
+  required uint32 chain_id = 3;
+  required bytes account = 4;
+  required bytes token = 5;
+  required bytes session_id = 6;
+  required bytes recipient = 7;
+  required uint32 amount = 8;
+  required uint32 account_nonce = 9;
+  required uint32 nonce = 10;
+  required uint32 gas_limit = 11;
+  required uint32 max_gas_fee = 12;
+  required uint32 max_priority_fee = 13;
+}
+
+message EthereumPQChunkOneKey {
+  required bytes session_id = 1;
+  required uint32 kind = 2;
+  required uint32 total = 3;
+  required uint32 offset = 4;
+  required bytes payload = 5;
+}
+
+message EthereumPQChunkAckOneKey {
+  required bytes session_id = 1;
+  required uint32 kind = 2;
+  required uint32 next_offset = 3;
+}
+
+message EthereumPQDoneOneKey {
+  required bytes session_id = 1;
+  required uint32 kind = 2;
+  required bytes owner = 3;
+  required string algorithm = 4;
+  optional bytes unsigned_hash = 5;
+  optional bytes r = 6;
+  optional bytes s = 7;
+  optional uint32 y_parity = 8;
+}

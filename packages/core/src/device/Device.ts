@@ -1546,16 +1546,21 @@ export class Device extends EventEmitter {
       return;
     }
     const originalSession = this.originalDescriptor.session;
-    const upcomingSession = descriptor.session;
+    const upcomingSession =
+      descriptor.session === undefined && this.deviceAcquired && this.keepSession
+        ? originalSession
+        : descriptor.session;
 
     if (originalSession !== upcomingSession) {
       this.originalDescriptor.session = upcomingSession;
     }
 
     if (forceUpdate) {
-      // Enumerated descriptors may omit protocolType, so preserve an actively probed value.
+      // Enumerated descriptors may omit protocolType or an active local USB session
+      // (e.g. WebUSB enumerate), so preserve actively held session metadata.
       this.originalDescriptor = {
         ...descriptor,
+        session: upcomingSession,
         protocolType: descriptor.protocolType ?? this.originalDescriptor.protocolType,
       };
     }

@@ -67,6 +67,8 @@ export type { AllNetworkAddressParams, AllNetworkGetAddressParams } from './allN
 
 export type { EVMAddress, EVMGetAddressParams } from './evmGetAddress';
 export type { EVMPublicKey, EVMGetPublicKeyParams } from './evmGetPublicKey';
+export type { EVMPQCreateSessionParams, EVMPQSession } from './evmPQCreateSession';
+export type { EVMPQSignTransferParams, EVMPQSignedTransfer } from './evmPQSignTransfer';
 export type { EVMSignMessageParams } from './evmSignMessage';
 export type { EVMSignMessageEIP712Params } from './evmSignMessageEIP712';
 export type {
