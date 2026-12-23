@@ -118,7 +118,7 @@ describe('EVMPQCreateSession', () => {
       {
         address_n: [0x8000002c, 0x8000003c, 0x80000000, 0, 0],
         expected_address: OWNER_HEX,
-        chain_id: 31337,
+        chain_id: '31337',
         account: ACCOUNT_HEX,
         token: TOKEN_HEX,
       }
@@ -135,9 +135,47 @@ describe('EVMPQCreateSession', () => {
     );
   });
 
+  test('supports dynamic EVM chainIds and derivation paths (e.g. Sepolia 11155111 SLIP-44, Base Sepolia 84532, Mainnet 1)', () => {
+    const sepolia = new EVMPQCreateSession({
+      id: 1,
+      payload: {
+        method: 'evmPQCreateSession',
+        path: "m/44'/1'/0'/0/3",
+        chainId: '11155111',
+        expectedAddress: OWNER,
+        account: ACCOUNT,
+        token: TOKEN,
+      },
+    });
+    sepolia.init();
+    expect(sepolia.params).toEqual({
+      address_n: [0x8000002c, 0x80000001, 0x80000000, 0, 3],
+      expected_address: OWNER_HEX,
+      chain_id: '11155111',
+      account: ACCOUNT_HEX,
+      token: TOKEN_HEX,
+    });
+
+    const baseSepolia = new EVMPQCreateSession({
+      id: 2,
+      payload: {
+        method: 'evmPQCreateSession',
+        path: "m/44'/60'/0'/0/0",
+        chainId: 84532,
+        expectedAddress: OWNER,
+        account: ACCOUNT,
+        token: TOKEN,
+      },
+    });
+    baseSepolia.init();
+    expect(baseSepolia.params.chain_id).toBe('84532');
+  });
+
   test.each([
-    ['wrong path', { path: "m/44'/60'/0'/0/1" }],
-    ['wrong chainId', { chainId: 1 }],
+    ['too long path', { path: "m/44'/60'/0'/0/0/1" }],
+    ['fractional path', { path: "m/44'/60'/0.5'/0/0" }],
+    ['zero chainId', { chainId: 0 }],
+    ['unsafe chainId number', { chainId: 2 ** 53 }],
     ['zero expectedAddress', { expectedAddress: `0x${'00'.repeat(20)}` }],
     ['zero account', { account: `0x${'00'.repeat(20)}` }],
     ['zero token', { token: `0x${'00'.repeat(20)}` }],
@@ -297,17 +335,17 @@ describe('EVMPQSignTransfer', () => {
       {
         address_n: [0x8000002c, 0x8000003c, 0x80000000, 0, 0],
         expected_address: OWNER_HEX,
-        chain_id: 31337,
+        chain_id: '31337',
         account: ACCOUNT_HEX,
         token: TOKEN_HEX,
         session_id: SESSION_HEX,
         recipient: OWNER_HEX,
-        amount: 1_000_000,
-        account_nonce: 0,
-        nonce: 7,
-        gas_limit: 1_000_000,
-        max_gas_fee: 2_000_000_000,
-        max_priority_fee: 100_000_000,
+        amount: '1000000',
+        account_nonce: '0',
+        nonce: '7',
+        gas_limit: '1000000',
+        max_gas_fee: '2000000000',
+        max_priority_fee: '100000000',
       }
     );
 
@@ -326,13 +364,43 @@ describe('EVMPQSignTransfer', () => {
     });
   });
 
+  test('supports dynamic recipient, chainId, accountNonce, fees, and uint256 _be fields', () => {
+    const recipient = `0x${'99'.repeat(20)}`;
+    const method = createMethod({
+      path: "m/44'/1'/0'/0/0",
+      chainId: 11155111,
+      recipient,
+      amount: (10n ** 18n).toString(),
+      accountNonce: 21,
+      nonce: '4294967329',
+      gasLimit: 500_000,
+      maxGasFee: (2n ** 70n + 42n).toString(),
+      maxPriorityFee: '0',
+    });
+    method.init();
+    expect(method.params).toEqual({
+      address_n: [0x8000002c, 0x80000001, 0x80000000, 0, 0],
+      expected_address: OWNER_HEX,
+      chain_id: '11155111',
+      account: ACCOUNT_HEX,
+      token: TOKEN_HEX,
+      session_id: SESSION_HEX,
+      recipient: '99'.repeat(20),
+      amount: '1000000000000000000',
+      account_nonce: '21',
+      nonce: '4294967329',
+      gas_limit: '500000',
+      max_gas_fee_be: '40000000000000002a',
+      max_priority_fee: '0',
+    });
+  });
+
   test.each([
-    ['recipient differs from owner', { recipient: TOKEN }],
-    ['amount != 1_000_000', { amount: 2 }],
-    ['accountNonce != 0', { accountNonce: 1 }],
-    ['gasLimit != 1_000_000', { gasLimit: 21000 }],
-    ['maxGasFee != 2_000_000_000', { maxGasFee: 1 }],
-    ['maxPriorityFee != 100_000_000', { maxPriorityFee: 1 }],
+    ['zero chainId', { chainId: 0 }],
+    ['bad recipient hex', { recipient: '0x1234' }],
+    ['zero gasLimit', { gasLimit: 0 }],
+    ['maxPriorityFee > maxGasFee', { maxGasFee: 100, maxPriorityFee: 101 }],
+    ['amount overflows uint256', { amount: (2n ** 256n).toString() }],
     ['negative nonce', { nonce: -1 }],
   ])('rejects invalid transfer params (%s)', (_label, overrides) => {
     const method = createMethod(overrides);

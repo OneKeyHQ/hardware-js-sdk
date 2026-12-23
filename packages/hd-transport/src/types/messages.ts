@@ -5570,7 +5570,7 @@ export type StarknetSignedTx = {
 export type EthereumPQCreateSessionOneKey = {
   address_n: number[];
   expected_address: string;
-  chain_id: number;
+  chain_id: UintType;
   account: string;
   token: string;
 };
@@ -5579,17 +5579,21 @@ export type EthereumPQCreateSessionOneKey = {
 export type EthereumPQSignTransferOneKey = {
   address_n: number[];
   expected_address: string;
-  chain_id: number;
+  chain_id: UintType;
   account: string;
   token: string;
   session_id: string;
   recipient: string;
-  amount: UintType;
-  account_nonce: number;
-  nonce: number;
-  gas_limit: number;
-  max_gas_fee: number;
-  max_priority_fee: number;
+  amount?: UintType;
+  account_nonce?: UintType;
+  nonce: UintType;
+  gas_limit: UintType;
+  max_gas_fee?: UintType;
+  max_priority_fee?: UintType;
+  amount_be?: string;
+  account_nonce_be?: string;
+  max_gas_fee_be?: string;
+  max_priority_fee_be?: string;
 };
 
 // EthereumPQChunkOneKey

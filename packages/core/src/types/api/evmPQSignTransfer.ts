@@ -3,17 +3,17 @@ import type { CommonParams, Response } from '../params';
 export type EVMPQSignTransferParams = {
   path?: string | number[];
   expectedAddress: string;
-  chainId?: number;
+  chainId?: number | string;
   account: string;
   token: string;
   sessionId: string;
   recipient?: string;
-  amount?: number;
-  accountNonce?: number;
-  nonce: number;
-  gasLimit?: number;
-  maxGasFee?: number;
-  maxPriorityFee?: number;
+  amount?: string | number;
+  accountNonce?: string | number;
+  nonce: string | number;
+  gasLimit?: string | number;
+  maxGasFee?: string | number;
+  maxPriorityFee?: string | number;
 };
 
 export type EVMPQSignedTransfer = {

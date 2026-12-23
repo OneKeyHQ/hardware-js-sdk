@@ -213,6 +213,13 @@ const TYPE_PATCH = {
   'TonSignData.timestamp': UINT_TYPE,
   'StarknetResourceBounds.max_amount': UINT_TYPE,
   'StarknetSignTx.tip': UINT_TYPE,
+  'EthereumPQCreateSessionOneKey.chain_id': UINT_TYPE,
+  'EthereumPQSignTransferOneKey.chain_id': UINT_TYPE,
+  'EthereumPQSignTransferOneKey.account_nonce': UINT_TYPE,
+  'EthereumPQSignTransferOneKey.nonce': UINT_TYPE,
+  'EthereumPQSignTransferOneKey.gas_limit': UINT_TYPE,
+  'EthereumPQSignTransferOneKey.max_gas_fee': UINT_TYPE,
+  'EthereumPQSignTransferOneKey.max_priority_fee': UINT_TYPE,
 };
 
 const DEFINITION_PATCH = {

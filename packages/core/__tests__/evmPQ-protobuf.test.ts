@@ -65,7 +65,7 @@ describe('Ethereum PQ protobuf messages (protocol V2)', () => {
     });
   });
 
-  test('sign transfer request encodes and decodes with exact uint32 parameters', () => {
+  test('sign transfer request encodes and decodes uint64 defaults and uint256 _be fields', () => {
     const method = new EVMPQSignTransfer({
       id: 1,
       payload: {
@@ -97,6 +97,55 @@ describe('Ethereum PQ protobuf messages (protocol V2)', () => {
       gas_limit: 1_000_000,
       max_gas_fee: 2_000_000_000,
       max_priority_fee: 100_000_000,
+      amount_be: null,
+      account_nonce_be: null,
+      max_gas_fee_be: null,
+      max_priority_fee_be: null,
+    });
+
+    const largeMethod = new EVMPQSignTransfer({
+      id: 2,
+      payload: {
+        method: 'evmPQSignTransfer',
+        path: "m/44'/1'/0'/0/3",
+        chainId: '11155111',
+        expectedAddress: OWNER,
+        account: ACCOUNT,
+        token: TOKEN,
+        sessionId: SESSION_ID,
+        recipient: `0x${'00'.repeat(20)}`,
+        amount: (2n ** 256n - 1n).toString(),
+        accountNonce: (2n ** 64n).toString(),
+        nonce: '4294967329',
+        gasLimit: '7000000',
+        maxGasFee: (2n ** 70n + 42n).toString(),
+        maxPriorityFee: '0',
+      },
+    });
+    largeMethod.init();
+    const largeDecoded = roundTrip(
+      'EthereumPQSignTransferOneKey',
+      largeMethod.params as unknown as Record<string, unknown>
+    );
+
+    expect(largeDecoded).toEqual({
+      address_n: [0x8000002c, 0x80000001, 0x80000000, 0, 3],
+      expected_address: OWNER.slice(2),
+      chain_id: 11155111,
+      account: ACCOUNT.slice(2),
+      token: TOKEN.slice(2),
+      session_id: SESSION_ID.slice(2),
+      recipient: '00'.repeat(20),
+      amount: null,
+      account_nonce: null,
+      nonce: 4294967329,
+      gas_limit: 7000000,
+      max_gas_fee: null,
+      max_priority_fee: 0,
+      amount_be: 'ff'.repeat(32),
+      account_nonce_be: '010000000000000000',
+      max_gas_fee_be: '40000000000000002a',
+      max_priority_fee_be: null,
     });
   });
 

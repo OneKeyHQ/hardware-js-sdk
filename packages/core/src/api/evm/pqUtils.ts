@@ -2,7 +2,7 @@ import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
 import DataManager from '../../data-manager/DataManager';
 import { invalidParameter } from '../helpers/paramsValidator';
-import { validatePath } from '../helpers/pathUtils';
+import { validateStrictPath } from '../helpers/pathUtils';
 
 import type {
   EthereumPQChunkAckOneKey,
@@ -33,6 +33,10 @@ export const PQ_ADDRESS_BYTES = 20;
 export const PQ_HASH_BYTES = 32;
 
 const PQ_ZERO_ADDRESS = '00'.repeat(PQ_ADDRESS_BYTES);
+export const PQ_UINT64_MAX = BigInt('0xffffffffffffffff');
+export const PQ_UINT256_MAX = BigInt(
+  '0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'
+);
 
 export function normalizeFixedHexBytes(
   value: unknown,
@@ -83,28 +87,77 @@ export function validatePQPath(path: unknown): number[] {
   if (path === undefined) {
     return [...PQ_FIXED_PATH];
   }
-  const addressN = validatePath(path as string | number[], 5);
-  if (
-    addressN.length !== PQ_FIXED_PATH.length ||
-    addressN.some((segment, index) => segment !== PQ_FIXED_PATH[index])
-  ) {
-    throw invalidParameter("PQ demo requires fixed path m/44'/60'/0'/0/0");
+  const addressN = validateStrictPath(path as string | number[], 1);
+  if (addressN.length > 5) {
+    throw invalidParameter('PQ transfer path supports at most 5 BIP-32 levels');
   }
   return addressN;
+}
+
+export function parsePQBigInt(
+  value: unknown,
+  fieldName: string,
+  min = 0n,
+  max = PQ_UINT256_MAX
+): bigint {
+  let parsed: bigint;
+  if (typeof value === 'bigint') {
+    parsed = value;
+  } else if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) {
+      throw invalidParameter(`${fieldName} must be a safe integer number or decimal string`);
+    }
+    parsed = BigInt(value);
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw invalidParameter(`${fieldName} must be a non-negative integer`);
+    }
+    parsed = BigInt(trimmed);
+  } else {
+    throw invalidParameter(`${fieldName} must be an integer value`);
+  }
+
+  if (parsed < min || parsed > max) {
+    throw invalidParameter(`${fieldName} must be between ${min.toString()} and ${max.toString()}`);
+  }
+  return parsed;
+}
+
+export function encodePQUint64(value: unknown, fieldName: string, min = 0n): string {
+  return parsePQBigInt(value, fieldName, min, PQ_UINT64_MAX).toString(10);
+}
+
+export function encodePQUint256Pair(
+  value: unknown,
+  fieldName: string
+): { value: bigint; small?: string; large?: string } {
+  const big = parsePQBigInt(value, fieldName, 0n, PQ_UINT256_MAX);
+  if (big <= PQ_UINT64_MAX) {
+    return {
+      value: big,
+      small: big.toString(10),
+    };
+  }
+  let hex = big.toString(16);
+  if (hex.length % 2 !== 0) {
+    hex = `0${hex}`;
+  }
+  return {
+    value: big,
+    large: hex,
+  };
 }
 
 export function validatePQBindingParams(payload: Record<string, unknown>): {
   address_n: number[];
   expected_address: string;
-  chain_id: number;
+  chain_id: string;
   account: string;
   token: string;
 } {
   const addressN = validatePQPath(payload.path);
-  const chainId = payload.chainId === undefined ? PQ_CHAIN_ID : Number(payload.chainId);
-  if (!Number.isSafeInteger(chainId) || chainId !== PQ_CHAIN_ID) {
-    throw invalidParameter(`PQ demo requires chainId ${PQ_CHAIN_ID}`);
-  }
+  const chainId = encodePQUint64(payload.chainId ?? PQ_CHAIN_ID, 'chainId', 1n);
 
   const expectedAddress = normalizeFixedHexBytes(
     payload.expectedAddress,
@@ -134,25 +187,10 @@ export function validatePQBindingParams(payload: Record<string, unknown>): {
   return {
     address_n: addressN,
     expected_address: expectedAddress,
-    chain_id: PQ_CHAIN_ID,
+    chain_id: chainId,
     account,
     token,
   };
-}
-
-export function validateExactUint32(
-  value: unknown,
-  expected: number | undefined,
-  fieldName: string
-): number {
-  const numeric = Number(value);
-  if (!Number.isSafeInteger(numeric) || numeric < 0 || numeric > 0xffffffff) {
-    throw invalidParameter(`${fieldName} must be a valid uint32`);
-  }
-  if (expected !== undefined && numeric !== expected) {
-    throw invalidParameter(`${fieldName} must equal ${expected}`);
-  }
-  return numeric;
 }
 
 export function assertPQUsbTransport(device: Pick<Device, 'isProtocolV2'>): void {

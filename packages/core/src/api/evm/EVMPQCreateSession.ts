@@ -27,7 +27,7 @@ export default class EVMPQCreateSession extends BaseMethod<EthereumPQCreateSessi
       { name: 'expectedAddress', type: 'string', required: true },
       { name: 'account', type: 'string', required: true },
       { name: 'token', type: 'string', required: true },
-      { name: 'chainId', type: 'number' },
+      { name: 'chainId', type: 'uint' },
       { name: 'keepSession', type: 'boolean' },
     ]);
 

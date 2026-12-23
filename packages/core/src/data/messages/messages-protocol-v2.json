@@ -14261,7 +14261,7 @@
         },
         "chain_id": {
           "rule": "required",
-          "type": "uint32",
+          "type": "uint64",
           "id": 3
         },
         "account": {
@@ -14293,7 +14293,7 @@
         },
         "chain_id": {
           "rule": "required",
-          "type": "uint32",
+          "type": "uint64",
           "id": 3
         },
         "account": {
@@ -14317,34 +14317,46 @@
           "id": 7
         },
         "amount": {
-          "rule": "required",
-          "type": "uint32",
+          "type": "uint64",
           "id": 8
         },
         "account_nonce": {
-          "rule": "required",
-          "type": "uint32",
+          "type": "uint64",
           "id": 9
         },
         "nonce": {
           "rule": "required",
-          "type": "uint32",
+          "type": "uint64",
           "id": 10
         },
         "gas_limit": {
           "rule": "required",
-          "type": "uint32",
+          "type": "uint64",
           "id": 11
         },
         "max_gas_fee": {
-          "rule": "required",
-          "type": "uint32",
+          "type": "uint64",
           "id": 12
         },
         "max_priority_fee": {
-          "rule": "required",
-          "type": "uint32",
+          "type": "uint64",
           "id": 13
+        },
+        "amount_be": {
+          "type": "bytes",
+          "id": 14
+        },
+        "account_nonce_be": {
+          "type": "bytes",
+          "id": 15
+        },
+        "max_gas_fee_be": {
+          "type": "bytes",
+          "id": 16
+        },
+        "max_priority_fee_be": {
+          "type": "bytes",
+          "id": 17
         }
       }
     },

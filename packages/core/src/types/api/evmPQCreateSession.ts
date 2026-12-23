@@ -3,7 +3,7 @@ import type { CommonParams, Response } from '../params';
 export type EVMPQCreateSessionParams = {
   path?: string | number[];
   expectedAddress: string;
-  chainId?: number;
+  chainId?: number | string;
   account: string;
   token: string;
 };
