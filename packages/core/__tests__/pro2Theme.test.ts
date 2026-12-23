@@ -170,4 +170,52 @@ describe('pro2Theme utilities', () => {
       })
     ).toThrow('RGB565');
   });
+
+  test('builds palette-only and hero-icon theme packages without global TextEncoder', () => {
+    const icon = encodePro2ThemeHeroIcon(
+      createSolidRgba(PRO2_THEME_HERO_ICON_WIDTH, PRO2_THEME_HERO_ICON_HEIGHT)
+    );
+    const expectedPalette = buildPro2ThemePackageFromEncodedIcons({
+      id: 'cyber-green',
+      portfolioColors: ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6'],
+      portfolioOtherColor: '#64748b',
+      portfolioGradient: true,
+    });
+    const expectedWithIcon = buildPro2ThemePackageFromEncodedIcons({
+      id: 'softies-αβ',
+      portfolioGradient: false,
+      heroIcons: { scan: icon },
+    });
+
+    const originalTextEncoder = globalThis.TextEncoder;
+    Object.defineProperty(globalThis, 'TextEncoder', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      expect(
+        buildPro2ThemePackageFromEncodedIcons({
+          id: 'cyber-green',
+          portfolioColors: ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6'],
+          portfolioOtherColor: '#64748b',
+          portfolioGradient: true,
+        })
+      ).toEqual(expectedPalette);
+
+      expect(
+        buildPro2ThemePackageFromEncodedIcons({
+          id: 'softies-αβ',
+          portfolioGradient: false,
+          heroIcons: { scan: icon },
+        })
+      ).toEqual(expectedWithIcon);
+    } finally {
+      Object.defineProperty(globalThis, 'TextEncoder', {
+        value: originalTextEncoder,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

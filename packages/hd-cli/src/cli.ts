@@ -15,7 +15,7 @@ import { selectSearchDevice } from './deviceSelection';
 import { getCanonicalDeviceState, getCompatibleFeatures } from './deviceStateCommands';
 import { createSDK, disposeSDK } from './sdk';
 import { clearSessionFromKeychain, preloadSessionFromKeychain } from './session';
-import { buildUploadThemeParams, parsePositiveInt } from './themeCommand';
+import { buildUploadThemeParams, parsePositiveInt, runWithCliTimeout } from './themeCommand';
 
 import type {
   DeviceStateScope,
@@ -142,9 +142,16 @@ program
     runCommand({}, async ({ sdk, globalOpts, params }) => {
       const themeParams = buildUploadThemeParams(opts);
       const output = await runAssetUploadWithProgress(sdk, 'Theme transfer', () =>
-        sdk.deviceUploadTheme(globalOpts.connectId, {
-          ...params,
-          ...themeParams,
+        runWithCliTimeout({
+          sdk,
+          connectId: globalOpts.connectId,
+          timeoutMs: themeParams.timeoutMs,
+          operationName: 'upload-theme',
+          run: () =>
+            sdk.deviceUploadTheme(globalOpts.connectId, {
+              ...params,
+              ...themeParams,
+            }),
         })
       );
       outputResult(globalOpts, output);
@@ -157,9 +164,17 @@ program
   .option('--timeout <ms>', 'Operation timeout in milliseconds')
   .action((opts: { timeout?: string }) =>
     runCommand({}, async ({ sdk, globalOpts, params }) => {
-      const result = await sdk.deviceResetTheme(globalOpts.connectId, {
-        ...params,
-        timeoutMs: opts.timeout ? parsePositiveInt(opts.timeout, '--timeout') : undefined,
+      const timeoutMs = opts.timeout ? parsePositiveInt(opts.timeout, '--timeout') : undefined;
+      const result = await runWithCliTimeout({
+        sdk,
+        connectId: globalOpts.connectId,
+        timeoutMs,
+        operationName: 'reset-theme',
+        run: () =>
+          sdk.deviceResetTheme(globalOpts.connectId, {
+            ...params,
+            timeoutMs,
+          }),
       });
       outputResult(globalOpts, result);
     })

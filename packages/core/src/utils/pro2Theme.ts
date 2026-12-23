@@ -1,7 +1,6 @@
-import { Buffer } from 'buffer';
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
-import { buildPro2HostAssetPackage } from './pro2HostAssetPackage';
+import { buildPro2HostAssetPackage, encodeUtf8 } from './pro2HostAssetPackage';
 import { encodePro2Image } from './pro2Wallpaper';
 
 import type { Pro2HostAssetPackageEntry } from './pro2HostAssetPackage';
@@ -201,7 +200,7 @@ export function buildPro2ThemeManifest(input: Pro2ThemeManifestInput): {
   }
 
   const json = JSON.stringify(manifest);
-  const bytes = Uint8Array.from(Buffer.from(json, 'utf8'));
+  const bytes = encodeUtf8(json);
   if (bytes.byteLength > PRO2_THEME_MANIFEST_MAX_SIZE) {
     throw invalidParameter(
       `Serialized theme.json (${bytes.byteLength} bytes) exceeds the firmware ${PRO2_THEME_MANIFEST_MAX_SIZE}-byte limit.`

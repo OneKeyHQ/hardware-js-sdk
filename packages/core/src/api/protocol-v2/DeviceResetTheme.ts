@@ -5,6 +5,11 @@ import { supportsProtocolV2Message } from '../../protocols/protocol-v2/features'
 import { LoggerNames, getLogger } from '../../utils';
 import { BaseMethod } from '../BaseMethod';
 import { invalidParameter } from '../helpers/filesystemValidation';
+import {
+  createProtocolV2Deadline,
+  getRemainingProtocolV2TimeoutMs,
+  runWithProtocolV2Deadline,
+} from '../helpers/protocolV2TimeoutBudget';
 
 export type DeviceResetThemeParams = {
   timeoutMs?: number;
@@ -53,18 +58,28 @@ export default class DeviceResetTheme extends BaseMethod<DeviceResetThemeParams>
     }
 
     this.throwIfAborted();
+    const deadlineAt = createProtocolV2Deadline(this.params.timeoutMs);
+    const confirmTimeoutMs =
+      deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
     const response = await this.device.commands.typedCall(
       'DeviceSettingsSet',
       'Success',
       {
         settings: { theme_path: '' },
       },
-      this.params.timeoutMs !== undefined ? { timeoutMs: this.params.timeoutMs } : undefined
+      confirmTimeoutMs !== undefined ? { timeoutMs: confirmTimeoutMs } : undefined
     );
+
+    // Clear any cached themePath immediately after confirmed reset so a read-back
+    // timeout or omitted optional theme_path cannot retain the removed theme.
+    this.device.updateState?.({ settings: { themePath: null } }, 'settings-write');
 
     let settingsRefreshed = false;
     try {
-      await this.device.refreshProtocolV2SettingsAfterMutation();
+      await runWithProtocolV2Deadline(
+        this.device.refreshProtocolV2SettingsAfterMutation(),
+        deadlineAt
+      );
       settingsRefreshed = true;
     } catch (error) {
       // The theme is already reset on device. A transient read-back failure

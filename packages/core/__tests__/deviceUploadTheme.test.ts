@@ -5,6 +5,9 @@ import { encode as encodeJpeg } from 'jpeg-js';
 import DeviceResetTheme from '../src/api/protocol-v2/DeviceResetTheme';
 import DeviceUploadTheme from '../src/api/protocol-v2/DeviceUploadTheme';
 import DataManager from '../src/data-manager/DataManager';
+import { mapDeviceSettingsToState } from '../src/device/DeviceStateMapper';
+import { projectFeatures } from '../src/device/DeviceStateProjector';
+import { DeviceStateStore, createEmptyDeviceState } from '../src/device/DeviceStateStore';
 import { UI_REQUEST } from '../src/events/ui-request';
 import { LoggerNames, getLogger } from '../src/utils';
 import {
@@ -475,5 +478,225 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
       message: 'ok',
     });
     expect(warn).toHaveBeenCalled();
+  });
+
+  test('invalidates cached themePath via settings-write before readback in reset and upload even if DeviceSettingsGet fails or omits theme_path', async () => {
+    const warn = jest.spyOn(getLogger(LoggerNames.Method), 'warn').mockImplementation(() => {});
+
+    const runWithStore = async (action: 'reset' | 'upload', omitThemePathOnReadback = false) => {
+      const store = new DeviceStateStore({
+        ...createEmptyDeviceState({ deviceType: 'pro2' as any, serialNo: 'PRO2-001' }),
+        protocol: 'V2',
+        status: {
+          mode: 'normal',
+          initialized: true,
+          unlocked: true,
+          firmwarePresent: true,
+          backupRequired: null,
+          noBackup: null,
+          unfinishedBackup: null,
+          recoveryMode: null,
+          passphraseProtection: null,
+          pinProtection: null,
+          attachToPinEnabled: null,
+          unlockedAttachPin: null,
+        },
+        settings: {
+          ...createEmptyDeviceState().settings,
+          themePath: PRO2_THEME_MANIFEST_PATH,
+        },
+      });
+      const updateSpy = jest.fn((patch: any, source: any) => {
+        store.update(patch, source);
+      });
+      const typedCall = jest.fn(
+        (
+          name: string,
+          _res?: string,
+          params?: { file?: { path: string; offset: number; total_size: number; data: Uint8Array } }
+        ) => {
+          if (name === 'FilesystemFileWrite' && params?.file) {
+            return Promise.resolve({
+              message: {
+                path: params.file.path,
+                offset: params.file.offset,
+                total_size: params.file.total_size,
+                processed_byte: params.file.offset + params.file.data.byteLength,
+              },
+            });
+          }
+          if (name === 'DeviceSettingsSet') {
+            return Promise.resolve({ message: { message: 'ok' } });
+          }
+          return Promise.reject(new Error(`Unexpected typedCall: ${name}`));
+        }
+      );
+
+      const deviceMock: any = {
+        get state() {
+          return store.getState();
+        },
+        commands: {
+          typedCall,
+          isProtocolV2BleTransport: () => false,
+        },
+        isProtocolV2: () => true,
+        isBootloader: () => false,
+        isRomloader: () => false,
+        getCurrentFirmwareType: () => 'all',
+        toMessageObject: () => ({ connectId: 'connect-id', features: {} }),
+        updateState: updateSpy,
+        ensureProtocolV2RuntimeContext: jest.fn(() =>
+          Promise.resolve({
+            supported_messages: [60412, 60805],
+          })
+        ),
+        refreshProtocolV2SettingsAfterMutation: jest.fn(() => {
+          expect(store.getState()?.settings.themePath).toBeNull();
+          if (!omitThemePathOnReadback) {
+            return Promise.reject(new Error('DeviceSettingsGet timeout'));
+          }
+          store.update(mapDeviceSettingsToState({ brightness: 80 } as any), 'settings-read');
+          return Promise.resolve();
+        }),
+      };
+
+      const method =
+        action === 'reset'
+          ? new DeviceResetTheme({ id: 1, payload: { method: 'deviceResetTheme' } })
+          : new DeviceUploadTheme({
+              id: 2,
+              payload: { method: 'deviceUploadTheme', portfolioGradient: false },
+            });
+      method.postMessage = jest.fn();
+      method.init();
+      method.device = deviceMock;
+
+      const res = await method.run();
+      return { res, store, updateSpy };
+    };
+
+    const resetTimeout = await runWithStore('reset', false);
+    expect(resetTimeout.res).toEqual({ themePath: null, message: 'ok' });
+    expect(resetTimeout.updateSpy).toHaveBeenCalledWith(
+      { settings: { themePath: null } },
+      'settings-write'
+    );
+    const resetState = resetTimeout.store.getState();
+    expect(resetState?.settings.themePath).toBeNull();
+    expect(resetState).toBeDefined();
+    if (resetState) {
+      expect(projectFeatures(resetState).themePath).toBeNull();
+    }
+    expect(warn).toHaveBeenCalled();
+
+    const uploadTimeout = await runWithStore('upload', false);
+    expect((uploadTimeout.res as any).themePath).toBeNull();
+    expect(uploadTimeout.updateSpy).toHaveBeenCalledWith(
+      { settings: { themePath: null } },
+      'settings-write'
+    );
+    const uploadState = uploadTimeout.store.getState();
+    expect(uploadState?.settings.themePath).toBeNull();
+    expect(uploadState).toBeDefined();
+    if (uploadState) {
+      expect(projectFeatures(uploadState).themePath).toBeNull();
+    }
+
+    const omittedThemePath = await runWithStore('reset', true);
+    expect(omittedThemePath.res).toEqual({ themePath: null, message: 'ok' });
+    const omittedState = omittedThemePath.store.getState();
+    expect(omittedState?.settings.themePath).toBeNull();
+    expect(omittedState).toBeDefined();
+    if (omittedState) {
+      expect(projectFeatures(omittedState).themePath).toBeNull();
+    }
+  });
+
+  test('enforces a single shared timeoutMs budget across upload chunks, confirmation, and readback', async () => {
+    const warn = jest.spyOn(getLogger(LoggerNames.Method), 'warn').mockImplementation(() => {});
+    let now = 1_000_000;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const observedTimeouts: Array<{ name: string; timeoutMs?: number }> = [];
+      const { device, typedCall } = createThemeDeviceMock();
+
+      typedCall.mockImplementation(
+        (
+          name: string,
+          _resType: string,
+          params: { file?: { path: string; offset: number; total_size: number; data: Uint8Array } },
+          callOpts?: { timeoutMs?: number }
+        ) => {
+          observedTimeouts.push({ name, timeoutMs: callOpts?.timeoutMs });
+          now += 15;
+          if (name === 'FilesystemFileWrite' && params.file) {
+            return Promise.resolve({
+              message: {
+                path: params.file.path,
+                offset: params.file.offset,
+                total_size: params.file.total_size,
+                processed_byte: params.file.offset + params.file.data.byteLength,
+              },
+            });
+          }
+          if (name === 'DeviceSettingsSet') {
+            return Promise.resolve({ message: { message: 'ok' } });
+          }
+          return Promise.reject(new Error(`Unexpected typedCall: ${name}`));
+        }
+      );
+
+      device.refreshProtocolV2SettingsAfterMutation = jest.fn(
+        () =>
+          new Promise<void>(() => {
+            // Hang indefinitely to verify bounded readback respects remaining timeoutMs budget.
+          })
+      );
+
+      const method = new DeviceUploadTheme({
+        id: 1,
+        payload: {
+          method: 'deviceUploadTheme',
+          portfolioGradient: true,
+          chunkSize: 4096,
+          timeoutMs: 200,
+        },
+      });
+      method.postMessage = jest.fn();
+      method.init();
+      method.device = device as any;
+
+      const res = await method.run();
+
+      const writeCall = observedTimeouts.find(entry => entry.name === 'FilesystemFileWrite');
+      const setCall = observedTimeouts.find(entry => entry.name === 'DeviceSettingsSet');
+      expect(writeCall?.timeoutMs).toBeLessThanOrEqual(200);
+      expect(setCall?.timeoutMs).toBeLessThan(Number(writeCall?.timeoutMs));
+      expect(res.themePath).toBeNull();
+      expect(warn).toHaveBeenCalled();
+
+      // When total write time already exceeds timeoutMs, confirmation never starts.
+      observedTimeouts.length = 0;
+      const expiredMethod = new DeviceUploadTheme({
+        id: 2,
+        payload: {
+          method: 'deviceUploadTheme',
+          portfolioGradient: true,
+          chunkSize: 4096,
+          timeoutMs: 60,
+        },
+      });
+      expiredMethod.postMessage = jest.fn();
+      expiredMethod.init();
+      expiredMethod.device = device as any;
+
+      await expect(expiredMethod.run()).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.BleTimeoutError,
+      });
+      expect(observedTimeouts.some(entry => entry.name === 'DeviceSettingsSet')).toBe(false);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

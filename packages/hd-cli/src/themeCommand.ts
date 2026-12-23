@@ -168,3 +168,46 @@ export function buildUploadThemeParams(opts: UploadThemeCliOptions): DeviceUploa
 
   return result;
 }
+
+export async function runWithCliTimeout<T>({
+  sdk,
+  connectId,
+  timeoutMs,
+  operationName,
+  run,
+}: {
+  sdk: { cancel?: (connectId?: string) => void };
+  connectId?: string;
+  timeoutMs?: number;
+  operationName: string;
+  run: () => Promise<T>;
+}): Promise<T> {
+  const pending = run();
+  if (timeoutMs === undefined) {
+    return pending;
+  }
+
+  // Observe late rejections if the overall CLI timeout resolves the race first.
+  pending.catch(() => undefined);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        try {
+          sdk.cancel?.(connectId);
+        } catch {
+          // Best-effort SDK cancellation once the CLI operation deadline elapses.
+        }
+        const error = new Error(`${operationName} timed out after ${timeoutMs}ms.`);
+        (error as Error & { code?: string }).code = 'OPERATION_TIMEOUT';
+        reject(error);
+      }, timeoutMs);
+    });
+    return await Promise.race([pending, deadline]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}

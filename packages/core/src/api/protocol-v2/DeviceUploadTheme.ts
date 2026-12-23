@@ -26,6 +26,11 @@ import {
   createProtocolV2AssetFileWriteRecovery,
   writeProtocolV2File,
 } from '../helpers/protocolV2FileWrite';
+import {
+  createProtocolV2Deadline,
+  getRemainingProtocolV2TimeoutMs,
+  runWithProtocolV2Deadline,
+} from '../helpers/protocolV2TimeoutBudget';
 
 export type DeviceUploadThemeHeroIcons = Partial<Record<Pro2ThemeHeroIconKey, string>>;
 
@@ -157,6 +162,7 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
 
     await this.assertCapabilities();
     this.throwIfAborted();
+    const deadlineAt = createProtocolV2Deadline(this.params.timeoutMs);
 
     await writeProtocolV2File({
       commands: this.device.commands,
@@ -166,6 +172,7 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
       chunkSize: this.params.chunkSize,
       bleChunkSizeLimit: PRO2_THEME_BLE_CHUNK_SIZE,
       timeoutMs: this.params.timeoutMs,
+      deadlineAt,
       maxChunkRetries: 3,
       recoverConnection: createProtocolV2AssetFileWriteRecovery(this),
       overwrite: true,
@@ -194,18 +201,27 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
       operation: this.name,
     });
 
+    const confirmTimeoutMs =
+      deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
     const response = await this.device.commands.typedCall(
       'DeviceSettingsSet',
       'Success',
       {
         settings: { theme_path: PRO2_THEME_PACKAGE_PATH },
       },
-      this.params.timeoutMs !== undefined ? { timeoutMs: this.params.timeoutMs } : undefined
+      confirmTimeoutMs !== undefined ? { timeoutMs: confirmTimeoutMs } : undefined
     );
+
+    // Invalidate any previously cached themePath immediately after confirmed write so a
+    // failed or partial DeviceSettingsGet cannot keep reporting stale theme metadata.
+    this.device.updateState?.({ settings: { themePath: null } }, 'settings-write');
 
     let settingsRefreshed = false;
     try {
-      await this.device.refreshProtocolV2SettingsAfterMutation();
+      await runWithProtocolV2Deadline(
+        this.device.refreshProtocolV2SettingsAfterMutation(),
+        deadlineAt
+      );
       settingsRefreshed = true;
     } catch (error) {
       // The theme is already applied. A transient read-back failure must not

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { program } from '../cli';
-import { buildUploadThemeParams, parsePositiveInt } from '../themeCommand';
+import { buildUploadThemeParams, parsePositiveInt, runWithCliTimeout } from '../themeCommand';
 
 describe('upload-theme and reset-theme CLI commands', () => {
   test('registers upload-theme and reset-theme commands on CLI program', () => {
@@ -73,5 +73,35 @@ describe('upload-theme and reset-theme CLI commands', () => {
     );
     expect(() => buildUploadThemeParams({ heroIcon: ['scan'] })).toThrow('Invalid --hero-icon');
     expect(() => parsePositiveInt('0', '--timeout')).toThrow('positive integer');
+  });
+
+  test('enforces single overall --timeout deadline across unlock, upload, confirm, and readback', async () => {
+    const cancel = jest.fn();
+    const err = await runWithCliTimeout({
+      sdk: { cancel },
+      connectId: 'PRO2-123',
+      timeoutMs: 40,
+      operationName: 'upload-theme',
+      run: () =>
+        new Promise(() => {
+          // Simulate unlock / confirmation / readback exceeding overall CLI deadline.
+        }),
+    }).catch(e => e);
+
+    expect(cancel).toHaveBeenCalledWith('PRO2-123');
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error & { code?: string }).code).toBe('OPERATION_TIMEOUT');
+    expect((err as Error).message).toContain('40ms');
+
+    await expect(
+      runWithCliTimeout({
+        sdk: { cancel },
+        connectId: 'PRO2-123',
+        timeoutMs: 500,
+        operationName: 'reset-theme',
+        run: () => Promise.resolve('ok'),
+      })
+    ).resolves.toBe('ok');
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 });
