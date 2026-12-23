@@ -25,6 +25,17 @@ import type { ThirdPartyBleDeviceInfo } from '@onekeyfe/hwk-desktop-noble-ble';
 const isStandardHwkError = (error: unknown): error is { code: number } =>
   isHardwareErrorCode((error as { code?: unknown })?.code);
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw (
+    signal.reason ??
+    createHwkError({
+      code: HardwareErrorCode.UserAborted,
+      message: 'User aborted operation',
+    })
+  );
+}
+
 export interface TrezorElectronBleConnectorOptions {
   transport?: TrezorElectronBleTransport;
   transportOptions?: TrezorElectronBleTransportOptions;
@@ -103,7 +114,7 @@ export class TrezorElectronBleConnector extends TrezorConnectorBase {
       // Rethrowing the caught error (typed `unknown`) as-is is intentional.
       // eslint-disable-next-line @typescript-eslint/no-throw-literal
       if (isStandardHwkError(error)) throw error;
-      connectSignal?.throwIfAborted();
+      throwIfAborted(connectSignal);
       const reason = error instanceof Error ? error.message : String(error);
       // Preserve message-only failures from older preloads and custom transports.
       const code = /\bdevice not found\b/i.test(reason)
@@ -159,7 +170,7 @@ export class TrezorElectronBleConnector extends TrezorConnectorBase {
         try {
           return await session.initialize();
         } catch (error) {
-          connectSignal?.throwIfAborted();
+          throwIfAborted(connectSignal);
           throw timeoutError ?? error;
         } finally {
           initializing = false;

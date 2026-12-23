@@ -497,7 +497,7 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     const response = new Promise<Uint8Array>((resolve, reject) => {
       const readers = this._pendingReaders.get(connectId) ?? [];
       const timeout =
-        timeoutMs !== undefined
+        timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
           ? setTimeout(() => {
               this._log('error', 'ble.read.timeout', { connectId, timeoutMs });
               cancel?.(
@@ -538,8 +538,12 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     return { response, cancel };
   }
 
-  /** Timeout is opt-in; omitted timeout stays unbounded for human-in-the-loop THP reads. */
-  async read(connectId: string, timeoutMs?: number, signal?: AbortSignal): Promise<Uint8Array> {
+  /** Defaults to 10s for direct callers; pass `timeoutMs = 0` for unbounded THP reads (#15026). */
+  async read(
+    connectId: string,
+    timeoutMs = DEFAULT_EXCHANGE_TIMEOUT_MS,
+    signal?: AbortSignal
+  ): Promise<Uint8Array> {
     return this._queueRead(connectId, timeoutMs, signal).response;
   }
 

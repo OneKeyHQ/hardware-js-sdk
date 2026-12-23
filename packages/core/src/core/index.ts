@@ -30,7 +30,7 @@ import { LoggerNames, enableLog, getLogger, setLoggerPostMessage, wait } from '.
 import {
   canonicalizeCoreBleConnectId,
   getCoreConnectIdKey,
-  matchesCoreConnectId,
+  matchesUnqualifiedCoreConnectId,
 } from '../utils/bleConnectId';
 import {
   findDefectiveBatchDevice,
@@ -1683,8 +1683,8 @@ const cleanup = (uiPromises: PendingUiPromises, connectId?: string) => {
             ? { commType: uiPromise.data.originalDescriptor.commType }
             : undefined;
         return (
-          matchesCoreConnectId(uiPromise.data?.mainId, connectId, matchOptions) ||
-          matchesCoreConnectId(uiPromise.data?.getConnectId(), connectId, matchOptions)
+          matchesUnqualifiedCoreConnectId(uiPromise.data?.mainId, connectId, matchOptions) ||
+          matchesUnqualifiedCoreConnectId(uiPromise.data?.getConnectId(), connectId, matchOptions)
         );
       })
     : uiPromises.splice(0);

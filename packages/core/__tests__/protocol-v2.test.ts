@@ -11126,7 +11126,7 @@ describe('Protocol V2 explicit USB device selection', () => {
 
     expect(createDevice).toHaveBeenCalledTimes(1);
     expect(createDevice).toHaveBeenCalledWith(pro2Descriptor, undefined);
-    expect(checkDevicePool).toHaveBeenCalledWith(undefined, 'PR9999999999');
+    expect(checkDevicePool).toHaveBeenCalledWith(undefined, 'PR9999999999', pro2Descriptor);
     expect(result.deviceList).toEqual([pro2Device]);
     expect(result.devices).toEqual({ PR9999999999: pro2Device });
   });

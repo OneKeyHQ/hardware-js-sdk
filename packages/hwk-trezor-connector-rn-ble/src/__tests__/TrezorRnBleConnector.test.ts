@@ -310,8 +310,38 @@ describe('TrezorRnBleConnector', () => {
     expect(readArgs).toEqual([
       ['safe-7', 10_000, undefined],
       ['safe-7', 120_000, undefined],
-      ['safe-7', undefined, undefined],
+      ['safe-7', 0, undefined],
     ]);
+  });
+
+  it('connects and aborts cleanly when AbortSignal lacks throwIfAborted (RN 0.73.7)', async () => {
+    const transport: TrezorBleTransport = {
+      scan: jest.fn().mockResolvedValue([]),
+      connect: jest.fn().mockResolvedValue({ id: 'safe-7', name: 'Trezor Safe 7' }),
+      disconnect: jest.fn(),
+    };
+    const connector = new TrezorRnBleConnector({
+      transportFactory: async () => transport,
+      deviceSessionFactory: () =>
+        ({
+          initialize: async () => ({ vendor: 'trezor.io', device_id: 'safe-7', model: 'T3W1' }),
+          call: jest.fn(),
+        } as never),
+    });
+
+    const live = new AbortController();
+    Object.defineProperty(live.signal, 'throwIfAborted', { value: undefined });
+    await expect(connector.connect('safe-7', { signal: live.signal })).resolves.toMatchObject({
+      sessionId: 'safe-7',
+    });
+
+    const aborted = new AbortController();
+    aborted.abort();
+    Object.defineProperty(aborted.signal, 'throwIfAborted', { value: undefined });
+    Object.defineProperty(aborted.signal, 'reason', { value: undefined });
+    await expect(connector.connect('safe-7', { signal: aborted.signal })).rejects.toMatchObject({
+      code: HardwareErrorCode.UserAborted,
+    });
   });
 
   it('forwards AbortSignal to transport.connect and memoizes concurrent _ensureTransport calls', async () => {

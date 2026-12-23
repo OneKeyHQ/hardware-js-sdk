@@ -379,7 +379,7 @@ export abstract class TrezorConnectorBase implements IConnector {
 
   async connect(deviceId?: string, options?: ConnectorConnectOptions): Promise<ConnectorSession> {
     const signal = options?.signal;
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     this.log('info', 'connector.connect.start', { deviceId });
     const device = await this.resolveDevice(deviceId);
     this.log('info', 'connector.connect.deviceResolved', {
@@ -399,7 +399,7 @@ export abstract class TrezorConnectorBase implements IConnector {
       (this.pendingBleConnects.has(attempt) &&
         (claimedLink || !this.sessions.has(device.connectId)));
     const assertCurrent = () => {
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       if (this.closeOnLinkFailure && !this.pendingBleConnects.has(attempt)) {
         throw createHwkError({
           code: HardwareErrorCode.DeviceDisconnected,
@@ -485,7 +485,7 @@ export abstract class TrezorConnectorBase implements IConnector {
       ) {
         await transport.close?.().catch(() => undefined);
       }
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       if (initDisconnectError && isUiCancelledError(error)) {
         throw initDisconnectError;
       }
@@ -1199,4 +1199,15 @@ function errorToLog(error: unknown) {
     };
   }
   return String(error);
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw (
+    signal.reason ??
+    createHwkError({
+      code: HardwareErrorCode.UserAborted,
+      message: 'User aborted operation',
+    })
+  );
 }

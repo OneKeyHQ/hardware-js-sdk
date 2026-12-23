@@ -356,6 +356,37 @@ describe('Core BLE connectId canonicalization & isolation', () => {
     });
   });
 
+  test('lowlevel targeted cancel for WebBLE does not abort or clear UI of an unrelated BLE task with assigned device', async () => {
+    setEnv('lowlevel');
+    mockTx();
+    await withCore(async core => {
+      const ctx = (core as any).getCoreContext();
+      const bleDev = Device.fromDescriptor(desc(HEX_U, 'ble'));
+      bleDev.mainId = HEX_U;
+      const intrSpy = jest.spyOn(bleDev, 'interruptionFromUser').mockResolvedValue(undefined);
+      const m = mkM(101, HEX_U);
+      m.setDevice(bleDev);
+      const task = ctx.requestQueue.createTask(m);
+      task.callPromise = createDeferred<void>();
+      const ui = createDeferred<any>('RECEIVE_PIN', bleDev);
+      ctx.uiPromises.push(ui);
+
+      cancel(ctx, HEX_L);
+
+      expect(ctx.requestQueue.getRequestTasksIdByConnectId(HEX_L)).toEqual([]);
+      expect(task.method.abortSignal?.aborted).toBe(false);
+      expect(ctx.requestQueue.getTask(task.id)).toBe(task);
+      expect(intrSpy).not.toHaveBeenCalled();
+      expect(ctx.uiPromises).toEqual([ui]);
+
+      cancel(ctx, HEX_U);
+      await expect(task.callPromise.promise).rejects.toBeDefined();
+      await expect(ui.promise).rejects.toBeDefined();
+      expect(task.method.abortSignal?.aborted).toBe(true);
+      expect(intrSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
   test('Desktop Noble canonicalizes uppercase-first and omitted-connectId requests to lowercase (P1-B)', async () => {
     setEnv('desktop-web-ble');
     const acquired: string[] = [];

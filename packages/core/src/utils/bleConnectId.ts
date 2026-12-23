@@ -86,3 +86,19 @@ export const matchesCoreConnectId = (
     isSameBleConnectId(left, right, options)
   );
 };
+
+/**
+ * Matches a stored device/task identifier against an unqualified caller `connectId`.
+ * In non-BLE-folding environments (such as `lowlevel`), unqualified cancellation stays
+ * strictly exact so a WebBLE connectId cannot fold onto an unrelated BLE task.
+ */
+export const matchesUnqualifiedCoreConnectId = (
+  candidate?: string | null,
+  connectId?: string | null,
+  options?: BleConnectIdOptions
+): boolean => {
+  if (!candidate || !connectId) return false;
+  if (candidate === connectId) return true;
+  if (!isCaseInsensitiveBleEnv(DataManager.getSettings?.('env'))) return false;
+  return matchesCoreConnectId(candidate, connectId, options);
+};

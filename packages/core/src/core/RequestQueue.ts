@@ -1,7 +1,7 @@
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
 import { LoggerNames, getLogger } from '../utils';
-import { getCoreConnectIdKey, matchesCoreConnectId } from '../utils/bleConnectId';
+import { getCoreConnectIdKey, matchesUnqualifiedCoreConnectId } from '../utils/bleConnectId';
 
 import type { Deferred } from '@onekeyfe/hd-shared';
 import type { BaseMethod } from '../api/BaseMethod';
@@ -84,9 +84,9 @@ export default class RequestQueue {
         ? { commType: method.device.originalDescriptor.commType }
         : undefined;
     return (
-      matchesCoreConnectId(method.connectId, connectId, matchOptions) ||
-      matchesCoreConnectId(method.device?.mainId, connectId, matchOptions) ||
-      matchesCoreConnectId(method.device?.getConnectId(), connectId, matchOptions)
+      matchesUnqualifiedCoreConnectId(method.connectId, connectId, matchOptions) ||
+      matchesUnqualifiedCoreConnectId(method.device?.mainId, connectId, matchOptions) ||
+      matchesUnqualifiedCoreConnectId(method.device?.getConnectId(), connectId, matchOptions)
     );
   }
 

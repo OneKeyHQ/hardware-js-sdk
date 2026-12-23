@@ -749,26 +749,37 @@ describe('RNBlePlxTrezorTransport', () => {
     });
   });
 
-  it('keeps read() unbounded when timeoutMs is omitted (#15026) and removes only an aborted waiter', async () => {
+  it('defaults direct read() to 10s while post-init THP reads wait past 10s (#15026) and removes only an aborted waiter', async () => {
     const { device, transport, notify } = createLink();
-    await transport.connect(device.id);
+    let byteTransportRef!: { read: (signal?: AbortSignal) => Promise<Buffer> };
+    const ble = new TrezorRnBleConnector({
+      transportFactory: async () => transport,
+      deviceSessionFactory: ({ transport: bt }) => {
+        byteTransportRef = bt;
+        return {
+          initialize: async () => ({ vendor: 'trezor.io', device_id: device.id, model: 'T3W1' }),
+          call: jest.fn(),
+        } as never;
+      },
+    });
+    await ble.connect(device.id);
     timerJest.useFakeTimers({ doNotFake: ['performance'] });
     try {
-      const unbounded = transport.read(device.id);
+      const thpRead = byteTransportRef.read();
       expect(timerJest.getTimerCount()).toBe(0);
       timerJest.advanceTimersByTime(60_000);
 
       const ac = new AbortController();
-      const abortedWaiter = transport.read(device.id, undefined, ac.signal);
-      const bounded = transport.read(device.id, 500);
+      const abortedWaiter = byteTransportRef.read(ac.signal);
+      const legacyDefaultRead = transport.read(device.id);
       ac.abort(new Error('waiter-cancelled'));
       await expect(abortedWaiter).rejects.toThrow('waiter-cancelled');
 
       notify.monitor.mock.calls[0][0](null, { value: 'AQ==' });
-      await expect(unbounded).resolves.toEqual(Uint8Array.of(1));
+      await expect(thpRead).resolves.toEqual(Buffer.from([1]));
 
-      timerJest.advanceTimersByTime(500);
-      await expect(bounded).rejects.toMatchObject({
+      timerJest.advanceTimersByTime(10_000);
+      await expect(legacyDefaultRead).rejects.toMatchObject({
         code: HardwareErrorCode.OperationTimeout,
         origin: 'transport',
       });

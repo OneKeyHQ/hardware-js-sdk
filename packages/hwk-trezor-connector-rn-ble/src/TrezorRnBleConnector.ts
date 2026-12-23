@@ -22,6 +22,17 @@ import type { RNBlePlxTrezorTransportOptions } from './RNBlePlxTrezorTransport';
 const isStandardHwkError = (error: unknown): error is { code: number } =>
   isHardwareErrorCode((error as { code?: unknown })?.code);
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw (
+    signal.reason ??
+    createHwkError({
+      code: HardwareErrorCode.UserAborted,
+      message: 'User aborted operation',
+    })
+  );
+}
+
 export interface TrezorRnBleConnectorOptions {
   transportFactory?: TrezorBleTransportFactory;
   transportOptions?: RNBlePlxTrezorTransportOptions;
@@ -98,9 +109,9 @@ export class TrezorRnBleConnector extends TrezorConnectorBase {
     device: ConnectorDevice,
     connectSignal?: AbortSignal
   ): Promise<TrezorConnectorByteTransport> {
-    connectSignal?.throwIfAborted();
+    throwIfAborted(connectSignal);
     const transport = await this._ensureTransport();
-    connectSignal?.throwIfAborted();
+    throwIfAborted(connectSignal);
     try {
       await (connectSignal
         ? transport.connect(device.connectId, connectSignal)
@@ -109,7 +120,7 @@ export class TrezorRnBleConnector extends TrezorConnectorBase {
       // Rethrowing the caught error (typed `unknown`) as-is is intentional.
       // eslint-disable-next-line @typescript-eslint/no-throw-literal
       if (isStandardHwkError(error)) throw error;
-      connectSignal?.throwIfAborted();
+      throwIfAborted(connectSignal);
       const reason = error instanceof Error ? error.message : String(error);
       // Preserve message-only failures from older preloads and custom transports.
       const code = /\bdevice not found\b/i.test(reason)
@@ -162,7 +173,7 @@ export class TrezorRnBleConnector extends TrezorConnectorBase {
         try {
           return await session.initialize();
         } catch (error) {
-          connectSignal?.throwIfAborted();
+          throwIfAborted(connectSignal);
           throw error;
         } finally {
           initializing = false;
@@ -183,8 +194,8 @@ export class TrezorRnBleConnector extends TrezorConnectorBase {
         const data = initializing
           ? await readDuringInit(readSignal)
           : readSignal
-          ? await transport.read(device.connectId, undefined, readSignal)
-          : await transport.read(device.connectId);
+          ? await transport.read(device.connectId, 0, readSignal)
+          : await transport.read(device.connectId, 0);
         return Buffer.from(data);
       },
       close:
