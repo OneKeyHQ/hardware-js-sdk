@@ -9,32 +9,37 @@ function applyProtocolV2Additions(schema) {
       keepCase: true,
     })
     .root.toJSON().nested;
+  const requiredExistingTargets = new Set(['MessageType', 'DeviceSettingsPage', 'ViewVerifyPage']);
   for (const [name, definition] of Object.entries(additions)) {
     const target = schema.nested[name];
-    assert(target, `Missing Protocol V2 definition: ${name}`);
-    for (const [key, id] of Object.entries(definition.values || {})) {
-      if (Object.hasOwn(target.values, key)) assert.strictEqual(target.values[key], id, key);
-      else {
-        assert(
-          !Object.values(target.values).includes(id),
-          `Protocol V2 enum collision: ${name}.${key}`
-        );
-        target.values[key] = id;
+    if (!target) {
+      assert(!requiredExistingTargets.has(name), `Missing Protocol V2 definition: ${name}`);
+      schema.nested[name] = JSON.parse(JSON.stringify(definition));
+    } else {
+      for (const [key, id] of Object.entries(definition.values || {})) {
+        if (Object.hasOwn(target.values, key)) assert.strictEqual(target.values[key], id, key);
+        else {
+          assert(
+            !Object.values(target.values).includes(id),
+            `Protocol V2 enum collision: ${name}.${key}`
+          );
+          target.values[key] = id;
+        }
       }
-    }
-    for (const [key, field] of Object.entries(definition.fields || {})) {
-      if (Object.hasOwn(target.fields, key))
-        assert.deepStrictEqual(
-          target.fields[key],
-          field,
-          `Protocol V2 field drift: ${name}.${key}`
-        );
-      else {
-        assert(
-          !Object.values(target.fields).some(existing => existing.id === field.id),
-          `Protocol V2 field collision: ${name}.${key}`
-        );
-        target.fields[key] = field;
+      for (const [key, field] of Object.entries(definition.fields || {})) {
+        if (Object.hasOwn(target.fields, key))
+          assert.deepStrictEqual(
+            target.fields[key],
+            field,
+            `Protocol V2 field drift: ${name}.${key}`
+          );
+        else {
+          assert(
+            !Object.values(target.fields).some(existing => existing.id === field.id),
+            `Protocol V2 field collision: ${name}.${key}`
+          );
+          target.fields[key] = field;
+        }
       }
     }
   }

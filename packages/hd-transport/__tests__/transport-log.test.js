@@ -283,4 +283,16 @@ describe('transport log sanitization', () => {
       nested: { viewingKey: '[REDACTED]' },
     });
   });
+
+  test.each([
+    'EthereumPQCreateSessionOneKey',
+    'EthereumPQSignTransferOneKey',
+    'EthereumPQChunkOneKey',
+    'EthereumPQChunkAckOneKey',
+    'EthereumPQDoneOneKey',
+  ])('redacts the complete %s request and response', name => {
+    const payload = { session_id: '00'.repeat(16), payload: 'aa'.repeat(40) };
+    expect(createTransportCallLog(name, 'V2', payload).request).toBe('[REDACTED]');
+    expect(getSafeTransportLogPayload(payload, name)).toBe('[REDACTED]');
+  });
 });

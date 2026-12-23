@@ -5566,6 +5566,64 @@ export type StarknetSignedTx = {
   signature: string;
 };
 
+// EthereumPQCreateSessionOneKey
+export type EthereumPQCreateSessionOneKey = {
+  address_n: number[];
+  expected_address: string;
+  chain_id: UintType;
+  account: string;
+  token: string;
+};
+
+// EthereumPQSignTransferOneKey
+export type EthereumPQSignTransferOneKey = {
+  address_n: number[];
+  expected_address: string;
+  chain_id: UintType;
+  account: string;
+  token: string;
+  session_id: string;
+  recipient: string;
+  amount?: UintType;
+  account_nonce?: UintType;
+  nonce: UintType;
+  gas_limit: UintType;
+  max_gas_fee?: UintType;
+  max_priority_fee?: UintType;
+  amount_be?: string;
+  account_nonce_be?: string;
+  max_gas_fee_be?: string;
+  max_priority_fee_be?: string;
+};
+
+// EthereumPQChunkOneKey
+export type EthereumPQChunkOneKey = {
+  session_id: string;
+  kind: number;
+  total: number;
+  offset: number;
+  payload: string;
+};
+
+// EthereumPQChunkAckOneKey
+export type EthereumPQChunkAckOneKey = {
+  session_id: string;
+  kind: number;
+  next_offset: number;
+};
+
+// EthereumPQDoneOneKey
+export type EthereumPQDoneOneKey = {
+  session_id: string;
+  kind: number;
+  owner: string;
+  algorithm: string;
+  unsigned_hash?: string;
+  r?: string;
+  s?: string;
+  y_parity?: number;
+};
+
 export enum ProtocolV2FailureType {
   Failure_InvalidMessage = 1,
   Failure_UndefinedError = 2,
@@ -6279,6 +6337,11 @@ export type MessageType = {
   StarknetCalldataRequest: StarknetCalldataRequest;
   StarknetCalldataAck: StarknetCalldataAck;
   StarknetSignedTx: StarknetSignedTx;
+  EthereumPQCreateSessionOneKey: EthereumPQCreateSessionOneKey;
+  EthereumPQSignTransferOneKey: EthereumPQSignTransferOneKey;
+  EthereumPQChunkOneKey: EthereumPQChunkOneKey;
+  EthereumPQChunkAckOneKey: EthereumPQChunkAckOneKey;
+  EthereumPQDoneOneKey: EthereumPQDoneOneKey;
 };
 
 export type MessageKey = keyof MessageType;

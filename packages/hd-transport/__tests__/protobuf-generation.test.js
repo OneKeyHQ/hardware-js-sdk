@@ -28,7 +28,7 @@ test('generation refuses firmware definition drift, remapped IDs and ID collisio
   expect(() => applyZcashWireIds(collision)).toThrow('Duplicate Zcash wire ID');
 });
 
-test('latest additive V2 fields and settings values survive regeneration without replacing existing fields', () => {
+test('latest additive V2 fields, settings values, and PQ demo messages survive regeneration without replacing existing fields', () => {
   const data = copy();
   delete data.nested.ViewVerifyPage.fields.multisig_policy;
   for (const name of [
@@ -41,6 +41,22 @@ test('latest additive V2 fields and settings values survive regeneration without
     'DeviceBluetooth',
   ])
     delete data.nested.DeviceSettingsPage.values[name];
+  for (const name of [
+    'MessageType_EthereumPQCreateSessionOneKey',
+    'MessageType_EthereumPQSignTransferOneKey',
+    'MessageType_EthereumPQChunkOneKey',
+    'MessageType_EthereumPQChunkAckOneKey',
+    'MessageType_EthereumPQDoneOneKey',
+  ])
+    delete data.nested.MessageType.values[name];
+  for (const name of [
+    'EthereumPQCreateSessionOneKey',
+    'EthereumPQSignTransferOneKey',
+    'EthereumPQChunkOneKey',
+    'EthereumPQChunkAckOneKey',
+    'EthereumPQDoneOneKey',
+  ])
+    delete data.nested[name];
   expect(applyProtocolV2Additions(data)).toEqual(schema);
   const collision = copy();
   collision.nested.ViewVerifyPage.fields.multisig_policy.id = 100;
