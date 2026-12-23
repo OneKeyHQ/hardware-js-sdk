@@ -951,6 +951,10 @@ export abstract class TrezorConnectorBase implements IConnector {
     });
   }
 
+  protected hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+
   async cancel(sessionId: string): Promise<void> {
     for (const pending of this.pendingBleConnects) {
       if (pending.connectId === sessionId) pending.cancelUi();
@@ -963,8 +967,12 @@ export abstract class TrezorConnectorBase implements IConnector {
     });
     if (session.thpExchangeActive) {
       this.retireSession(session, cancelError);
-      this.emit('device-disconnect', { connectId: session.device.connectId });
-      await this.closeTransport(session);
+      const closing = this.closeTransport(session);
+      try {
+        this.emit('device-disconnect', { connectId: session.device.connectId });
+      } finally {
+        await closing;
+      }
       return;
     }
     session.cancelUi?.();

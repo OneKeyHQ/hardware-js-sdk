@@ -212,7 +212,9 @@ export class TrezorElectronBleConnector extends TrezorConnectorBase {
   }
 
   override async cancel(sessionId: string): Promise<void> {
+    const hadSession = this.hasSession(sessionId);
     await super.cancel(sessionId);
+    if (hadSession) return;
     // Base cancel only settles UI waiters; a connect stuck in the main process
     // must be abandoned there.
     try {

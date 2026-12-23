@@ -769,4 +769,34 @@ describe('targeted pairing cancellation', () => {
     await flush();
     expect(bridge.disconnect).toHaveBeenCalledWith('BLE-2');
   });
+
+  it('cancelling a committed THP session closes via super.cancel without calling cancelPairing', async () => {
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    const connector = new TrezorElectronBleConnector({
+      transport,
+      deviceSessionFactory: ({ transport: bt }) =>
+        ({
+          isThp: true,
+          initialize: async () => ({ model: 'T3W1' }),
+          call: async () => {
+            await bt.write(Buffer.of(1));
+            await bt.read();
+            return { type: 'Features', message: { model: 'T3W1' } };
+          },
+        } as never),
+    });
+    await connector.connect('BLE-1');
+    const pending = connector.call('BLE-1', 'getFeatures', { refresh: true });
+    await flush();
+    await connector.cancel('BLE-1');
+    await expect(pending).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.UserAborted },
+    });
+    expect(bridge.disconnect).toHaveBeenCalledWith('BLE-1');
+    expect(bridge.cancelPairing).not.toHaveBeenCalled();
+    transport.reset();
+  });
 });

@@ -4396,5 +4396,16 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
     finishClose();
     await Promise.all([cancelling, reconnecting]);
     expect(order).toEqual(['close-start', 'close-end', 'reconnect-transport']);
+
+    // 3. A throwing device-disconnect listener still closes the transport.
+    connector.onClose = undefined;
+    connector.on('device-disconnect', () => {
+      throw new Error('listener boom');
+    });
+    const inFlight2 = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    await expect(connector.cancel('ble-1')).rejects.toThrow('listener boom');
+    await expect(inFlight2).resolves.toMatchObject({ success: false });
+    expect(connector.closes).toEqual(['ble-1#1', 'ble-1#2']);
   });
 });
