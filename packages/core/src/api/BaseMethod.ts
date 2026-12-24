@@ -180,6 +180,9 @@ export abstract class BaseMethod<Params = undefined> {
   /** Optional preflight executed before Protocol V2 pre-unlock prompts for a PIN. */
   protocolV2PreflightBeforeUnlock?(): Promise<void> | void;
 
+  /** Absolute epoch deadline (ms) shared across unlock, transfer, confirmation, and readback. */
+  protocolV2DeadlineAt?: number;
+
   getSupportedProtocols(): readonly ProtocolType[] {
     return ['V1'];
   }

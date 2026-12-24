@@ -26,6 +26,11 @@ describe('Base64 resource boundary', () => {
 
     await sdk.uploadPortfolio('connect-id', { packageBase64: 'AQID' });
     await sdk.deviceUploadWallpaper('connect-id', { jpegBase64: '/9j/' });
+    await sdk.deviceUploadTheme('connect-id', {
+      id: 'dark',
+      portfolioGradient: true,
+      heroIcons: { scan: '/9j/' },
+    });
     await sdk.deviceUploadNft('connect-id', {
       imageJpegBase64: '/9j/',
       thumbnailJpegBase64: '/9j/',
@@ -36,11 +41,17 @@ describe('Base64 resource boundary', () => {
     expect(restoredPayloads.map(payload => payload.method)).toEqual([
       'uploadPortfolio',
       'deviceUploadWallpaper',
+      'deviceUploadTheme',
       'deviceUploadNft',
     ]);
     expect(restoredPayloads[0].packageBase64).toBe('AQID');
     expect(restoredPayloads[1].jpegBase64).toBe('/9j/');
     expect(restoredPayloads[2]).toMatchObject({
+      id: 'dark',
+      portfolioGradient: true,
+      heroIcons: { scan: '/9j/' },
+    });
+    expect(restoredPayloads[3]).toMatchObject({
       imageJpegBase64: '/9j/',
       thumbnailJpegBase64: '/9j/',
     });

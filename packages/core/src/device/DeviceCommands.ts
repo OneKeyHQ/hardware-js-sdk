@@ -495,6 +495,9 @@ export class DeviceCommands {
     options?: TransportCallOptions
   ) {
     const { disposalToken } = this;
+    if (options?.deadlineAt !== undefined && options.deadlineAt <= Date.now()) {
+      throw ERRORS.TypedError(HardwareErrorCode.BleTimeoutError, 'Operation timed out.');
+    }
     let resp = await this.call(type, msg, options);
     // Session busy failures precede wallet derivation or reject an occupied flow.
     // Three retries cover the 240 ms PIN dismissal animation on older V2 firmware.
@@ -508,7 +511,19 @@ export class DeviceCommands {
       resp.message.subcode === DeviceSessionErrorCode.DeviceSessionError_Busy;
       retry += 1
     ) {
-      await wait(100);
+      const deadlineAt = options?.deadlineAt;
+      if (deadlineAt !== undefined) {
+        const remainingBeforeWait = deadlineAt - Date.now();
+        if (remainingBeforeWait <= 0) {
+          throw ERRORS.TypedError(HardwareErrorCode.BleTimeoutError, 'Operation timed out.');
+        }
+        await wait(Math.min(100, remainingBeforeWait));
+        if (deadlineAt <= Date.now()) {
+          throw ERRORS.TypedError(HardwareErrorCode.BleTimeoutError, 'Operation timed out.');
+        }
+      } else {
+        await wait(100);
+      }
       if (this.device.wasInterruptedByUser()) {
         throw ERRORS.TypedError(HardwareErrorCode.DeviceInterruptedFromUser);
       }
@@ -517,7 +532,13 @@ export class DeviceCommands {
         // React Native can revive this instance. A stale retry must not release the new run.
         throw ERRORS.TypedError(HardwareErrorCode.RuntimeError, 'DeviceCommands lifecycle changed');
       }
-      resp = await this.call(type, msg, options);
+      const remainingTimeoutMs =
+        deadlineAt !== undefined ? Math.max(deadlineAt - Date.now(), 1) : undefined;
+      resp = await this.call(
+        type,
+        msg,
+        remainingTimeoutMs !== undefined ? { ...options, timeoutMs: remainingTimeoutMs } : options
+      );
     }
     return this._filterCommonTypes(resp, type, options);
   }

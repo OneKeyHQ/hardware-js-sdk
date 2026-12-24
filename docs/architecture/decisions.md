@@ -108,7 +108,7 @@ TopLevel and LowLevel SDKs may cross host bridges that only support JSON
 semantics, such as Extension background/offscreen and the React Native bridge. The public business API does not provide a recursive binary codec. Resources that truly need to cross runtimes use an explicit, verifiable
 string contract:
 
-- Portfolio packages, Pro2 wallpaper JPEGs, NFT original JPEGs, and thumbnail JPEGs use standard
+- Portfolio packages, Pro2 wallpaper JPEGs, theme hero icon JPEGs, NFT original JPEGs, and thumbnail JPEGs use standard
   Base64 without a data URL prefix. LowLevel Core performs strict decode, size, and format validation before device I/O.
 - Base64 is used only at the public runtime boundary. Internally, LowLevel still uses `Uint8Array` for device format conversion, protobuf encoding, and
   file chunking, and does not repeatedly encode/decode between internal calls.
@@ -238,7 +238,7 @@ Automatic unlock produces user interaction, and replaying business work can also
 - Pro2 settings are classified by firmware lock boundaries: language, brightness, animation, tap-to-wake, haptic feedback, and device-name display
   do not need unlock; auto-lock, auto-shutdown, Bluetooth, FIDO, USB Lock, randomized keyboard, and device-name change require unlock first;
   Change PIN, Passphrase, Air-gap, and Wipe unlock first then open the on-device confirmation page. Unknown new settings require unlock by default.
-  Wallpaper and NFT file uploads (`deviceUploadWallpaper`, `deviceUploadNft`) write the filesystem and explicitly use
+  Wallpaper and theme/NFT file operations (`deviceUploadWallpaper`, `deviceUploadTheme`, `deviceResetTheme`, `deviceUploadNft`) write the filesystem or change protected settings and explicitly use
   `unlock-before-run`.
 - The business callback runs only once. A structured `HardwareErrorCode.DeviceLocked` returned in the business phase fails immediately—
   no catch, no unlock, no replay. If unlock is canceled, fails, or post-unlock Status is still locked, the business send count is zero.

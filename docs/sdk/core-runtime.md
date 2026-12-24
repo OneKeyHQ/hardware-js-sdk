@@ -227,7 +227,7 @@ See [Wallet Session and device security](../device/wallet-session-and-security.m
 
 ## File capability
 
-Raw file, directory, path, permission-fix, and format methods are not public `CoreApi`. Apps should call controlled business APIs such as `uploadPortfolio`, `deviceUploadWallpaper`, and `firmwareUpdateV4`. Those methods pin the target directory, validate input, and orchestrate chunks inside Core. Transport only sends already-encoded single request frames.
+Raw file, directory, path, permission-fix, and format methods are not public `CoreApi`. Apps should call controlled business APIs such as `uploadPortfolio`, `deviceUploadWallpaper`, `deviceUploadTheme`, `deviceResetTheme`, and `firmwareUpdateV4`. Those methods pin the target directory, validate input, and orchestrate chunks inside Core. Transport only sends already-encoded single request frames.
 
 ## Firmware update
 
@@ -252,14 +252,14 @@ Official business should use public APIs organized by business meaning. Read-onl
 | Settings | `deviceSettings`, `deviceChangePin`, `deviceWipe` | None | None |
 | Wallet Session | `openWalletSession`, `clearSessionCache` | None | `deviceSessionOpen` |
 | Firmware | High-level flows such as `firmwareUpdateV4` | `deviceGetFirmwareUpdateStatus` | `deviceFirmwareUpdate` |
-| File maintenance | `uploadPortfolio`, `deviceUploadWallpaper`, high-level firmware update | `fileRead`, `dirList`, `pathInfo`, and constrained `dirMake` | `fileWrite`, `fileDelete`, `dirRemove`, `filesystemFormat` / `PermissionFix` |
+| File maintenance | `uploadPortfolio`, `deviceUploadWallpaper`, `deviceUploadTheme`, `deviceResetTheme`, `deviceUploadNft`, high-level firmware update | `fileRead`, `dirList`, `pathInfo`, and constrained `dirMake` | `fileWrite`, `fileDelete`, `dirRemove`, `filesystemFormat` / `PermissionFix` |
 | Protocol and factory debug | None | `protocolInfoRequest`, `ping`, `deviceFactoryInfoGet` | `deviceFactoryInfoSet` |
 
 `getFeatures` and `getOnekeyFeatures` remain Protocol V1 compatibility entries and are marked deprecated. New integrations use `getDeviceState`.
 
 ## Other Protocol V2-only capabilities
 
-`deviceGetOnboardingStatus` and `uploadPortfolio` are explicit Pro2-only public capabilities. `deviceReboot` and `deviceUploadWallpaper` stay public. They all go through Protocol V2 device guards. Raw filesystem methods stay in Core-internal dispatch and do not enter App-visible `CoreApi`. User-facing behavior is recorded in:
+`deviceGetOnboardingStatus` and `uploadPortfolio` are explicit Pro2-only public capabilities. `deviceReboot`, `deviceUploadWallpaper`, `deviceUploadTheme`, `deviceResetTheme`, and `deviceUploadNft` stay public. They all go through Protocol V2 device guards. Raw filesystem methods stay in Core-internal dispatch and do not enter App-visible `CoreApi`. User-facing behavior is recorded in:
 
 - [Pro2 device management](../business/pro2-device-management.md)
 - [Device capability matrix](../device/capabilities.md)

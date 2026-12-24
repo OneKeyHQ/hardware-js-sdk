@@ -16,3 +16,130 @@ enum DeviceSettingsPage {
 message ViewVerifyPage {
   optional string multisig_policy = 10;
 }
+
+// Additive snapshot: ylongw/firmware-pro2 @ feat/custom-homescreen-themes.
+// Extracted from sys/protobuf/onekey_protocol/latest/messages_device_control.proto.
+message DeviceSettings {
+  optional string theme_path = 12;
+}
+
+// Additive snapshot: OneKeyHQ/firmware-pro2 @ 65c6699f (PR #1001).
+// Keep existing Starknet V2 contract reproducible while submodules/firmware-pro2 predates it.
+enum MessageType {
+  MessageType_StarknetGetPublicKey = 12500;
+  MessageType_StarknetPublicKey = 12501;
+  MessageType_StarknetSignTx = 12502;
+  MessageType_StarknetSignedTx = 12503;
+  MessageType_StarknetExportPrivacyViewingKey = 12504;
+  MessageType_StarknetPrivacyViewingKey = 12505;
+  MessageType_StarknetGetAddress = 12506;
+  MessageType_StarknetAddress = 12507;
+  MessageType_StarknetCalldataRequest = 12508;
+  MessageType_StarknetCalldataAck = 12509;
+}
+
+enum StarknetPublicKeyType {
+  SECP256K1 = 0;
+  STARK = 1;
+}
+
+enum StarknetPrivacyViewingKeyDerivation {
+  STARKNET_PRIVACY_VIEWING_KEY_DERIVATION_UNSPECIFIED = 0;
+  STARKNET_PRIVACY_VIEWING_KEY_DERIVATION_ACCOUNT_LEAF_V1 = 1;
+}
+
+enum StarknetDAMode {
+  STARKNET_DA_MODE_L1 = 0;
+  STARKNET_DA_MODE_L2 = 1;
+}
+
+message StarknetGetPublicKey {
+  repeated uint32 address_n = 1 [packed = false];
+  optional bool show_display = 2;
+  optional StarknetPublicKeyType type = 3 [default = STARK];
+}
+
+message StarknetPublicKey {
+  required bytes public_key = 1;
+}
+
+message StarknetGetAddress {
+  repeated uint32 address_n = 1 [packed = false];
+  optional bool show_display = 2;
+  required StarknetPublicKeyType public_key_type = 3;
+  required bytes class_hash = 4;
+  required bytes contract_address_salt = 5;
+  repeated bytes constructor_calldata = 6;
+}
+
+message StarknetAddress {
+  required string address = 1;
+}
+
+message StarknetExportPrivacyViewingKey {
+  repeated uint32 address_n = 1 [packed = false];
+  required StarknetPublicKeyType public_key_type = 2;
+  required bytes chain_id = 3;
+  required bytes account_address = 6;
+  required bytes pool_address = 4;
+  required StarknetPrivacyViewingKeyDerivation derivation_version = 5;
+}
+
+message StarknetPrivacyViewingKey {
+  required bytes viewing_key = 1;
+}
+
+message StarknetResourceBounds {
+  required uint64 max_amount = 1;
+  required bytes max_price_per_unit = 2;
+}
+
+message StarknetResourceBoundsMapping {
+  required StarknetResourceBounds l1_gas = 1;
+  required StarknetResourceBounds l2_gas = 2;
+  required StarknetResourceBounds l1_data_gas = 3;
+}
+
+message StarknetInvokeV3 {
+  required bytes sender_address = 1;
+  required uint32 calldata_count = 2;
+  repeated bytes account_deployment_data = 3;
+  repeated bytes proof_facts = 4;
+}
+
+message StarknetDeployAccountV3 {
+  required bytes class_hash = 1;
+  required bytes contract_address_salt = 2;
+  repeated bytes constructor_calldata = 3;
+  optional bytes expected_contract_address = 4;
+}
+
+message StarknetSignTx {
+  repeated uint32 address_n = 1 [packed = false];
+  required StarknetPublicKeyType public_key_type = 2;
+  optional uint32 version = 3 [default = 3];
+  required bytes chain_id = 4;
+  required bytes nonce = 5;
+  required StarknetResourceBoundsMapping resource_bounds = 6;
+  optional uint64 tip = 7 [default = 0];
+  repeated bytes paymaster_data = 8;
+  optional StarknetDAMode nonce_data_availability_mode = 9 [default = STARKNET_DA_MODE_L1];
+  optional StarknetDAMode fee_data_availability_mode = 10 [default = STARKNET_DA_MODE_L1];
+  optional StarknetPrivacyViewingKeyDerivation privacy_viewing_key_derivation_version = 11;
+  optional StarknetInvokeV3 invoke_v3 = 20;
+  optional StarknetDeployAccountV3 deploy_account_v3 = 21;
+}
+
+message StarknetCalldataRequest {
+  required uint32 offset = 1;
+  required uint32 count = 2;
+}
+
+message StarknetCalldataAck {
+  repeated bytes calldata = 1;
+}
+
+message StarknetSignedTx {
+  required bytes transaction_hash = 1;
+  required bytes signature = 2;
+}

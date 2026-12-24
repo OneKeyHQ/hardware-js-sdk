@@ -3,6 +3,7 @@ import { sha3_512 } from '@noble/hashes/sha3';
 
 import {
   buildPro2HostAssetPackage,
+  encodeUtf8,
   supportsPro2HostAssetPackage,
 } from '../src/utils/pro2HostAssetPackage';
 
@@ -161,5 +162,33 @@ describe('Pro2 host asset package', () => {
     [undefined, false],
   ])('selects package uploads for firmware %s', (firmwareVersion, expected) => {
     expect(supportsPro2HostAssetPackage(firmwareVersion)).toBe(expected);
+  });
+
+  test('encodes UTF-8 entry names and builds packages when global TextEncoder is absent', () => {
+    const sampleNames = ['theme.json', 'hero_icon_scan.bin', '主题-αβ😀.bin'];
+    const expectedPackages = sampleNames.map(name =>
+      buildPro2HostAssetPackage([{ name, data: Uint8Array.from([1, 2, 3, 4]) }])
+    );
+    const expectedEncoded = sampleNames.map(name => new TextEncoder().encode(name));
+
+    const originalTextEncoder = globalThis.TextEncoder;
+    Object.defineProperty(globalThis, 'TextEncoder', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      sampleNames.forEach((name, index) => {
+        expect(encodeUtf8(name)).toEqual(expectedEncoded[index]);
+        const rebuilt = buildPro2HostAssetPackage([{ name, data: Uint8Array.from([1, 2, 3, 4]) }]);
+        expect(rebuilt).toEqual(expectedPackages[index]);
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'TextEncoder', {
+        value: originalTextEncoder,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

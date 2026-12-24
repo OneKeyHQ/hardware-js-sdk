@@ -1,6 +1,7 @@
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
 
+import { getRemainingProtocolV2TimeoutMs } from '../../api/helpers/protocolV2TimeoutBudget';
 import { LoggerNames, getLogger } from '../../utils';
 import { isProtocolV2UiEnabled, resolveProtocolV2UiInteraction } from './uiInteraction';
 import { refreshProtocolV2DeviceStatus } from './walletSession';
@@ -33,6 +34,7 @@ type RunnableMethod = Pick<
   | 'protocolV2UiMode'
   | 'protocolV2PreUnlockPinType'
   | 'protocolV2PreflightBeforeUnlock'
+  | 'protocolV2DeadlineAt'
   | 'params'
   | 'payload'
 > & {
@@ -94,7 +96,22 @@ export async function runMethodWithUnlockPolicy<T = unknown>(
     !device.isRomloader?.();
 
   if (requiresPreUnlock && !context.preflightCompleted) {
-    const status = await refreshProtocolV2DeviceStatus(device);
+    const getPreflightTimeoutMs = () =>
+      method.protocolV2DeadlineAt !== undefined
+        ? getRemainingProtocolV2TimeoutMs(method.protocolV2DeadlineAt)
+        : undefined;
+    const statusTimeoutMs = getPreflightTimeoutMs();
+    const status = await refreshProtocolV2DeviceStatus(
+      device,
+      statusTimeoutMs !== undefined
+        ? {
+            timeoutMs: statusTimeoutMs,
+            ...(method.protocolV2DeadlineAt !== undefined
+              ? { deadlineAt: method.protocolV2DeadlineAt }
+              : {}),
+          }
+        : undefined
+    );
     if (typeof status?.unlocked !== 'boolean') {
       throw ERRORS.TypedError(
         HardwareErrorCode.RuntimeError,
@@ -110,17 +127,30 @@ export async function runMethodWithUnlockPolicy<T = unknown>(
       const unlockInteraction: HardwareUiInteractionMeta | undefined = shouldCoordinateUi
         ? uiCoordinator.enterUnlockInteraction(method.name)
         : undefined;
-      const unlockedStatus = await device.unlockDevice(
-        preUnlockPinType,
-        shouldCoordinateUi
-          ? { emitUiEvent: false, interaction: unlockInteraction }
-          : {
-              source: 'unlock-coordinator',
-              reason: 'device-locked',
-              deviceOnly: true,
-              method: method.name,
+      const unlockTimeoutMs = getPreflightTimeoutMs();
+      const unlockBudgetOptions =
+        unlockTimeoutMs !== undefined
+          ? {
+              timeoutMs: unlockTimeoutMs,
+              ...(method.protocolV2DeadlineAt !== undefined
+                ? { deadlineAt: method.protocolV2DeadlineAt }
+                : {}),
             }
-      );
+          : {};
+      const unlockOptions = shouldCoordinateUi
+        ? {
+            emitUiEvent: false,
+            interaction: unlockInteraction,
+            ...unlockBudgetOptions,
+          }
+        : {
+            source: 'unlock-coordinator' as const,
+            reason: 'device-locked' as const,
+            deviceOnly: true as const,
+            method: method.name,
+            ...unlockBudgetOptions,
+          };
+      const unlockedStatus = await device.unlockDevice(preUnlockPinType, unlockOptions);
       if (unlockedStatus?.unlocked !== true) {
         throw ERRORS.TypedError(
           HardwareErrorCode.RuntimeError,

@@ -1,6 +1,7 @@
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { DeviceSessionPinType, DeviceSessionSeedDomain } from '@onekeyfe/hd-transport';
 
+import { getRemainingProtocolV2TimeoutMs } from '../../api/helpers/protocolV2TimeoutBudget';
 import { DEVICE } from '../../events';
 import { assertCompleteDeviceSession } from './deviceSession';
 
@@ -28,13 +29,32 @@ const utf8ByteLength = (value: string): number | undefined => {
   return length;
 };
 
-export async function requestProtocolV2DeviceStatus(device: Device) {
-  const { message } = await device.commands.typedCall('DeviceStatusGet', 'DeviceStatus', {});
+export async function requestProtocolV2DeviceStatus(
+  device: Device,
+  options?: { timeoutMs?: number; deadlineAt?: number }
+) {
+  const timeoutMs =
+    options?.deadlineAt !== undefined
+      ? getRemainingProtocolV2TimeoutMs(options.deadlineAt)
+      : options?.timeoutMs;
+  const callOptions =
+    timeoutMs !== undefined || options?.deadlineAt !== undefined
+      ? {
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
+        }
+      : undefined;
+  const { message } = callOptions
+    ? await device.commands.typedCall('DeviceStatusGet', 'DeviceStatus', {}, callOptions)
+    : await device.commands.typedCall('DeviceStatusGet', 'DeviceStatus', {});
   return message;
 }
 
-export async function refreshProtocolV2DeviceStatus(device: Device) {
-  const status = await requestProtocolV2DeviceStatus(device);
+export async function refreshProtocolV2DeviceStatus(
+  device: Device,
+  options?: { timeoutMs?: number; deadlineAt?: number }
+) {
+  const status = await requestProtocolV2DeviceStatus(device, options);
   return device.updateProtocolV2Status(status);
 }
 

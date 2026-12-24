@@ -11,6 +11,7 @@ export type GetDeviceStateParams = CommonParams & {
 export type DeviceStateReadOptions = {
   refreshSections?: DeviceStateSection[];
   includeRaw?: boolean;
+  deadlineAt?: number;
 };
 
 export declare function getDeviceState(
