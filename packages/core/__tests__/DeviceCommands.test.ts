@@ -1042,6 +1042,28 @@ describe('DeviceCommands Protocol V2 session busy retry', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  it('caps busy retry backoff by deadlineAt and stops retrying once expired', async () => {
+    const { commands, call } = setup();
+    const deadlineAt = Date.now() + 50;
+    call.mockResolvedValue(busy);
+    const result = commands
+      .typedCall('DeviceSessionAskPin', 'Success', {}, { timeoutMs: 50, deadlineAt })
+      .catch(err => err);
+    await flushCalls();
+    expect(call).toHaveBeenCalledTimes(1);
+
+    jest.advanceTimersByTime(49);
+    await flushCalls();
+    jest.advanceTimersByTime(1);
+    await flushCalls();
+
+    await expect(result).resolves.toMatchObject({
+      errorCode: HardwareErrorCode.BleTimeoutError,
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it('stops a superseded retry when a React Native run reuses the commands', async () => {
     jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native' as never);
     const call = jest.fn().mockResolvedValueOnce(busy).mockResolvedValueOnce(busy);

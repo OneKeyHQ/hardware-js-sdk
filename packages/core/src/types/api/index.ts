@@ -1,7 +1,10 @@
 import type {
   deviceGetOnboardingStatus,
+  deviceGetTheme,
   deviceReboot,
+  deviceResetTheme,
   deviceUploadNft,
+  deviceUploadTheme,
   deviceUploadWallpaper,
   testProtocolV2Ping,
   uploadPortfolio,
@@ -178,7 +181,16 @@ export type {
   OpenWalletSessionPayload,
 } from './openWalletSession';
 export type { ClearSessionCacheParams, ClearSessionCachePayload } from './sessionCache';
-export type { TestProtocolV2PingParams } from './protocolV2';
+export type {
+  DeviceGetThemeParams,
+  DeviceGetThemeResponse,
+  DeviceResetThemeParams,
+  DeviceResetThemeResponse,
+  DeviceUploadThemeHeroIcons,
+  DeviceUploadThemeParams,
+  DeviceUploadThemeResponse,
+  TestProtocolV2PingParams,
+} from './protocolV2';
 
 export type CoreApi = {
   /**
@@ -273,6 +285,9 @@ export type CoreApi = {
   deviceReboot: typeof deviceReboot;
   deviceGetOnboardingStatus: typeof deviceGetOnboardingStatus;
   deviceUploadNft: typeof deviceUploadNft;
+  deviceGetTheme: typeof deviceGetTheme;
+  deviceUploadTheme: typeof deviceUploadTheme;
+  deviceResetTheme: typeof deviceResetTheme;
   deviceUploadWallpaper: typeof deviceUploadWallpaper;
   uploadPortfolio: typeof uploadPortfolio;
 

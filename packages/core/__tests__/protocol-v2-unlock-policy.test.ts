@@ -10,7 +10,9 @@ import DeviceSettings from '../src/api/device/DeviceSettings';
 import DeviceVerify from '../src/api/device/DeviceVerify';
 import DeviceWipe from '../src/api/device/DeviceWipe';
 import DeviceReboot from '../src/api/protocol-v2/DeviceReboot';
+import DeviceResetTheme from '../src/api/protocol-v2/DeviceResetTheme';
 import DeviceUploadNft from '../src/api/protocol-v2/DeviceUploadNft';
+import DeviceUploadTheme from '../src/api/protocol-v2/DeviceUploadTheme';
 import DeviceUploadWallpaper from '../src/api/protocol-v2/DeviceUploadWallpaper';
 import FirmwareUpdateV4 from '../src/api/FirmwareUpdateV4';
 import OpenWalletSession from '../src/api/OpenWalletSession';
@@ -346,6 +348,27 @@ describe('Protocol V2 unlock semantics', () => {
           payload: {
             method: 'deviceUploadWallpaper',
             jpegBase64: createJpegBase64(604, 1024),
+          },
+        }),
+    ],
+    [
+      'theme uploads',
+      () =>
+        new DeviceUploadTheme({
+          id: 1,
+          payload: {
+            method: 'deviceUploadTheme',
+            portfolioGradient: true,
+          },
+        }),
+    ],
+    [
+      'theme resets',
+      () =>
+        new DeviceResetTheme({
+          id: 1,
+          payload: {
+            method: 'deviceResetTheme',
           },
         }),
     ],

@@ -11860,6 +11860,10 @@
         "label": {
           "type": "string",
           "id": 104
+        },
+        "theme_path": {
+          "type": "string",
+          "id": 12
         }
       }
     },

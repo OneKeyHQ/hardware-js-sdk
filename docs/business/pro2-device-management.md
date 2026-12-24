@@ -1,6 +1,6 @@
 # Pro2 / Neo device management
 
-This document covers Pro2 and Neo / Protocol V2 device settings, wallpaper and NFT upload, and firmware update. These features depend on Core Protocol V2 guards and file/state orchestration. They are not transport-layer protocol.
+This document covers Pro2 and Neo / Protocol V2 device settings, wallpaper, custom homescreen theme, and NFT upload, and firmware update. These features depend on Core Protocol V2 guards and file/state orchestration. They are not transport-layer protocol.
 
 ## Device settings
 
@@ -12,7 +12,7 @@ This document covers Pro2 and Neo / Protocol V2 device settings, wallpaper and N
 
 These raw commands are not public `CoreApi`. Callers use `deviceSettings`; Core routes V1 vs V2.
 
-Public `DeviceSettings` fields include device name, Bluetooth, language, wallpaper path, brightness, auto-lock, auto-shutdown, animation, tap-to-wake, haptic, USB lock, randomized keyboard, and security-mode state. They can be read while locked. `passphrase_enable` and `fido_enabled` are private and returned only when unlocked. Fields follow the current protobuf and generated types.
+Public `DeviceSettings` fields include device name, Bluetooth, language, wallpaper path, theme path, brightness, auto-lock, auto-shutdown, animation, tap-to-wake, haptic, USB lock, randomized keyboard, and security-mode state. They can be read while locked. `passphrase_enable` and `fido_enabled` are private and returned only when unlocked. Fields follow the current protobuf and generated types.
 
 `deviceSettingsSet` supports partial updates, but the SDK strips `passphrase_enable` and `airgap_mode`. Updates that only include `label`, `language`, `brightness`, or `haptic_feedback` write without unlocking. Any other field unlocks first when the device is locked. Success toasts and page jumps for `autolock_delay_ms` / `autoshutdown_delay_ms` are implemented by firmware.
 
@@ -75,6 +75,23 @@ Main implementations:
 
 - `packages/core/src/api/protocol-v2/DeviceUploadWallpaper.ts`
 - `packages/core/src/utils/pro2Wallpaper.ts`
+- `packages/core/src/api/helpers/protocolV2FileWrite.ts`
+
+## Custom homescreen themes
+
+`deviceUploadTheme` and `deviceResetTheme` support Pro2 and Neo / Protocol V2 only and use `unlock-before-run` (`DeviceSessionPinType.Any`).
+
+- `deviceUploadTheme` accepts optional `id`, `portfolioColors` (5 RGB888 integers or `#RRGGBB` strings), `portfolioOtherColor`, `portfolioGradient`, and optional `heroIcons` (any subset of `securityKeys`, `receive`, `connectWallet`, `scan`, `nftGallery`, `settings`, `backUp`, `findMy`, `tips`, each a `255 × 255` JPEG Base64 string without a data URL prefix).
+- Core validates inputs strictly before device I/O (requiring at least one hero icon or portfolio style override, serialized `theme.json` `<= 2048` bytes with `v: 1`), composites hero icons onto black as uncompressed LVGL v9 `RGB565` (`130,572` bytes each, no alpha plane), and packs an unsigned RESOURCE OKPP/OKAR archive for `vol1:/theme/theme.okpkg`.
+- After chunked `FilesystemFileWrite` completes (capped at `1960B` per chunk on BLE with `DEVICE_PROGRESS` updates), Core emits `REQUEST_BUTTON` (`reason='device-management'`, `completion='operation-completed'`, `deviceOnly=true`) and sends `DeviceSettingsSet({ settings: { theme_path: 'vol1:/theme/theme.okpkg' } })`. Firmware validates, unpacks `vol1:/theme/`, applies the theme live without rebooting, deletes the temporary `.okpkg`, and updates `DeviceState.settings.themePath` from readback (`vol1:/theme/theme.json` when a manifest is present, or `vol1:/theme` when only icons are present).
+- `deviceResetTheme` sets `protocolV2UiInteraction` (`reason='device-management'`, `deviceOnly=true`), sends `DeviceSettingsSet({ settings: { theme_path: '' } })`, removes `vol1:/theme`, restores built-in defaults live without rebooting, and refreshes `DeviceState.settings.themePath`.
+- After a confirmed `DeviceSettingsSet` for upload or reset, a transient `refreshProtocolV2SettingsAfterMutation()` readback failure logs a warning and returns `themePath: null` rather than throwing and causing callers to replay a confirmed theme operation.
+
+Main implementations:
+
+- `packages/core/src/api/protocol-v2/DeviceUploadTheme.ts`
+- `packages/core/src/api/protocol-v2/DeviceResetTheme.ts`
+- `packages/core/src/utils/pro2Theme.ts`
 - `packages/core/src/api/helpers/protocolV2FileWrite.ts`
 
 ## NFT upload
@@ -149,7 +166,7 @@ Main implementations:
 
 ## Shared maintenance rules
 
-- Settings, wallpaper, NFT, and firmware update are Core business orchestration. Transport only carries one message at a time.
+- Settings, wallpaper, themes, NFT, and firmware update are Core business orchestration. Transport only carries one message at a time.
 - New side-effect operations must state whether unlock retry or disconnect retry is allowed.
 - Reuse helpers for file paths, chunk limits, and timeouts. Do not reimplement them per method.
 - Public field normalization and runtime-mode checks are in [Pro2 field migration](../sdk/pro2-field-migration.md).

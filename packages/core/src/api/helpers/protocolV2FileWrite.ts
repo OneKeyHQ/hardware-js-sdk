@@ -12,6 +12,8 @@ import { runMethodWithUnlockPolicy } from '../../protocols/protocol-v2/unlockPol
 import { ProtocolV2UiInteractionCoordinator } from '../../protocols/protocol-v2/uiInteraction';
 import { DevicePool } from '../../device/DevicePool';
 import { DEVICE } from '../../events';
+import { encodeUtf8 } from '../../utils/pro2HostAssetPackage';
+import { getRemainingProtocolV2TimeoutMs } from './protocolV2TimeoutBudget';
 
 import type { DeviceCommands } from '../../device/DeviceCommands';
 import type { BaseMethod } from '../BaseMethod';
@@ -50,6 +52,7 @@ export type ProtocolV2FileWriteOptions = {
   append?: boolean;
   uiPercentage?: number;
   timeoutMs?: number;
+  deadlineAt?: number;
   writeWithResponse?: boolean;
   maxChunkRetries?: number;
   /** Reacquire and verify the device before restarting an overwriting asset upload. */
@@ -148,7 +151,7 @@ function shouldPipelineAssetFileWrite(options: ProtocolV2FileWriteOptions) {
     (options.offset ?? 0) !== 0 ||
     (options.paceMs ?? 0) > 0 ||
     options.writeWithResponse === true ||
-    !/^vol1:\/(?:wallpapers\/wallpaper\.okpkg|nft\/nft-[0-9a-f]{8}-[1-9][0-9]*\.okpkg|portfolio\/portfolio\.okpkg\.pending)$/.test(
+    !/^vol1:\/(?:wallpapers\/wallpaper\.okpkg|theme\/theme\.okpkg|nft\/nft-[0-9a-f]{8}-[1-9][0-9]*\.okpkg|portfolio\/portfolio\.okpkg\.pending)$/.test(
       options.path
     )
   ) {
@@ -251,7 +254,7 @@ function getProtocolV2FileChunkLimit(bleChunkSizeLimit?: number) {
 }
 
 async function dataToUint8Array(data: ProtocolV2FileWriteData): Promise<Uint8Array> {
-  if (typeof data === 'string') return new TextEncoder().encode(data);
+  if (typeof data === 'string') return encodeUtf8(data);
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -438,8 +441,20 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
     `[FileWrite] started transport=${transport} path=${options.path} bytes=${dataLength} offset=${startOffset} chunk=${chunkSize}`
   );
 
+  const resolveCallTimeout = (defaultTimeoutMs?: number) => {
+    const baseTimeout = options.timeoutMs ?? defaultTimeoutMs;
+    if (options.deadlineAt === undefined) {
+      return baseTimeout;
+    }
+    const remaining = getRemainingProtocolV2TimeoutMs(options.deadlineAt);
+    return baseTimeout !== undefined ? Math.min(baseTimeout, remaining) : remaining;
+  };
+
   const writeAttempt = async () => {
     options.throwIfAborted?.();
+    if (options.deadlineAt !== undefined) {
+      getRemainingProtocolV2TimeoutMs(options.deadlineAt);
+    }
     const attemptRetryCount = retryCount;
     if (fileWriteWindow === PROTOCOL_V2_FILE_WRITE_PIPELINE_WINDOW) {
       Log.debug('[FileWrite] BLE asset pipeline', {
@@ -457,7 +472,8 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
         'FilesystemFile',
         createRequest(0),
         {
-          timeoutMs: options.timeoutMs ?? ASSET_FILE_WRITE_RESPONSE_TIMEOUT,
+          timeoutMs: resolveCallTimeout(ASSET_FILE_WRITE_RESPONSE_TIMEOUT),
+          ...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
           writeWithResponse: false,
           fileWritePipeline: {
             next: () => {
@@ -465,6 +481,9 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
                 return Promise.resolve(undefined);
               try {
                 options.throwIfAborted?.();
+                if (options.deadlineAt !== undefined) {
+                  getRemainingProtocolV2TimeoutMs(options.deadlineAt);
+                }
                 const request = createRequest(sendOffset);
                 sendOffset += request.file.data.byteLength;
                 return Promise.resolve(request);
@@ -510,6 +529,9 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
     }
     while (written < dataLength) {
       options.throwIfAborted?.();
+      if (options.deadlineAt !== undefined) {
+        getRemainingProtocolV2TimeoutMs(options.deadlineAt);
+      }
       const request = createRequest(written);
       const { offset, data: chunk } = request.file;
       let chunkRetryCount = 0;
@@ -522,16 +544,18 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
           const callOptions =
             options.writeWithResponse === undefined
               ? {
-                  timeoutMs:
-                    options.timeoutMs ??
-                    (canRecoverPipeline ? ASSET_FILE_WRITE_RESPONSE_TIMEOUT : undefined),
+                  timeoutMs: resolveCallTimeout(
+                    canRecoverPipeline ? ASSET_FILE_WRITE_RESPONSE_TIMEOUT : undefined
+                  ),
                   onWriteCompleted: ({ elapsedMs }: { elapsedMs: number }) => {
                     currentHostWriteElapsedMs = elapsedMs;
                     responseWaitStartedAt = Date.now();
                   },
                 }
               : {
-                  ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+                  ...(options.timeoutMs !== undefined || options.deadlineAt !== undefined
+                    ? { timeoutMs: resolveCallTimeout() }
+                    : {}),
                   writeWithResponse: options.writeWithResponse,
                   onWriteCompleted: ({ elapsedMs }: { elapsedMs: number }) => {
                     currentHostWriteElapsedMs = elapsedMs;
@@ -570,8 +594,12 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
       }
       confirmChunk(response, offset, chunk.byteLength);
       if (options.paceMs && options.paceMs > 0) {
+        const paceDuration =
+          options.deadlineAt !== undefined
+            ? Math.min(options.paceMs, getRemainingProtocolV2TimeoutMs(options.deadlineAt))
+            : options.paceMs;
         await new Promise(resolve => {
-          setTimeout(resolve, options.paceMs);
+          setTimeout(resolve, paceDuration);
         });
       }
     }
@@ -608,6 +636,9 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
         throw error;
       }
       options.throwIfAborted?.();
+      if (options.deadlineAt !== undefined) {
+        getRemainingProtocolV2TimeoutMs(options.deadlineAt);
+      }
       retryCount += 1;
       Log.log(
         `[FileWrite] retry=${retryCount}/${maxChunkRetries} restarting window=${fileWriteWindow} after reconnect path=${options.path}`

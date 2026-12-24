@@ -248,6 +248,7 @@ export type DeviceStateSettings = {
   displayRotation: number | null;
   experimentalFeatures: boolean | null;
   wallpaperPath: string | null;
+  themePath: string | null;
   brightness: number | null;
   animationEnabled: boolean | null;
   tapToWake: boolean | null;
@@ -366,6 +367,7 @@ export type NormalizedFeatures = {
   displayRotation: number | null;
   experimentalFeatures: boolean | null;
   wallpaperPath: string | null;
+  themePath: string | null;
   brightness: number | null;
   animationEnabled: boolean | null;
   tapToWake: boolean | null;

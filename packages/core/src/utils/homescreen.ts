@@ -10,6 +10,7 @@ import {
   PRO2_NFT_THUMBNAIL_HEIGHT,
   PRO2_NFT_THUMBNAIL_WIDTH,
 } from './pro2Nft';
+import { PRO2_THEME_HERO_ICON_RADIUS, PRO2_THEME_HERO_ICON_SIZE } from './pro2Theme';
 
 import type { Features, IDeviceType } from '../types';
 
@@ -382,4 +383,25 @@ export const getHomeScreenSize = ({
   if (!deviceConfig) return undefined;
 
   return thumbnail ? deviceConfig.thumbnail[homeScreenType] : deviceConfig.full;
+};
+
+export const getThemeIconSize = ({
+  deviceType,
+}: {
+  deviceType: IDeviceType;
+}): SizeConfig | undefined => {
+  const sizes: Partial<Record<IDeviceType, SizeConfig>> = {
+    pro2: {
+      width: PRO2_THEME_HERO_ICON_SIZE,
+      height: PRO2_THEME_HERO_ICON_SIZE,
+      radius: PRO2_THEME_HERO_ICON_RADIUS,
+    },
+    neo: {
+      width: PRO2_THEME_HERO_ICON_SIZE,
+      height: PRO2_THEME_HERO_ICON_SIZE,
+      radius: PRO2_THEME_HERO_ICON_RADIUS,
+    },
+  };
+
+  return sizes[deviceType];
 };

@@ -95,6 +95,8 @@ export type ProtocolV2FileWritePipeline = {
 
 export type TransportCallOptions = {
   timeoutMs?: number;
+  /** Absolute epoch timestamp (ms) bounding total duration across retries or pipelined chunks. */
+  deadlineAt?: number;
   expectedTypes?: string[];
   intermediateTypes?: string[];
   onIntermediateResponse?: (response: MessageFromOneKey) => void;

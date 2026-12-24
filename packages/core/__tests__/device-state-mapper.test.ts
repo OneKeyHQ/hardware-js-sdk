@@ -354,11 +354,19 @@ describe('DeviceStateMapper', () => {
         language: 'en-Latn-US',
         brightness: 80,
         autolock_delay_ms: 30_000,
+        wallpaper_path: 'vol1:/wallpapers/wallpaper.bin',
+        theme_path: 'vol1:/theme/theme.json',
         passphrase_enable: null,
       } as DeviceSettings)
     ).toEqual({
       identity: { label: 'Pro2' },
-      settings: { language: 'en', brightness: 80, autoLockDelayMs: 30_000 },
+      settings: {
+        language: 'en',
+        brightness: 80,
+        autoLockDelayMs: 30_000,
+        wallpaperPath: 'vol1:/wallpapers/wallpaper.bin',
+        themePath: 'vol1:/theme/theme.json',
+      },
     });
   });
 

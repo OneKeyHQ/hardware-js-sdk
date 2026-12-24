@@ -1,6 +1,6 @@
 import { EDeviceType } from '@onekeyfe/hd-shared';
 
-import { getHomeScreenSize, getNftSize } from '../src/utils/homescreen';
+import { getHomeScreenSize, getNftSize, getThemeIconSize } from '../src/utils/homescreen';
 
 describe('getHomeScreenSize', () => {
   it('returns the Pro 2 wallpaper dimensions', () => {
@@ -77,5 +77,21 @@ describe('getNftSize', () => {
       height: 226,
       radius: 40,
     });
+  });
+});
+
+describe('getThemeIconSize', () => {
+  it('returns Pro2 and Neo 255x255 theme hero icon dimensions', () => {
+    expect(getThemeIconSize({ deviceType: EDeviceType.Pro2 })).toEqual({
+      width: 255,
+      height: 255,
+      radius: 40,
+    });
+    expect(getThemeIconSize({ deviceType: EDeviceType.Neo })).toEqual({
+      width: 255,
+      height: 255,
+      radius: 40,
+    });
+    expect(getThemeIconSize({ deviceType: EDeviceType.Pro })).toBeUndefined();
   });
 });

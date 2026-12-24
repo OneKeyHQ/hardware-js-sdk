@@ -31,6 +31,7 @@ test('generation refuses firmware definition drift, remapped IDs and ID collisio
 test('latest additive V2 fields and settings values survive regeneration without replacing existing fields', () => {
   const data = copy();
   delete data.nested.ViewVerifyPage.fields.multisig_policy;
+  delete data.nested.DeviceSettings.fields.theme_path;
   for (const name of [
     'DeviceNameDisplay',
     'DeviceUsbLock',
@@ -45,4 +46,7 @@ test('latest additive V2 fields and settings values survive regeneration without
   const collision = copy();
   collision.nested.ViewVerifyPage.fields.multisig_policy.id = 100;
   expect(() => applyProtocolV2Additions(collision)).toThrow('Protocol V2 field drift');
+  const themeCollision = copy();
+  themeCollision.nested.DeviceSettings.fields.theme_path.id = 100;
+  expect(() => applyProtocolV2Additions(themeCollision)).toThrow('Protocol V2 field drift');
 });
