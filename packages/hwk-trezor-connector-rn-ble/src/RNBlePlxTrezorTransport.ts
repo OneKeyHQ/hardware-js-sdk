@@ -251,7 +251,7 @@ export class RNBlePlxTrezorTransport implements TrezorBleTransport {
     return new RNBlePlxTrezorTransport({
       ...options,
       manager: new BleManager(),
-      ownsManager: options?.ownsManager ?? true,
+      ownsManager: options?.ownsManager ?? false,
     });
   }
 
