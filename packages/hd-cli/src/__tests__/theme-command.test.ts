@@ -6,6 +6,8 @@ import { HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { program } from '../cli';
 import { buildUploadThemeParams, parsePositiveInt, runWithCliTimeout } from '../themeCommand';
 
+const metadata = { guid: '12345678-1234-4234-8234-123456789abc', name: 'Softies', version: '1.0' };
+
 describe('upload-theme and reset-theme CLI commands', () => {
   test('registers upload-theme and reset-theme commands on CLI program', () => {
     const uploadTheme = program.commands.find(item => item.name() === 'upload-theme');
@@ -13,7 +15,9 @@ describe('upload-theme and reset-theme CLI commands', () => {
     expect(uploadTheme?.description()).toBe('Upload and activate a Pro2 custom homescreen theme');
     expect(uploadTheme?.options.some(option => option.long === '--manifest')).toBe(true);
     expect(uploadTheme?.options.some(option => option.long === '--hero-icon')).toBe(true);
-    expect(uploadTheme?.options.some(option => option.long === '--portfolio-colors')).toBe(true);
+    for (const flag of ['--guid', '--name', '--theme-version']) {
+      expect(uploadTheme?.options.some(option => option.long === flag)).toBe(true);
+    }
     expect(uploadTheme?.options.some(option => option.long === '--portfolio-gradient')).toBe(true);
 
     const resetTheme = program.commands.find(item => item.name() === 'reset-theme');
@@ -38,11 +42,9 @@ describe('upload-theme and reset-theme CLI commands', () => {
       writeFileSync(
         manifestPath,
         JSON.stringify({
-          v: 1,
-          id: 'from-file',
-          portfolioColors: ['#111111', '#222222', '#333333', '#444444', '#555555'],
-          portfolioOtherColor: '#666666',
-          portfolioGradient: true,
+          ...metadata,
+          files: ['hero_icons/hero_icon_scan.bin'],
+          options: { portfolio_gradient: true },
         })
       );
       const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
@@ -50,8 +52,7 @@ describe('upload-theme and reset-theme CLI commands', () => {
 
       const params = buildUploadThemeParams({
         manifest: manifestPath,
-        id: 'override-id',
-        portfolioOtherColor: '0xabcdef',
+        name: 'override-name',
         portfolioGradient: 'false',
         heroIcon: [`scan=${iconPath}`],
         chunkSize: '1800',
@@ -59,9 +60,8 @@ describe('upload-theme and reset-theme CLI commands', () => {
       });
 
       expect(params).toEqual({
-        id: 'override-id',
-        portfolioColors: ['#111111', '#222222', '#333333', '#444444', '#555555'],
-        portfolioOtherColor: 0xabcdef,
+        ...metadata,
+        name: 'override-name',
         portfolioGradient: false,
         heroIcons: { scan: fakeJpeg.toString('base64') },
         chunkSize: 1800,
@@ -72,15 +72,18 @@ describe('upload-theme and reset-theme CLI commands', () => {
     }
   });
 
-  test('rejects malformed colors, booleans, hero-icon slots, and timeouts', () => {
-    expect(() => buildUploadThemeParams({ portfolioColors: '#111111,#222222' })).toThrow(
-      '--portfolio-colors must contain 5 comma-separated colors'
+  test('rejects missing metadata, malformed booleans, hero-icon slots, and timeouts', () => {
+    expect(() => buildUploadThemeParams({})).toThrow('--guid');
+    const flags = { guid: metadata.guid, name: metadata.name, themeVersion: metadata.version };
+    expect(() => buildUploadThemeParams({ ...flags, portfolioGradient: 'yes' })).toThrow(
+      'Invalid boolean'
     );
-    expect(() => buildUploadThemeParams({ portfolioGradient: 'yes' })).toThrow('Invalid boolean');
-    expect(() => buildUploadThemeParams({ heroIcon: ['invalid=path.jpg'] })).toThrow(
+    expect(() => buildUploadThemeParams({ ...flags, heroIcon: ['invalid=path.jpg'] })).toThrow(
       'Unknown hero icon slot'
     );
-    expect(() => buildUploadThemeParams({ heroIcon: ['scan'] })).toThrow('Invalid --hero-icon');
+    expect(() => buildUploadThemeParams({ ...flags, heroIcon: ['scan'] })).toThrow(
+      'Invalid --hero-icon'
+    );
     expect(() => parsePositiveInt('0', '--timeout')).toThrow('positive integer');
   });
 
@@ -135,12 +138,12 @@ describe('upload-theme and reset-theme CLI commands', () => {
           await new Promise(resolve => {
             setTimeout(resolve, remaining);
           });
-          return { themePath: null, message: `${op}-confirmed` };
+          return { themeGuid: null, message: `${op}-confirmed` };
         },
       });
 
       expect(typeof observed.deadlineAt).toBe('number');
-      expect(result).toEqual({ themePath: null, message: `${op}-confirmed` });
+      expect(result).toEqual({ themeGuid: null, message: `${op}-confirmed` });
       expect(cancel).not.toHaveBeenCalled();
     }
   });

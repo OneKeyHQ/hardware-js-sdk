@@ -6,18 +6,16 @@ import { supportsProtocolV2Message } from '../../protocols/protocol-v2/features'
 import { ProtocolV2UiInteractionCoordinator } from '../../protocols/protocol-v2/uiInteraction';
 import { LoggerNames, getLogger } from '../../utils';
 import {
-  PRO2_THEME_BLE_CHUNK_SIZE,
   PRO2_THEME_HERO_ICON_FILES,
   PRO2_THEME_HERO_ICON_HEIGHT,
   PRO2_THEME_HERO_ICON_WIDTH,
-  PRO2_THEME_PACKAGE_PATH,
-  type Pro2ThemeColorInput,
   type Pro2ThemeHeroIconKey,
   type Pro2ThemeHeroIconsEncodedInput,
   type Pro2ThemeManifest,
-  type Pro2ThemePortfolioColors,
+  type Pro2ThemeManifestInput,
   buildPro2ThemePackageFromEncodedIcons,
   encodePro2ThemeHeroIcon,
+  getPro2ThemePackagePath,
 } from '../../utils/pro2Theme';
 import { BaseMethod } from '../BaseMethod';
 import { decodeJpegBase64ToRgba } from '../helpers/base64Data';
@@ -34,11 +32,7 @@ import {
 
 export type DeviceUploadThemeHeroIcons = Partial<Record<Pro2ThemeHeroIconKey, string>>;
 
-export type DeviceUploadThemeParams = {
-  id?: string;
-  portfolioColors?: Pro2ThemePortfolioColors;
-  portfolioOtherColor?: Pro2ThemeColorInput;
-  portfolioGradient?: boolean;
+export type DeviceUploadThemeParams = Pro2ThemeManifestInput & {
   /** 255x255 hero card icon JPEG payloads encoded as Base64 without data URL prefixes. */
   heroIcons?: DeviceUploadThemeHeroIcons;
   chunkSize?: number;
@@ -49,10 +43,10 @@ export type DeviceUploadThemeParams = {
 
 export type DeviceUploadThemeResponse = {
   path: string;
-  themePath: string | null;
+  themeGuid: string | null;
   size: number;
   entries: string[];
-  manifest?: Pro2ThemeManifest;
+  manifest: Pro2ThemeManifest;
   message?: string;
 };
 
@@ -64,7 +58,7 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
   private builtTheme?: {
     packageData: Uint8Array;
     entries: string[];
-    manifest?: Pro2ThemeManifest;
+    manifest: Pro2ThemeManifest;
   };
 
   getSupportedProtocols() {
@@ -72,16 +66,8 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
   }
 
   init() {
-    const {
-      id,
-      portfolioColors,
-      portfolioOtherColor,
-      portfolioGradient,
-      heroIcons,
-      chunkSize,
-      timeoutMs,
-      deadlineAt,
-    } = this.payload;
+    const { guid, name, version, portfolioGradient, heroIcons, chunkSize, timeoutMs, deadlineAt } =
+      this.payload;
 
     if (chunkSize !== undefined && (!Number.isInteger(chunkSize) || chunkSize <= 0)) {
       throw invalidParameter('Parameter [chunkSize] must be a positive integer.');
@@ -122,16 +108,16 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     }
 
     this.builtTheme = buildPro2ThemePackageFromEncodedIcons({
-      id,
-      portfolioColors,
-      portfolioOtherColor,
+      guid,
+      name,
+      version,
       portfolioGradient,
       heroIcons: encodedIcons,
     });
     this.params = {
-      id,
-      portfolioColors,
-      portfolioOtherColor,
+      guid,
+      name,
+      version,
       portfolioGradient,
       heroIcons,
       chunkSize,
@@ -174,13 +160,17 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     await this.assertCapabilities(deadlineAt);
     this.throwIfAborted();
 
+    const { guid } = builtTheme.manifest;
+    if (this.device.state?.settings.themeGuid === guid) {
+      throw invalidParameter('Cannot overwrite the active theme. Use a new GUID.');
+    }
+    const path = getPro2ThemePackagePath(guid);
     await writeProtocolV2File({
       commands: this.device.commands,
-      path: PRO2_THEME_PACKAGE_PATH,
+      path,
       data: builtTheme.packageData,
       totalSize: builtTheme.packageData.byteLength,
       chunkSize: this.params.chunkSize,
-      bleChunkSizeLimit: PRO2_THEME_BLE_CHUNK_SIZE,
       timeoutMs: this.params.timeoutMs,
       deadlineAt,
       maxChunkRetries: 3,
@@ -201,7 +191,7 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     });
 
     this.throwIfAborted();
-    // Firmware presents an on-device confirmation prompt for theme_path changes.
+    // Firmware presents an on-device confirmation prompt for theme_guid changes.
     new ProtocolV2UiInteractionCoordinator(this.device, this.postMessage).enterMethodInteraction({
       request: 'button',
       source: 'method-lifecycle',
@@ -217,14 +207,14 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
       'DeviceSettingsSet',
       'Success',
       {
-        settings: { theme_path: PRO2_THEME_PACKAGE_PATH },
+        settings: { theme_guid: guid },
       },
       confirmTimeoutMs !== undefined ? { timeoutMs: confirmTimeoutMs } : undefined
     );
 
-    // Invalidate any previously cached themePath immediately after confirmed write so a
+    // Invalidate any previously cached themeGuid immediately after confirmed write so a
     // failed or partial DeviceSettingsGet cannot keep reporting stale theme metadata.
-    this.device.updateState?.({ settings: { themePath: null } }, 'settings-write');
+    this.device.updateState?.({ settings: { themeGuid: null } }, 'settings-write');
 
     let settingsRefreshed = false;
     try {
@@ -245,11 +235,11 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     }
 
     return {
-      path: PRO2_THEME_PACKAGE_PATH,
-      themePath: settingsRefreshed ? this.device.state?.settings.themePath ?? null : null,
+      path,
+      themeGuid: settingsRefreshed ? this.device.state?.settings.themeGuid ?? null : null,
       size: builtTheme.packageData.byteLength,
       entries: builtTheme.entries,
-      ...(builtTheme.manifest ? { manifest: builtTheme.manifest } : {}),
+      manifest: builtTheme.manifest,
       message: response.message?.message,
     };
   }

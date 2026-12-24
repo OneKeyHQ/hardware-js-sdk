@@ -7,6 +7,7 @@ import {
   mapLanguageToProtocolV2,
   normalizeSafetyCheckLevel,
 } from '../utils/deviceSettings';
+import { isPro2ThemeGuid } from '../utils/pro2Theme';
 import { getProtocolV2SeState, getProtocolV2SeType } from '../protocols/protocol-v2/features';
 
 import type {
@@ -118,7 +119,7 @@ export const mapFeaturesToState = (features: Features): DeviceStatePatch => ({
     displayRotation: features.displayRotation,
     experimentalFeatures: features.experimentalFeatures,
     wallpaperPath: features.wallpaperPath,
-    themePath: features.themePath,
+    themeGuid: features.themeGuid,
     brightness: features.brightness,
     animationEnabled: features.animationEnabled,
     tapToWake: features.tapToWake,
@@ -396,7 +397,8 @@ export const mapDeviceSettingsToState = (settings: DeviceSettings): DeviceStateP
     bleEnabled: settings.bt_enable,
     language: mapLanguageFromProtocolV2(settings.language),
     wallpaperPath: settings.wallpaper_path,
-    themePath: settings.theme_path,
+    themeGuid:
+      settings.theme_guid && !isPro2ThemeGuid(settings.theme_guid) ? null : settings.theme_guid,
     brightness: settings.brightness,
     autoLockDelayMs: settings.autolock_delay_ms ?? undefined,
     autoShutdownDelayMs: settings.autoshutdown_delay_ms ?? undefined,

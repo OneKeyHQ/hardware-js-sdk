@@ -4804,7 +4804,7 @@ export type DeviceSettings = {
   autolock_delay_ms?: number;
   autoshutdown_delay_ms?: number;
   label?: string;
-  theme_path?: string;
+  theme_guid?: string;
 };
 
 // DeviceSettingsGet

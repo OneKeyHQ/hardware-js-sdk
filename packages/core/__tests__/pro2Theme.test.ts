@@ -1,4 +1,4 @@
-import { encodeUtf8 } from '../src/utils/pro2HostAssetPackage';
+import { encodeUtf8, readPro2ThemeManifestEntry } from '../src/utils/pro2HostAssetPackage';
 import {
   PRO2_THEME_HERO_ICON_FILES,
   PRO2_THEME_HERO_ICON_FILE_SIZE,
@@ -7,11 +7,10 @@ import {
   PRO2_THEME_HERO_ICON_WIDTH,
   PRO2_THEME_MANIFEST_MAX_SIZE,
   PRO2_THEME_MANIFEST_NAME,
-  PRO2_THEME_PACKAGE_PATH,
   buildPro2ThemeManifest,
   buildPro2ThemePackageFromEncodedIcons,
   encodePro2ThemeHeroIcon,
-  parsePro2ThemeColor,
+  getPro2ThemePackagePath,
   parsePro2ThemeManifest,
 } from '../src/utils/pro2Theme';
 
@@ -54,15 +53,22 @@ function readOkarEntryNames(pkg: Uint8Array): {
 }
 
 describe('pro2Theme utilities', () => {
-  test('parses RGB888 integer and #RRGGBB color inputs and rejects invalid colors', () => {
-    expect(parsePro2ThemeColor(0x00ff7f, 'c')).toBe(0x00ff7f);
-    expect(parsePro2ThemeColor(0, 'c')).toBe(0);
-    expect(parsePro2ThemeColor(0xffffff, 'c')).toBe(0xffffff);
-    expect(parsePro2ThemeColor('#1a2b3c', 'c')).toBe(0x1a2b3c);
-    expect(parsePro2ThemeColor('#ABCDEF', 'c')).toBe(0xabcdef);
+  const metadata = {
+    guid: '12345678-1234-4234-8234-123456789abc',
+    name: 'Softies',
+    version: '1.0',
+  };
 
-    for (const bad of [-1, 0x1000000, 1.5, NaN, '#fff', '#12345678', '123456', null, true]) {
-      expect(() => parsePro2ThemeColor(bad, 'color')).toThrow();
+  test('allows only canonical lowercase theme GUIDs in package paths', () => {
+    expect(getPro2ThemePackagePath(metadata.guid)).toBe(`vol1:/theme/theme_${metadata.guid}.okpkg`);
+    for (const guid of [
+      '',
+      metadata.guid.toUpperCase(),
+      'vol1:/theme',
+      '../theme',
+      metadata.guid.slice(1),
+    ]) {
+      expect(() => getPro2ThemePackagePath(guid)).toThrow('lowercase UUID');
     }
   });
 
@@ -72,8 +78,7 @@ describe('pro2Theme utilities', () => {
     );
     expect(encoded.byteLength).toBe(PRO2_THEME_HERO_ICON_FILE_SIZE);
     expect(encoded[0]).toBe(0x19);
-    // eslint-disable-next-line no-bitwise
-    expect(encoded[1] & 0x1f).toBe(0x12);
+    expect(encoded[1]).toBe(0x12);
     const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
     expect(view.getUint16(2, true)).toBe(0);
     expect(view.getUint16(4, true)).toBe(PRO2_THEME_HERO_ICON_WIDTH);
@@ -81,47 +86,29 @@ describe('pro2Theme utilities', () => {
     expect(view.getUint16(8, true)).toBe(PRO2_THEME_HERO_ICON_STRIDE);
   });
 
-  test('serializes theme.json matching firmware v1 schema and enforces 2048-byte limit', () => {
-    const result = buildPro2ThemeManifest({
-      id: 'cyber-green',
-      portfolioColors: ['#ff0000', 0x00ff00, '#0000ff', '#ffff00', 0xff00ff],
-      portfolioOtherColor: '#8899aa',
-      portfolioGradient: false,
-    });
-
-    expect(result.hasPortfolioOverride).toBe(true);
-    expect(result.hasManifestData).toBe(true);
-    expect(result.manifest).toEqual({
-      v: 1,
-      id: 'cyber-green',
-      portfolioColors: [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff],
-      portfolioOtherColor: 0x8899aa,
-      portfolioGradient: false,
-    });
-    expect(JSON.parse(new TextDecoder().decode(result.bytes))).toEqual(result.manifest);
-
+  test('serializes mandatory metadata and enforces the firmware UTF-8 limits', () => {
+    const { bytes, manifest } = buildPro2ThemeManifest({ ...metadata, portfolioGradient: false });
+    expect(manifest).toEqual({ ...metadata, files: [], options: { portfolio_gradient: false } });
+    expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual(manifest);
+    expect(() => buildPro2ThemeManifest({ ...metadata, name: '界'.repeat(22) })).toThrow('64');
+    expect(() => buildPro2ThemeManifest({ ...metadata, version: 'v'.repeat(17) })).toThrow('16');
+    expect(() => buildPro2ThemeManifest({ ...metadata, name: 'bad\0name' })).toThrow('non-empty');
+    expect(PRO2_THEME_MANIFEST_MAX_SIZE).toBe(4096);
     expect(() =>
-      buildPro2ThemeManifest({
-        id: 'x'.repeat(PRO2_THEME_MANIFEST_MAX_SIZE),
-        portfolioGradient: true,
-      })
-    ).toThrow('exceeds the firmware 2048-byte limit');
+      buildPro2ThemeManifest(
+        metadata,
+        Array.from({ length: 40 }, (_, i) => 'x'.repeat(110) + String(i))
+      )
+    ).toThrow('4096-byte');
   });
 
-  test('builds deterministic OKPP/OKAR theme packages and rejects empty or id-only themes', () => {
-    expect(PRO2_THEME_PACKAGE_PATH).toBe('vol1:/theme/theme.okpkg');
-    expect(() => buildPro2ThemePackageFromEncodedIcons({})).toThrow(
-      'at least one hero icon or portfolio style override'
-    );
-    expect(() => buildPro2ThemePackageFromEncodedIcons({ id: 'only-id' })).toThrow(
-      'at least one hero icon or portfolio style override'
-    );
-
+  test('builds deterministic OKPP/OKAR packages with a matching file list', async () => {
+    expect(() => buildPro2ThemePackageFromEncodedIcons(metadata)).toThrow('at least one hero icon');
     const icon = encodePro2ThemeHeroIcon(
       createSolidRgba(PRO2_THEME_HERO_ICON_WIDTH, PRO2_THEME_HERO_ICON_HEIGHT)
     );
     const { packageData, entries, manifest } = buildPro2ThemePackageFromEncodedIcons({
-      id: 'neon',
+      ...metadata,
       portfolioGradient: true,
       heroIcons: {
         tips: icon,
@@ -136,7 +123,24 @@ describe('pro2Theme utilities', () => {
       PRO2_THEME_HERO_ICON_FILES.nftGallery,
       PRO2_THEME_HERO_ICON_FILES.tips,
     ]);
-    expect(manifest).toEqual({ v: 1, id: 'neon', portfolioGradient: true });
+    expect(manifest).toEqual({
+      ...metadata,
+      options: { portfolio_gradient: true },
+      files: entries.slice(1),
+    });
+    expect(entries[1]).toBe('hero_icons/hero_icon_security_keys.bin');
+    const read = (offset: number, length: number) =>
+      Promise.resolve(packageData.slice(offset, offset + length));
+    const readManifest = () =>
+      readPro2ThemeManifestEntry(read, packageData.length, PRO2_THEME_MANIFEST_MAX_SIZE);
+    const bytes = await readManifest();
+    expect(bytes && parsePro2ThemeManifest(bytes)).toEqual(manifest);
+    const view = new DataView(packageData.buffer);
+    const dataOffset = 0x5f90 + view.getUint32(0x5f90 + 42 + 0x100, true);
+    packageData[dataOffset + 12] += 1;
+    await expect(readManifest()).resolves.toBeNull();
+    view.setUint32(0x5f90 + 42 + 0x100, 0xffffffff, true);
+    await expect(readManifest()).resolves.toBeNull();
 
     const parsed = readOkarEntryNames(packageData);
     expect(parsed.headerMagic).toBe('OKPP');
@@ -152,12 +156,14 @@ describe('pro2Theme utilities', () => {
   test('rejects invalid hero icon keys, binary lengths, and headers', () => {
     expect(() =>
       buildPro2ThemePackageFromEncodedIcons({
+        ...metadata,
         heroIcons: { unknownKey: new Uint8Array(PRO2_THEME_HERO_ICON_FILE_SIZE) } as any,
       })
     ).toThrow('is not a supported theme hero icon');
 
     expect(() =>
       buildPro2ThemePackageFromEncodedIcons({
+        ...metadata,
         heroIcons: { scan: new Uint8Array(16) },
       })
     ).toThrow(`${PRO2_THEME_HERO_ICON_FILE_SIZE} bytes`);
@@ -165,26 +171,33 @@ describe('pro2Theme utilities', () => {
     const badHeaderIcon = encodePro2ThemeHeroIcon(
       createSolidRgba(PRO2_THEME_HERO_ICON_WIDTH, PRO2_THEME_HERO_ICON_HEIGHT)
     );
-    badHeaderIcon[1] = 0x14; // RGB565A8 instead of RGB565
-    expect(() =>
-      buildPro2ThemePackageFromEncodedIcons({
-        heroIcons: { scan: badHeaderIcon },
-      })
-    ).toThrow('RGB565');
+    for (const [offset, value] of [
+      [1, 0x14],
+      [1, 0x32],
+      [10, 1],
+    ]) {
+      const icon = badHeaderIcon.slice();
+      icon[offset] = value;
+      expect(() =>
+        buildPro2ThemePackageFromEncodedIcons({
+          ...metadata,
+          heroIcons: { scan: icon },
+        })
+      ).toThrow('RGB565');
+    }
   });
 
-  test('builds palette-only and hero-icon theme packages without global TextEncoder', () => {
+  test('builds gradient-only and hero-icon theme packages without global TextEncoder', () => {
     const icon = encodePro2ThemeHeroIcon(
       createSolidRgba(PRO2_THEME_HERO_ICON_WIDTH, PRO2_THEME_HERO_ICON_HEIGHT)
     );
-    const expectedPalette = buildPro2ThemePackageFromEncodedIcons({
-      id: 'cyber-green',
-      portfolioColors: ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6'],
-      portfolioOtherColor: '#64748b',
+    const expectedGradient = buildPro2ThemePackageFromEncodedIcons({
+      ...metadata,
       portfolioGradient: true,
     });
     const expectedWithIcon = buildPro2ThemePackageFromEncodedIcons({
-      id: 'softies-αβ',
+      ...metadata,
+      name: 'softies-αβ',
       portfolioGradient: false,
       heroIcons: { scan: icon },
     });
@@ -198,16 +211,15 @@ describe('pro2Theme utilities', () => {
     try {
       expect(
         buildPro2ThemePackageFromEncodedIcons({
-          id: 'cyber-green',
-          portfolioColors: ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6'],
-          portfolioOtherColor: '#64748b',
+          ...metadata,
           portfolioGradient: true,
         })
-      ).toEqual(expectedPalette);
+      ).toEqual(expectedGradient);
 
       expect(
         buildPro2ThemePackageFromEncodedIcons({
-          id: 'softies-αβ',
+          ...metadata,
+          name: 'softies-αβ',
           portfolioGradient: false,
           heroIcons: { scan: icon },
         })
@@ -222,31 +234,22 @@ describe('pro2Theme utilities', () => {
   });
 
   test('parses theme.json manifests cleanly with and without global TextDecoder', () => {
-    const manifestJson = JSON.stringify({
-      v: 1,
-      id: 'softies-主题🎨',
-      portfolioColors: [0xff0000, '#00ff00', 0x0000ff, 0xabcdef, 0x123456],
-      portfolioOtherColor: '#64748b',
-      portfolioGradient: true,
-      extraIgnoredField: 'kept-compatible',
-    });
-    const manifestBytes = encodeUtf8(`\ufeff${manifestJson}`);
-
     const expected = {
-      v: 1,
-      id: 'softies-主题🎨',
-      portfolioColors: [0xff0000, 0x00ff00, 0x0000ff, 0xabcdef, 0x123456],
-      portfolioOtherColor: 0x64748b,
-      portfolioGradient: true,
+      ...metadata,
+      name: 'softies-主题🎨',
+      files: [],
+      options: { portfolio_gradient: true },
     };
-
+    const manifestBytes = encodeUtf8(`\ufeff${JSON.stringify(expected)}`);
     expect(parsePro2ThemeManifest(manifestBytes)).toEqual(expected);
     expect(parsePro2ThemeManifest('not json')).toBeNull();
-    expect(parsePro2ThemeManifest(JSON.stringify({ v: 2, id: 'future' }))).toBeNull();
+    expect(parsePro2ThemeManifest(JSON.stringify(metadata))).toBeNull();
+    expect(parsePro2ThemeManifest(JSON.stringify({ ...expected, guid: 'wrong' }))).toBeNull();
     expect(
-      parsePro2ThemeManifest(JSON.stringify({ v: 1, portfolioColors: ['#112233'] }))
+      parsePro2ThemeManifest(
+        JSON.stringify({ ...expected, options: { portfolio_gradient: 'yes' } })
+      )
     ).toBeNull();
-    expect(parsePro2ThemeManifest(JSON.stringify({ v: 1, portfolioGradient: 'yes' }))).toBeNull();
 
     const originalTextDecoder = globalThis.TextDecoder;
     Object.defineProperty(globalThis, 'TextDecoder', {

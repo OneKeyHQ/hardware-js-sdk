@@ -615,13 +615,13 @@ describe('getDeviceState', () => {
     expect(device.state?.identity.deviceId).toBeNull();
   });
 
-  it('projects themePath from DeviceSettingsGet into device state and features', async () => {
+  it('projects themeGuid from DeviceSettingsGet into device state and features', async () => {
     const typedCall = jest.fn((requestType: string) => {
       if (requestType === 'ProtocolInfoRequest') {
         return Promise.resolve({ message: protocolV2ApplicationInfo });
       }
       if (requestType === 'DeviceSettingsGet') {
-        return Promise.resolve({ message: { theme_path: 'vol1:/theme/theme.json' } });
+        return Promise.resolve({ message: { theme_guid: '12345678-1234-4234-8234-123456789abc' } });
       }
       if (requestType === 'DeviceStatusGet') {
         return Promise.resolve({ message: {} });
@@ -639,18 +639,18 @@ describe('getDeviceState', () => {
     );
 
     const state = await device.getDeviceState({ refreshSections: ['settings'] });
-    expect(state.settings.themePath).toBe('vol1:/theme/theme.json');
-    expect(device.features?.themePath).toBe('vol1:/theme/theme.json');
+    expect(state.settings.themeGuid).toBe('12345678-1234-4234-8234-123456789abc');
+    expect(device.features?.themeGuid).toBe('12345678-1234-4234-8234-123456789abc');
 
     typedCall.mockImplementation((requestType: string) => {
       if (requestType === 'DeviceSettingsGet') {
-        return Promise.resolve({ message: { theme_path: '' } });
+        return Promise.resolve({ message: { theme_guid: '' } });
       }
       return Promise.reject(new Error(`Unexpected request: ${requestType}`));
     });
     const resetState = await device.getDeviceState({ refreshSections: ['settings'] });
-    expect(resetState.settings.themePath).toBe('');
-    expect(device.features?.themePath).toBe('');
+    expect(resetState.settings.themeGuid).toBe('');
+    expect(device.features?.themeGuid).toBe('');
   });
 
   it('bounds DeviceStatusGet and DeviceSettingsGet by deadlineAt and halts on expiry', async () => {
@@ -674,7 +674,9 @@ describe('getDeviceState', () => {
             return Promise.resolve({ message: { unlocked: true } });
           }
           if (requestType === 'DeviceSettingsGet') {
-            return Promise.resolve({ message: { theme_path: 'vol1:/theme/theme.json' } });
+            return Promise.resolve({
+              message: { theme_guid: '12345678-1234-4234-8234-123456789abc' },
+            });
           }
           return Promise.reject(new Error(`Unexpected request: ${requestType}`));
         }
@@ -695,7 +697,7 @@ describe('getDeviceState', () => {
           deadlineAt: now + 500,
         })
       ).resolves.toMatchObject({
-        settings: { themePath: 'vol1:/theme/theme.json' },
+        settings: { themeGuid: '12345678-1234-4234-8234-123456789abc' },
       });
       expect(calls).toEqual([
         { requestType: 'DeviceStatusGet', timeoutMs: 500 },

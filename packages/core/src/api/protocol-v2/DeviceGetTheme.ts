@@ -6,19 +6,17 @@ import {
   ProtocolV2UiInteractionCoordinator,
   isProtocolV2UiEnabled,
 } from '../../protocols/protocol-v2/uiInteraction';
+import { readPro2ThemeManifestEntry } from '../../utils/pro2HostAssetPackage';
 import {
-  PRO2_THEME_DIRECTORY,
   PRO2_THEME_MANIFEST_MAX_SIZE,
-  PRO2_THEME_MANIFEST_NAME,
-  PRO2_THEME_MANIFEST_PATH,
+  PRO2_THEME_PACKAGE_MAX_SIZE,
   type Pro2ThemeManifest,
+  getPro2ThemePackagePath,
+  isPro2ThemeGuid,
   parsePro2ThemeManifest,
 } from '../../utils/pro2Theme';
 import { BaseMethod } from '../BaseMethod';
-import {
-  invalidParameter,
-  validateProtocolV2FilesystemPath,
-} from '../helpers/filesystemValidation';
+import { invalidParameter } from '../helpers/filesystemValidation';
 import { readProtocolV2File } from '../helpers/protocolV2FileRead';
 import {
   createProtocolV2Deadline,
@@ -29,7 +27,7 @@ import {
 export type DeviceGetThemeParams = {
   /**
    * Prompt to unlock a locked device when a custom theme is active and reading
-   * `vol1:/theme/theme.json` requires filesystem access. Defaults to `false`.
+   * the packaged manifest requires filesystem access. Defaults to `false`.
    */
   unlockOnLocked?: boolean;
   timeoutMs?: number;
@@ -39,8 +37,7 @@ export type DeviceGetThemeParams = {
 
 export type DeviceGetThemeResponse = {
   active: boolean;
-  themePath: string | null;
-  themeId: string | null;
+  themeGuid: string | null;
   manifest: Pro2ThemeManifest | null;
   manifestPresent: boolean;
   unlocked: boolean;
@@ -49,32 +46,6 @@ export type DeviceGetThemeResponse = {
 const DEVICE_SETTINGS_GET_MESSAGE_TYPE = 60411;
 const FILESYSTEM_PATH_INFO_QUERY_MESSAGE_TYPE = 60802;
 const FILESYSTEM_FILE_READ_MESSAGE_TYPE = 60804;
-
-function hasThemeManifestPath(themePath: string): boolean {
-  return themePath.trim().toLowerCase().endsWith('.json');
-}
-
-function resolveThemeManifestPath(themePath: string): string {
-  const trimmed = themePath.trim();
-  if (!trimmed) {
-    return PRO2_THEME_MANIFEST_PATH;
-  }
-  try {
-    const candidate = trimmed.toLowerCase().endsWith('.json')
-      ? trimmed
-      : `${trimmed.replace(/\/+$/, '')}/${PRO2_THEME_MANIFEST_NAME}`;
-    const validated = validateProtocolV2FilesystemPath(candidate, 'themePath');
-    if (
-      validated === PRO2_THEME_MANIFEST_PATH ||
-      validated.startsWith(`${PRO2_THEME_DIRECTORY}/`)
-    ) {
-      return validated;
-    }
-  } catch {
-    // Fall back to the canonical vol1:/theme/theme.json path for non-standard values.
-  }
-  return PRO2_THEME_MANIFEST_PATH;
-}
 
 export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
   getSupportedProtocols() {
@@ -100,7 +71,7 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
     this.params = { unlockOnLocked, timeoutMs, deadlineAt };
     this.protocolV2DeadlineAt = deadlineAt ?? createProtocolV2Deadline(timeoutMs);
     // Never auto-unlock upfront: DeviceSettingsGet works without PIN when only default
-    // theme is active, and silent callers can inspect themePath even while locked.
+    // theme is active, and silent callers can inspect themeGuid even while locked.
     this.unlockPolicy = 'none';
     this.skipForceUpdateCheck = true;
     this.useDevicePassphraseState = false;
@@ -129,33 +100,10 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
       throw ERRORS.TypedError(HardwareErrorCode.NotAllowInBootloaderMode);
     }
 
-    const rawThemePath = state.settings.themePath;
-    const themePath =
-      typeof rawThemePath === 'string' && rawThemePath.length > 0 ? rawThemePath : null;
+    const { themeGuid } = state.settings;
     let unlocked = state.status.unlocked === true;
-
-    if (!themePath) {
-      return {
-        active: false,
-        themePath: null,
-        themeId: null,
-        manifest: null,
-        manifestPresent: false,
-        unlocked,
-      };
-    }
-
-    // Icon-only themes report the theme directory (`vol1:/theme`) without a
-    // `theme.json` manifest, so there is nothing on disk that requires unlocking.
-    if (!hasThemeManifestPath(themePath)) {
-      return {
-        active: true,
-        themePath,
-        themeId: null,
-        manifest: null,
-        manifestPresent: false,
-        unlocked,
-      };
+    if (!isPro2ThemeGuid(themeGuid)) {
+      return { active: false, themeGuid: null, manifest: null, manifestPresent: false, unlocked };
     }
 
     const hasPathInfo = supportsProtocolV2Message(
@@ -166,8 +114,7 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
     if (!hasPathInfo || !hasFileRead) {
       return {
         active: true,
-        themePath,
-        themeId: null,
+        themeGuid,
         manifest: null,
         manifestPresent: false,
         unlocked,
@@ -178,8 +125,7 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
       if (!this.params.unlockOnLocked) {
         return {
           active: true,
-          themePath,
-          themeId: null,
+          themeGuid,
           manifest: null,
           manifestPresent: false,
           unlocked: false,
@@ -230,33 +176,46 @@ export default class DeviceGetTheme extends BaseMethod<DeviceGetThemeParams> {
     }
 
     this.throwIfAborted();
-    const manifestPath = resolveThemeManifestPath(themePath);
-    const file = await readProtocolV2File({
-      commands: this.device.commands,
-      path: manifestPath,
-      maxTotalSize: PRO2_THEME_MANIFEST_MAX_SIZE,
-      allowMissing: true,
-      deadlineAt,
-      throwIfAborted: () => this.throwIfAborted(),
-    });
-    if (!file) {
-      return {
-        active: true,
-        themePath,
-        themeId: null,
-        manifest: null,
-        manifestPresent: false,
-        unlocked,
-      };
+    const path = getPro2ThemePackagePath(themeGuid);
+    const info = await this.device.commands.typedCall(
+      'FilesystemPathInfoQuery',
+      'FilesystemPathInfo',
+      { path },
+      deadlineAt !== undefined
+        ? { timeoutMs: getRemainingProtocolV2TimeoutMs(deadlineAt) }
+        : undefined
+    );
+    const size = Number(info.message?.size);
+    if (
+      !info.message?.exist ||
+      info.message.directory ||
+      !Number.isSafeInteger(size) ||
+      size <= 0 ||
+      size > PRO2_THEME_PACKAGE_MAX_SIZE
+    ) {
+      return { active: true, themeGuid, manifest: null, manifestPresent: false, unlocked };
     }
-
-    const manifest = parsePro2ThemeManifest(file.data);
+    const bytes = await readPro2ThemeManifestEntry(
+      async (offset, totalSize) => {
+        const file = await readProtocolV2File({
+          commands: this.device.commands,
+          path,
+          offset,
+          totalSize,
+          deadlineAt,
+          throwIfAborted: () => this.throwIfAborted(),
+        });
+        return file.data;
+      },
+      size,
+      PRO2_THEME_MANIFEST_MAX_SIZE
+    );
+    const manifest = bytes && parsePro2ThemeManifest(bytes);
     return {
       active: true,
-      themePath,
-      themeId: manifest?.id ?? null,
-      manifest,
-      manifestPresent: true,
+      themeGuid,
+      manifest: manifest?.guid === themeGuid ? manifest : null,
+      manifestPresent: bytes !== null,
       unlocked,
     };
   }

@@ -263,7 +263,7 @@ describe('Device state events', () => {
       displayRotation: 0,
       experimentalFeatures: false,
       wallpaperPath: null,
-      themePath: null,
+      themeGuid: null,
       brightness: 50,
       animationEnabled: true,
       tapToWake: true,

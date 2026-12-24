@@ -17,10 +17,10 @@ message ViewVerifyPage {
   optional string multisig_policy = 10;
 }
 
-// Additive snapshot: ylongw/firmware-pro2 @ feat/custom-homescreen-themes.
+// Additive snapshot: OneKeyHQ/firmware-pro2 PR #297 @ 8828a7519.
 // Extracted from sys/protobuf/onekey_protocol/latest/messages_device_control.proto.
 message DeviceSettings {
-  optional string theme_path = 12;
+  optional string theme_guid = 12;
 }
 
 // Additive snapshot: OneKeyHQ/firmware-pro2 @ 65c6699f (PR #1001).

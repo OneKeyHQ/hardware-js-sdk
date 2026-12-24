@@ -301,6 +301,56 @@ function encodeLz4Blocked(data: Uint8Array): Uint8Array {
   return fallback;
 }
 
+// A theme manifest fits in one independent LZ4 block. Bound every copy by the
+// declared raw size before accepting data from a device.
+function decodeManifestBlock(data: Uint8Array, rawSize: number): Uint8Array | null {
+  if (data.length < 13) return null;
+  const header = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const logSize = header.getUint16(2, true);
+  if (
+    header.getUint16(0, true) !== 1 ||
+    logSize > LZ4_PREFERRED_BLOCK_SIZE_LOG2 ||
+    rawSize > 2 ** logSize ||
+    header.getUint32(8, true) !== data.length - 12
+  )
+    return null;
+
+  const output = new Uint8Array(rawSize);
+  let cursor = 12;
+  let written = 0;
+  const length = (initial: number) => {
+    let size = initial;
+    if (size === 15) {
+      let extra = 255;
+      while (extra === 255) {
+        if (cursor >= data.length) return Number.POSITIVE_INFINITY;
+        extra = data[cursor++];
+        size += extra;
+      }
+    }
+    return size;
+  };
+  while (cursor < data.length) {
+    const token = data[cursor++];
+    const literals = length(token >>> 4);
+    if (cursor + literals > data.length || written + literals > rawSize) return null;
+    output.set(data.subarray(cursor, cursor + literals), written);
+    cursor += literals;
+    written += literals;
+    if (cursor === data.length) break;
+    if (cursor + 2 > data.length) return null;
+    const distance = header.getUint16(cursor, true);
+    cursor += 2;
+    const match = length(token & 15) + 4;
+    if (!distance || distance > written || written + match > rawSize) return null;
+    for (let i = 0; i < match; i += 1) {
+      output[written] = output[written - distance];
+      written += 1;
+    }
+  }
+  return written === rawSize ? output : null;
+}
+
 // OKAR integrity helpers
 // ----------------------
 const CRC32_TABLE = (() => {
@@ -321,6 +371,57 @@ function crc32(data: Uint8Array): number {
     value = CRC32_TABLE[(value ^ byte) & 0xff] ^ (value >>> 8);
   }
   return (value ^ 0xffffffff) >>> 0;
+}
+
+// Read only the OKAR index and the manifest, never the large image payloads.
+export async function readPro2ThemeManifestEntry(
+  read: (offset: number, length: number) => Promise<Uint8Array>,
+  fileSize: number,
+  maxRawSize: number
+): Promise<Uint8Array | null> {
+  const tableOffset = CONTAINER_HEADER_SIZE + ARCHIVE_HEADER_SIZE;
+  if (fileSize < tableOffset) return null;
+  const archive = await read(CONTAINER_HEADER_SIZE, ARCHIVE_HEADER_SIZE);
+  if (archive.length !== ARCHIVE_HEADER_SIZE) return null;
+  const header = new DataView(archive.buffer, archive.byteOffset, archive.byteLength);
+  const count = header.getUint16(8, true);
+  const tableSize = count * ARCHIVE_ENTRY_SIZE;
+  if (
+    header.getUint32(0, true) !== ARCHIVE_MAGIC ||
+    header.getUint32(4, true) !== ARCHIVE_VERSION ||
+    count === 0 ||
+    count > 64 ||
+    tableOffset + tableSize > fileSize
+  )
+    return null;
+  const table = await read(tableOffset, tableSize);
+  if (table.length !== tableSize) return null;
+  let manifestOffset = -1;
+  for (let i = 0; i < tableSize; i += ARCHIVE_ENTRY_SIZE) {
+    if (decodeUtf8(table.subarray(i + 1, i + 1 + table[i])) === 'theme.json') {
+      if (manifestOffset !== -1) return null;
+      manifestOffset = i;
+    }
+  }
+  if (manifestOffset === -1) return null;
+  const entry = new DataView(table.buffer, table.byteOffset + manifestOffset, ARCHIVE_ENTRY_SIZE);
+  const offset = CONTAINER_HEADER_SIZE + entry.getUint32(0x100, true);
+  const rawSize = entry.getUint32(0x104, true);
+  const size = entry.getUint32(0x108, true);
+  if (
+    !rawSize ||
+    rawSize > maxRawSize ||
+    size < 13 ||
+    size > LZ4_COMPRESSED_BLOCK_SIZE_MAX + 12 ||
+    offset < tableOffset + tableSize ||
+    offset + size > fileSize ||
+    entry.getUint8(0x114) !== ARCHIVE_COMPRESS_LZ4_BLOCKED
+  )
+    return null;
+  const data = await read(offset, size);
+  if (data.length !== size || crc32(data) !== entry.getUint32(0x110, true)) return null;
+  const raw = decodeManifestBlock(data, rawSize);
+  return raw && crc32(raw) === entry.getUint32(0x10c, true) ? raw : null;
 }
 
 function align(value: number): number {

@@ -18,7 +18,7 @@ export type DeviceResetThemeParams = {
 };
 
 export type DeviceResetThemeResponse = {
-  themePath: string | null;
+  themeGuid: string | null;
   message?: string;
 };
 
@@ -73,14 +73,14 @@ export default class DeviceResetTheme extends BaseMethod<DeviceResetThemeParams>
       'DeviceSettingsSet',
       'Success',
       {
-        settings: { theme_path: '' },
+        settings: { theme_guid: '' },
       },
       confirmTimeoutMs !== undefined ? { timeoutMs: confirmTimeoutMs } : undefined
     );
 
-    // Clear any cached themePath immediately after confirmed reset so a read-back
-    // timeout or omitted optional theme_path cannot retain the removed theme.
-    this.device.updateState?.({ settings: { themePath: null } }, 'settings-write');
+    // Clear any cached themeGuid immediately after confirmed reset so a read-back
+    // timeout or omitted optional theme_guid cannot retain the removed theme.
+    this.device.updateState?.({ settings: { themeGuid: null } }, 'settings-write');
 
     let settingsRefreshed = false;
     try {
@@ -101,7 +101,7 @@ export default class DeviceResetTheme extends BaseMethod<DeviceResetThemeParams>
     }
 
     return {
-      themePath: settingsRefreshed ? this.device.state?.settings.themePath ?? null : null,
+      themeGuid: settingsRefreshed ? this.device.state?.settings.themeGuid ?? null : null,
       message: response.message?.message,
     };
   }

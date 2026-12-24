@@ -148,13 +148,10 @@ program
 program
   .command('upload-theme')
   .description('Upload and activate a Pro2 custom homescreen theme')
-  .option('--id <id>', 'Optional theme identifier')
-  .option('--manifest <path>', 'Optional JSON manifest file containing theme metadata and colors')
-  .option(
-    '--portfolio-colors <colors>',
-    'Comma-separated list of 5 RGB888 colors (#RRGGBB or integer)'
-  )
-  .option('--portfolio-other-color <color>', 'Other-assets RGB888 color (#RRGGBB or integer)')
+  .option('--guid <uuid>', 'Canonical lowercase UUID for a new theme package')
+  .option('--name <name>', 'Theme display name (up to 64 UTF-8 bytes)')
+  .option('--theme-version <version>', 'Theme version (up to 16 UTF-8 bytes)')
+  .option('--manifest <path>', 'Read theme metadata and gradient setting from theme.json')
   .option('--portfolio-gradient <boolean>', 'Enable portfolio radial gradient (true or false)')
   .option(
     '--hero-icon <slot=path>',

@@ -11870,7 +11870,7 @@
           "type": "string",
           "id": 104
         },
-        "theme_path": {
+        "theme_guid": {
           "type": "string",
           "id": 12
         }

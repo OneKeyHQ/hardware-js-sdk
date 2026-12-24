@@ -328,8 +328,8 @@ describe('Protocol V2 framing and session', () => {
     });
   });
 
-  test('encodes and decodes DeviceSettings.theme_path in production Protocol V2 frames', () => {
-    expect(productionProtocolV2Schema.nested.DeviceSettings.fields.theme_path).toEqual({
+  test('encodes and decodes DeviceSettings.theme_guid in production Protocol V2 frames', () => {
+    expect(productionProtocolV2Schema.nested.DeviceSettings.fields.theme_guid).toEqual({
       id: 12,
       type: 'string',
     });
@@ -339,15 +339,15 @@ describe('Protocol V2 framing and session', () => {
       protocolV2: productionProtocolV2Messages,
     };
 
-    for (const themePath of ['vol1:/theme/theme.okpkg', '']) {
+    for (const themeGuid of ['12345678-1234-4234-8234-123456789abc', '']) {
       const frame = ProtocolV2.encodeFrame(productionSchemas, 'DeviceSettingsSet', {
         settings: {
-          theme_path: themePath,
+          theme_guid: themeGuid,
         },
       });
       const decoded = ProtocolV2.decodeFrame(productionSchemas, frame);
       expect(decoded.type).toBe('DeviceSettingsSet');
-      expect(decoded.message.settings.theme_path).toBe(themePath);
+      expect(decoded.message.settings.theme_guid).toBe(themeGuid);
     }
   });
 
@@ -544,7 +544,7 @@ describe('Protocol V2 framing and session', () => {
     };
     const fixedPaths = [
       'vol1:/wallpapers/wallpaper.okpkg',
-      'vol1:/theme/theme.okpkg',
+      'vol1:/theme/theme_12345678-1234-4234-8234-123456789abc.okpkg',
       'vol0:/bootloader.bin',
       'vol0:/application_p1.bin',
       'vol0:/application_p2.bin',
@@ -561,7 +561,11 @@ describe('Protocol V2 framing and session', () => {
           path,
           offset: 0xffffffff,
           total_size: 0xffffffff,
-          data: new Uint8Array(PROTOCOL_V2_BLE_FIRMWARE_FILE_CHUNK_SIZE),
+          data: new Uint8Array(
+            path.startsWith('vol1:/theme/')
+              ? PROTOCOL_V2_BLE_FILE_CHUNK_SIZE
+              : PROTOCOL_V2_BLE_FIRMWARE_FILE_CHUNK_SIZE
+          ),
         },
         overwrite: true,
         append: false,
