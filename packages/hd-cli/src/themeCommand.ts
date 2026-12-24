@@ -232,7 +232,7 @@ export async function runWithCliTimeout<T>({
       }, timeoutMs + graceMs);
     });
     const result = await Promise.race([pending, deadline]);
-    const budgetExhausted = deadlineAt !== undefined && Date.now() >= deadlineAt - 5;
+    const budgetExhausted = deadlineAt !== undefined && Date.now() >= deadlineAt;
     if (
       budgetExhausted &&
       result &&
@@ -247,7 +247,7 @@ export async function runWithCliTimeout<T>({
     return result;
   } catch (error) {
     const candidate = error as { code?: unknown; errorCode?: unknown; message?: unknown } | null;
-    const budgetExhausted = deadlineAt !== undefined && Date.now() >= deadlineAt - 5;
+    const budgetExhausted = deadlineAt !== undefined && Date.now() >= deadlineAt;
     if (
       budgetExhausted &&
       candidate?.code !== 'OPERATION_TIMEOUT' &&
