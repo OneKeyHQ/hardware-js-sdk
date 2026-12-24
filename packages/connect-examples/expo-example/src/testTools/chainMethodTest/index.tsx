@@ -9,6 +9,7 @@ import { useHardwareInputPinDialog } from '../../provider/HardwareInputPinProvid
 import { Button } from '../../components/ui/Button';
 import AutoWrapperTextArea from '../../components/ui/AutoWrapperTextArea';
 import { executeProtocolAwareMethod } from '../../utils/protocolAwareMethod';
+import { prepare7702 } from '../../utils/manualSigning/account';
 import { chainTestData } from './data';
 
 import type { CoreMessage } from '@onekeyfe/hd-core';
@@ -206,6 +207,26 @@ export default function ChainMethodTest() {
           mode = 'no-connection';
         } else if (method?.noDeviceIdReq) {
           mode = 'connection';
+        }
+        if (
+          testCase.method === 'evmSignTransaction' &&
+          requestParams.transaction?.authorizationList?.length
+        ) {
+          const { transaction } = await prepare7702(
+            (readMethod, params) =>
+              executeProtocolAwareMethod({
+                sdk,
+                method: readMethod,
+                connectId,
+                deviceId,
+                protocol: selectedDevice.connectProtocol,
+                mode,
+                params: { ...commonParams, retryCount: 1, useEmptyPassphrase: true, ...params },
+              }),
+            requestParams
+          );
+          if (abortSignal.aborted) throw new Error('Test aborted');
+          requestParams.transaction = transaction;
         }
         const response = await executeProtocolAwareMethod({
           sdk,
