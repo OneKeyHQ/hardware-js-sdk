@@ -74,7 +74,7 @@ describe('writeProtocolV2File', () => {
         ['react-native', 'desktop-web-ble'].flatMap(env =>
           [
             'vol1:/wallpapers/wallpaper.okpkg',
-            'vol1:/theme/theme.okpkg',
+            'vol1:/theme/theme_12345678-1234-4234-8234-123456789abc.okpkg',
             'vol1:/nft/nft-deadbeef-1760000000000.okpkg',
             'vol1:/portfolio/portfolio.okpkg.pending',
           ].map(path => ({ deviceType, env, path }))
@@ -135,7 +135,7 @@ describe('writeProtocolV2File', () => {
         ['react-native', 'desktop-web-ble'].flatMap(env =>
           [
             'vol1:/wallpapers/wallpaper.okpkg',
-            'vol1:/theme/theme.okpkg',
+            'vol1:/theme/theme_12345678-1234-4234-8234-123456789abc.okpkg',
             'vol1:/nft/nft-deadbeef-1760000000000.okpkg',
             'vol1:/portfolio/portfolio.okpkg.pending',
           ].map(path => ({ deviceType, env, path }))

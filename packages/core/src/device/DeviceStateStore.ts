@@ -70,7 +70,7 @@ export function createEmptyDeviceState(
       displayRotation: null,
       experimentalFeatures: null,
       wallpaperPath: null,
-      themePath: null,
+      themeGuid: null,
       brightness: null,
       animationEnabled: null,
       tapToWake: null,

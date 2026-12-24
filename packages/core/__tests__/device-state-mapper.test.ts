@@ -355,7 +355,7 @@ describe('DeviceStateMapper', () => {
         brightness: 80,
         autolock_delay_ms: 30_000,
         wallpaper_path: 'vol1:/wallpapers/wallpaper.bin',
-        theme_path: 'vol1:/theme/theme.json',
+        theme_guid: '12345678-1234-4234-8234-123456789abc',
         passphrase_enable: null,
       } as DeviceSettings)
     ).toEqual({
@@ -365,7 +365,7 @@ describe('DeviceStateMapper', () => {
         brightness: 80,
         autoLockDelayMs: 30_000,
         wallpaperPath: 'vol1:/wallpapers/wallpaper.bin',
-        themePath: 'vol1:/theme/theme.json',
+        themeGuid: '12345678-1234-4234-8234-123456789abc',
       },
     });
   });

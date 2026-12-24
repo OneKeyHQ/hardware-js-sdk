@@ -3,6 +3,11 @@ import type {
   deviceGetTheme,
   deviceReboot,
   deviceResetTheme,
+  deviceTimeGet,
+  deviceTimeSync,
+  deviceTotpExport,
+  deviceTotpGetStatus,
+  deviceTotpImport,
   deviceUploadNft,
   deviceUploadTheme,
   deviceUploadWallpaper,
@@ -290,6 +295,11 @@ export type CoreApi = {
   deviceResetTheme: typeof deviceResetTheme;
   deviceUploadWallpaper: typeof deviceUploadWallpaper;
   uploadPortfolio: typeof uploadPortfolio;
+  deviceTotpGetStatus: typeof deviceTotpGetStatus;
+  deviceTotpImport: typeof deviceTotpImport;
+  deviceTotpExport: typeof deviceTotpExport;
+  deviceTimeSync: typeof deviceTimeSync;
+  deviceTimeGet: typeof deviceTimeGet;
 
   /**
    * All network function

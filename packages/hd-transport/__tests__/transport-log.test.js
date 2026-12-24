@@ -283,4 +283,39 @@ describe('transport log sanitization', () => {
       nested: { viewingKey: '[REDACTED]' },
     });
   });
+
+  test.each([
+    [
+      'TotpImport',
+      {
+        batch_id: 1,
+        offset: 0,
+        total: 1,
+        records: [
+          {
+            secret: 'synthetic-totp-secret',
+            issuer: 'PrivateCorp',
+            account: 'alice@privatecorp.example',
+          },
+        ],
+      },
+    ],
+    ['TotpExport', { batch_id: 2, offset: 0 }],
+    [
+      'TotpExportResult',
+      {
+        total: 1,
+        records: [
+          {
+            secret: 'synthetic-totp-secret',
+            issuer: 'PrivateCorp',
+            account: 'alice@privatecorp.example',
+          },
+        ],
+      },
+    ],
+  ])('redacts the complete Authenticator %s payload including account labels', (name, payload) => {
+    expect(createTransportCallLog(name, 'V2', payload).request).toBe('[REDACTED]');
+    expect(getSafeTransportLogPayload(payload, name)).toBe('[REDACTED]');
+  });
 });

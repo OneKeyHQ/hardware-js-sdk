@@ -358,6 +358,9 @@ describe('Protocol V2 unlock semantics', () => {
           id: 1,
           payload: {
             method: 'deviceUploadTheme',
+            guid: '12345678-1234-4234-8234-123456789abc',
+            name: 'Softies',
+            version: '1.0',
             portfolioGradient: true,
           },
         }),

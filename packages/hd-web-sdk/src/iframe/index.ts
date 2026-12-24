@@ -16,6 +16,7 @@ import {
   parseMessage,
   switchTransport,
 } from '@onekeyfe/hd-core';
+import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
 import { getOrigin } from '../utils/urlUtils';
 import { createJsBridge, sendMessage } from '../utils/bridgeUtils';
@@ -65,6 +66,7 @@ export async function init(payload: IFrameInit['payload']) {
     ...(payload.settings ?? {}),
     isFrame: true,
   });
+  settings.isFrame = true;
   // set origin manually
   settings.origin = !origin || origin === 'null' ? payload.settings.origin : origin;
 
@@ -87,6 +89,17 @@ export async function init(payload: IFrameInit['payload']) {
     targetOrigin: getOrigin(settings.parentOrigin as string),
     receiveHandler: async messageEvent => {
       const message = parseMessage(messageEvent);
+      if (message.type === IFRAME.CALL) {
+        const method = message.payload?.method;
+        if (method === 'deviceTotpImport' || method === 'deviceTotpExport') {
+          return createErrorMessage(
+            ERRORS.TypedError(
+              HardwareErrorCode.DeviceNotSupportMethod,
+              `Method [${method}] is not supported over the hosted iframe SDK.`
+            )
+          );
+        }
+      }
       const blockLog = getLogBlockLabel(message);
       if (blockLog) {
         Log.debug('Frame Bridge Receive message: ', blockLog);

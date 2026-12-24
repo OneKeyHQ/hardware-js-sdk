@@ -6,14 +6,9 @@ import { encodePro2Image } from './pro2Wallpaper';
 import type { Pro2HostAssetPackageEntry } from './pro2HostAssetPackage';
 
 export const PRO2_THEME_DIRECTORY = 'vol1:/theme';
-export const PRO2_THEME_PACKAGE_NAME = 'theme.okpkg';
-export const PRO2_THEME_PACKAGE_PATH = `${PRO2_THEME_DIRECTORY}/${PRO2_THEME_PACKAGE_NAME}`;
 export const PRO2_THEME_MANIFEST_NAME = 'theme.json';
-export const PRO2_THEME_MANIFEST_PATH = `${PRO2_THEME_DIRECTORY}/${PRO2_THEME_MANIFEST_NAME}`;
-export const PRO2_THEME_SCHEMA_VERSION = 1;
-export const PRO2_THEME_MANIFEST_MAX_SIZE = 2048;
-export const PRO2_THEME_PORTFOLIO_COLOR_COUNT = 5;
-export const PRO2_THEME_RGB888_MAX = 0xffffff;
+export const PRO2_THEME_MANIFEST_MAX_SIZE = 4096;
+export const PRO2_THEME_PACKAGE_MAX_SIZE = 1536 * 1024;
 export const PRO2_THEME_HERO_ICON_WIDTH = 255;
 export const PRO2_THEME_HERO_ICON_HEIGHT = 255;
 export const PRO2_THEME_HERO_ICON_SIZE = 255;
@@ -21,44 +16,33 @@ export const PRO2_THEME_HERO_ICON_RADIUS = 40;
 export const PRO2_THEME_HERO_ICON_STRIDE = 512;
 export const PRO2_THEME_HERO_ICON_FILE_SIZE =
   12 + PRO2_THEME_HERO_ICON_STRIDE * PRO2_THEME_HERO_ICON_HEIGHT;
-export const PRO2_THEME_BLE_CHUNK_SIZE = 1960;
 
 export const PRO2_THEME_HERO_ICON_FILES = {
-  securityKeys: 'hero_icon_security_keys.bin',
-  receive: 'hero_icon_receive.bin',
-  connectWallet: 'hero_icon_connect_wallet.bin',
-  scan: 'hero_icon_scan.bin',
-  nftGallery: 'hero_icon_nft_gallery_1.bin',
-  settings: 'hero_icon_settings.bin',
-  backUp: 'hero_icon_back_up.bin',
-  findMy: 'hero_icon_find_my.bin',
-  tips: 'hero_icon_tips.bin',
+  securityKeys: 'hero_icons/hero_icon_security_keys.bin',
+  receive: 'hero_icons/hero_icon_receive.bin',
+  connectWallet: 'hero_icons/hero_icon_connect_wallet.bin',
+  scan: 'hero_icons/hero_icon_scan.bin',
+  nftGallery: 'hero_icons/hero_icon_nft_gallery_1.bin',
+  settings: 'hero_icons/hero_icon_settings.bin',
+  backUp: 'hero_icons/hero_icon_back_up.bin',
+  findMy: 'hero_icons/hero_icon_find_my.bin',
+  tips: 'hero_icons/hero_icon_tips.bin',
 } as const;
 
 export type Pro2ThemeHeroIconKey = keyof typeof PRO2_THEME_HERO_ICON_FILES;
 
-export type Pro2ThemeColorInput = number | string;
-
-export type Pro2ThemePortfolioColors = [
-  Pro2ThemeColorInput,
-  Pro2ThemeColorInput,
-  Pro2ThemeColorInput,
-  Pro2ThemeColorInput,
-  Pro2ThemeColorInput
-];
-
 export type Pro2ThemeManifest = {
-  v: 1;
-  id?: string;
-  portfolioColors?: [number, number, number, number, number];
-  portfolioOtherColor?: number;
-  portfolioGradient?: boolean;
+  guid: string;
+  name: string;
+  version: string;
+  files: string[];
+  options?: { portfolio_gradient?: boolean };
 };
 
 export type Pro2ThemeManifestInput = {
-  id?: string;
-  portfolioColors?: Pro2ThemePortfolioColors;
-  portfolioOtherColor?: Pro2ThemeColorInput;
+  guid: string;
+  name: string;
+  version: string;
   portfolioGradient?: boolean;
 };
 
@@ -68,7 +52,6 @@ export type Pro2ThemePackageFromEncodedIconsInput = Pro2ThemeManifestInput & {
   heroIcons?: Pro2ThemeHeroIconsEncodedInput;
 };
 
-const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 const LVGL_IMAGE_HEADER_MAGIC = 0x19;
 const LVGL_COLOR_FORMAT_RGB565 = 0x12;
 
@@ -76,23 +59,15 @@ function invalidParameter(message: string): Error {
   return ERRORS.TypedError(HardwareErrorCode.CallMethodInvalidParameter, message);
 }
 
-export function parsePro2ThemeColor(value: unknown, parameterName: string): number {
-  if (typeof value === 'number') {
-    if (!Number.isInteger(value) || value < 0 || value > PRO2_THEME_RGB888_MAX) {
-      throw invalidParameter(
-        `Parameter [${parameterName}] must be an integer RGB888 color between 0 and 0xFFFFFF or #RRGGBB.`
-      );
-    }
-    return value;
-  }
+export function isPro2ThemeGuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
+}
 
-  if (typeof value === 'string' && HEX_COLOR_PATTERN.test(value)) {
-    return Number.parseInt(value.slice(1), 16);
+export function getPro2ThemePackagePath(guid: string): string {
+  if (!isPro2ThemeGuid(guid)) {
+    throw invalidParameter('Parameter [guid] must be a canonical lowercase UUID.');
   }
-
-  throw invalidParameter(
-    `Parameter [${parameterName}] must be an integer RGB888 color between 0 and 0xFFFFFF or #RRGGBB.`
-  );
+  return `${PRO2_THEME_DIRECTORY}/theme_${guid}.okpkg`;
 }
 
 export function encodePro2ThemeHeroIcon(rgba: Uint8Array | ArrayBuffer): Uint8Array {
@@ -118,8 +93,7 @@ function assertValidPro2ThemeHeroIconBinary(data: unknown, key: Pro2ThemeHeroIco
   }
 
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  // eslint-disable-next-line no-bitwise
-  const colorFormat = data[1] & 0x1f;
+  const colorFormat = data[1];
   const flags = view.getUint16(2, true);
   const width = view.getUint16(4, true);
   const height = view.getUint16(6, true);
@@ -131,7 +105,8 @@ function assertValidPro2ThemeHeroIconBinary(data: unknown, key: Pro2ThemeHeroIco
     flags !== 0 ||
     width !== PRO2_THEME_HERO_ICON_WIDTH ||
     height !== PRO2_THEME_HERO_ICON_HEIGHT ||
-    stride !== PRO2_THEME_HERO_ICON_STRIDE
+    stride !== PRO2_THEME_HERO_ICON_STRIDE ||
+    view.getUint16(10, true) !== 0
   ) {
     throw invalidParameter(
       `Parameter [heroIcons.${key}] must be a valid ${PRO2_THEME_HERO_ICON_WIDTH}x${PRO2_THEME_HERO_ICON_HEIGHT} LVGL RGB565 image.`
@@ -141,156 +116,69 @@ function assertValidPro2ThemeHeroIconBinary(data: unknown, key: Pro2ThemeHeroIco
   return data;
 }
 
-export function buildPro2ThemeManifest(input: Pro2ThemeManifestInput): {
-  manifest: Pro2ThemeManifest;
-  bytes?: Uint8Array;
-  hasPortfolioOverride: boolean;
-  hasManifestData: boolean;
-} {
-  const { id, portfolioColors, portfolioOtherColor, portfolioGradient } = input;
-  const manifest: Pro2ThemeManifest = { v: PRO2_THEME_SCHEMA_VERSION };
-  let hasPortfolioOverride = false;
-  let hasManifestData = false;
-
-  if (id !== undefined) {
-    if (typeof id !== 'string' || id.trim().length === 0) {
-      throw invalidParameter('Parameter [id] must be a non-empty string when provided.');
-    }
-    manifest.id = id;
-    hasManifestData = true;
-  }
-
-  if (portfolioColors !== undefined) {
-    if (
-      !Array.isArray(portfolioColors) ||
-      portfolioColors.length !== PRO2_THEME_PORTFOLIO_COLOR_COUNT
-    ) {
-      throw invalidParameter(
-        `Parameter [portfolioColors] must contain exactly ${PRO2_THEME_PORTFOLIO_COLOR_COUNT} colors.`
-      );
-    }
-    manifest.portfolioColors = [
-      parsePro2ThemeColor(portfolioColors[0], 'portfolioColors[0]'),
-      parsePro2ThemeColor(portfolioColors[1], 'portfolioColors[1]'),
-      parsePro2ThemeColor(portfolioColors[2], 'portfolioColors[2]'),
-      parsePro2ThemeColor(portfolioColors[3], 'portfolioColors[3]'),
-      parsePro2ThemeColor(portfolioColors[4], 'portfolioColors[4]'),
-    ];
-    hasPortfolioOverride = true;
-    hasManifestData = true;
-  }
-
-  if (portfolioOtherColor !== undefined) {
-    manifest.portfolioOtherColor = parsePro2ThemeColor(portfolioOtherColor, 'portfolioOtherColor');
-    hasPortfolioOverride = true;
-    hasManifestData = true;
-  }
-
-  if (portfolioGradient !== undefined) {
-    if (typeof portfolioGradient !== 'boolean') {
-      throw invalidParameter('Parameter [portfolioGradient] must be a boolean.');
-    }
-    manifest.portfolioGradient = portfolioGradient;
-    hasPortfolioOverride = true;
-    hasManifestData = true;
-  }
-
-  if (!hasManifestData) {
-    return { manifest, hasPortfolioOverride, hasManifestData };
-  }
-
-  const json = JSON.stringify(manifest);
-  const bytes = encodeUtf8(json);
-  if (bytes.byteLength > PRO2_THEME_MANIFEST_MAX_SIZE) {
-    throw invalidParameter(
-      `Serialized theme.json (${bytes.byteLength} bytes) exceeds the firmware ${PRO2_THEME_MANIFEST_MAX_SIZE}-byte limit.`
-    );
-  }
-
-  return {
-    manifest,
-    bytes,
-    hasPortfolioOverride,
-    hasManifestData,
-  };
+function validText(value: unknown, limit: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    !value.includes('\0') &&
+    encodeUtf8(value).length <= limit
+  );
 }
 
-function tryParsePro2ThemeColor(value: unknown): number | undefined {
-  if (typeof value === 'number') {
-    return Number.isInteger(value) && value >= 0 && value <= PRO2_THEME_RGB888_MAX
-      ? value
-      : undefined;
+export function buildPro2ThemeManifest(input: Pro2ThemeManifestInput, files: string[] = []) {
+  const { guid, name, version, portfolioGradient } = input;
+  if (!isPro2ThemeGuid(guid)) {
+    throw invalidParameter('Parameter [guid] must be a canonical lowercase UUID.');
   }
-  if (typeof value === 'string' && HEX_COLOR_PATTERN.test(value)) {
-    return Number.parseInt(value.slice(1), 16);
+  if (!validText(name, 64) || !validText(version, 16)) {
+    throw invalidParameter(
+      'Theme name and version must be non-empty and at most 64 and 16 UTF-8 bytes respectively.'
+    );
   }
-  return undefined;
+  if (portfolioGradient !== undefined && typeof portfolioGradient !== 'boolean') {
+    throw invalidParameter('Parameter [portfolioGradient] must be a boolean.');
+  }
+  const manifest: Pro2ThemeManifest = {
+    guid,
+    name,
+    version,
+    files,
+    ...(portfolioGradient !== undefined
+      ? { options: { portfolio_gradient: portfolioGradient } }
+      : {}),
+  };
+  const bytes = encodeUtf8(JSON.stringify(manifest));
+  if (bytes.length > PRO2_THEME_MANIFEST_MAX_SIZE) {
+    throw invalidParameter('Serialized theme.json exceeds the firmware 4096-byte limit.');
+  }
+  return { manifest, bytes };
 }
 
 export function parsePro2ThemeManifest(input: Uint8Array | string): Pro2ThemeManifest | null {
-  const rawText = typeof input === 'string' ? input : decodeUtf8(input);
-  const text = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
-
-  let parsed: unknown;
+  const bytes = typeof input === 'string' ? encodeUtf8(input) : input;
+  if (!bytes.length || bytes.length > PRO2_THEME_MANIFEST_MAX_SIZE) return null;
   try {
-    parsed = JSON.parse(text);
+    const manifest: Pro2ThemeManifest = JSON.parse(decodeUtf8(bytes).replace(/^\uFEFF/, ''));
+    if (
+      !isPro2ThemeGuid(manifest?.guid) ||
+      !validText(manifest.name, 64) ||
+      !validText(manifest.version, 16) ||
+      !Array.isArray(manifest.files) ||
+      manifest.files.length >= 64 ||
+      !manifest.files.every(file => validText(file, 128)) ||
+      new Set(manifest.files).size !== manifest.files.length ||
+      (manifest.options !== undefined &&
+        (!manifest.options ||
+          typeof manifest.options !== 'object' ||
+          Array.isArray(manifest.options) ||
+          (manifest.options.portfolio_gradient !== undefined &&
+            typeof manifest.options.portfolio_gradient !== 'boolean')))
+    )
+      return null;
+    return manifest;
   } catch {
     return null;
   }
-
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return null;
-  }
-
-  const candidate = parsed as Record<string, unknown>;
-  if (candidate.v !== PRO2_THEME_SCHEMA_VERSION) {
-    return null;
-  }
-
-  const manifest: Pro2ThemeManifest = { v: PRO2_THEME_SCHEMA_VERSION };
-
-  if (candidate.id !== undefined) {
-    if (typeof candidate.id === 'string' && candidate.id.trim().length > 0) {
-      manifest.id = candidate.id.trim();
-    } else if (typeof candidate.id !== 'string') {
-      return null;
-    }
-  }
-
-  if (candidate.portfolioColors !== undefined) {
-    if (
-      !Array.isArray(candidate.portfolioColors) ||
-      candidate.portfolioColors.length !== PRO2_THEME_PORTFOLIO_COLOR_COUNT
-    ) {
-      return null;
-    }
-    const colors: number[] = [];
-    for (const item of candidate.portfolioColors) {
-      const parsedColor = tryParsePro2ThemeColor(item);
-      if (parsedColor === undefined) {
-        return null;
-      }
-      colors.push(parsedColor);
-    }
-    manifest.portfolioColors = colors as [number, number, number, number, number];
-  }
-
-  if (candidate.portfolioOtherColor !== undefined) {
-    const parsedOther = tryParsePro2ThemeColor(candidate.portfolioOtherColor);
-    if (parsedOther === undefined) {
-      return null;
-    }
-    manifest.portfolioOtherColor = parsedOther;
-  }
-
-  if (candidate.portfolioGradient !== undefined) {
-    if (typeof candidate.portfolioGradient !== 'boolean') {
-      return null;
-    }
-    manifest.portfolioGradient = candidate.portfolioGradient;
-  }
-
-  return manifest;
 }
 
 export function buildPro2ThemePackageFromEncodedIcons(
@@ -298,7 +186,7 @@ export function buildPro2ThemePackageFromEncodedIcons(
 ): {
   packageData: Uint8Array;
   entries: string[];
-  manifest?: Pro2ThemeManifest;
+  manifest: Pro2ThemeManifest;
 } {
   if (input.heroIcons !== undefined) {
     if (
@@ -315,23 +203,12 @@ export function buildPro2ThemePackageFromEncodedIcons(
     }
   }
 
-  const manifestResult = buildPro2ThemeManifest(input);
   const packageEntries: Pro2HostAssetPackageEntry[] = [];
-
-  if (manifestResult.hasManifestData && manifestResult.bytes) {
-    packageEntries.push({
-      name: PRO2_THEME_MANIFEST_NAME,
-      data: manifestResult.bytes,
-    });
-  }
-
-  let hasAnyHeroIcon = false;
   if (input.heroIcons) {
     const keys = Object.keys(PRO2_THEME_HERO_ICON_FILES) as Pro2ThemeHeroIconKey[];
     for (const key of keys) {
       const iconData = input.heroIcons[key];
       if (iconData !== undefined) {
-        hasAnyHeroIcon = true;
         packageEntries.push({
           name: PRO2_THEME_HERO_ICON_FILES[key],
           data: assertValidPro2ThemeHeroIconBinary(iconData, key),
@@ -340,16 +217,19 @@ export function buildPro2ThemePackageFromEncodedIcons(
     }
   }
 
-  if (!hasAnyHeroIcon && !manifestResult.hasPortfolioOverride) {
+  const files = packageEntries.map(entry => entry.name);
+  const { manifest, bytes } = buildPro2ThemeManifest(input, files);
+  if (!files.length && input.portfolioGradient === undefined) {
     throw invalidParameter(
-      'Theme package must include at least one hero icon or portfolio style override.'
+      'Theme package must include at least one hero icon or portfolio gradient setting.'
     );
   }
-
-  const packageData = buildPro2HostAssetPackage(packageEntries);
-  return {
-    packageData,
-    entries: packageEntries.map(entry => entry.name),
-    ...(manifestResult.hasManifestData ? { manifest: manifestResult.manifest } : {}),
-  };
+  const packageData = buildPro2HostAssetPackage([
+    { name: PRO2_THEME_MANIFEST_NAME, data: bytes },
+    ...packageEntries,
+  ]);
+  if (packageData.length > PRO2_THEME_PACKAGE_MAX_SIZE) {
+    throw invalidParameter('Theme package exceeds the firmware 1536 KiB limit.');
+  }
+  return { packageData, entries: [PRO2_THEME_MANIFEST_NAME, ...files], manifest };
 }

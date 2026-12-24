@@ -14,15 +14,16 @@ import { projectFeatures } from '../src/device/DeviceStateProjector';
 import { DeviceStateStore, createEmptyDeviceState } from '../src/device/DeviceStateStore';
 import { UI_REQUEST } from '../src/events/ui-request';
 import { LoggerNames, getLogger } from '../src/utils';
-import { encodeUtf8 } from '../src/utils/pro2HostAssetPackage';
+import { buildPro2HostAssetPackage, encodeUtf8 } from '../src/utils/pro2HostAssetPackage';
 import {
-  PRO2_THEME_DIRECTORY,
   PRO2_THEME_HERO_ICON_FILES,
   PRO2_THEME_HERO_ICON_SIZE,
   PRO2_THEME_MANIFEST_MAX_SIZE,
-  PRO2_THEME_MANIFEST_PATH,
-  PRO2_THEME_PACKAGE_PATH,
 } from '../src/utils/pro2Theme';
+
+const metadata = { guid: '12345678-1234-4234-8234-123456789abc', name: 'Softies', version: '1.0' };
+const packagePath = `vol1:/theme/theme_${metadata.guid}.okpkg`;
+const previousGuid = 'aabbccdd-1234-4234-8234-123456789abc';
 
 jest.mock('../src/data/config', () => ({
   DEFAULT_DOMAIN: 'https://example.com/',
@@ -43,12 +44,13 @@ const createJpegBase64 = (width: number, height: number, fill = 0x44) => {
 function createThemeDeviceMock(options?: {
   supportedMessages?: number[];
   firmware?: string;
-  initialThemePath?: string | null;
-  refreshedThemePath?: string | null;
+  initialThemeGuid?: string | null;
+  refreshedThemeGuid?: string | null;
   transportType?: string;
   failRefresh?: boolean;
 }) {
-  const supportedMessages = options?.supportedMessages ?? [60412, 60805];
+  const supportedMessages = options?.supportedMessages ?? [60411, 60412, 60805];
+  let activeGuid = options?.initialThemeGuid === undefined ? '' : options.initialThemeGuid;
   const writes: Array<{
     path: string;
     offset: number;
@@ -83,6 +85,9 @@ function createThemeDeviceMock(options?: {
     ) => {
       calls.push({ name, params });
 
+      if (name === 'DeviceSettingsGet') {
+        return { message: { theme_guid: activeGuid ?? undefined } };
+      }
       if (name === 'FilesystemFileWrite') {
         if (!params.file) {
           throw new Error('Missing file payload');
@@ -141,6 +146,7 @@ function createThemeDeviceMock(options?: {
       }
 
       if (name === 'DeviceSettingsSet') {
+        activeGuid = params.settings?.theme_guid as string;
         return { message: { message: 'ok' } };
       }
 
@@ -154,7 +160,7 @@ function createThemeDeviceMock(options?: {
       status: { mode: 'normal', initialized: true, unlocked: true },
       versions: { firmware: options?.firmware ?? '1.0.3', bootloader: '9.0.0' },
       settings: {
-        themePath: options?.initialThemePath !== undefined ? options.initialThemePath : null,
+        themeGuid: options?.initialThemeGuid !== undefined ? options.initialThemeGuid : null,
       },
       raw: { protocolV2ProtocolInfo: { supported_messages: supportedMessages } },
     },
@@ -175,10 +181,8 @@ function createThemeDeviceMock(options?: {
       if (options?.failRefresh) {
         return Promise.reject(new Error('transient settings readback failure'));
       }
-      device.state.settings.themePath =
-        options?.refreshedThemePath !== undefined
-          ? options.refreshedThemePath
-          : PRO2_THEME_MANIFEST_PATH;
+      device.state.settings.themeGuid =
+        options?.refreshedThemeGuid !== undefined ? options.refreshedThemeGuid : metadata.guid;
       return Promise.resolve();
     }),
   };
@@ -194,21 +198,10 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
   test('validates theme parameters strictly during init before transport IO', () => {
     const icon254 = createJpegBase64(254, 255);
     const badInputs: Array<{ payload: Record<string, unknown>; match: RegExp }> = [
-      { payload: {}, match: /at least one hero icon or portfolio style override/i },
-      { payload: { id: 'only-id' }, match: /at least one hero icon or portfolio style override/i },
-      { payload: { id: '   ', portfolioGradient: true }, match: /non-empty string/i },
-      {
-        payload: { portfolioColors: ['#112233', '#445566'] },
-        match: /exactly 5 colors/i,
-      },
-      {
-        payload: { portfolioColors: ['#112233', 0x445566, '#xyz000', '#000000', '#ffffff'] },
-        match: /RGB888 color/i,
-      },
-      {
-        payload: { portfolioOtherColor: 0x1000000 },
-        match: /RGB888 color/i,
-      },
+      { payload: {}, match: /at least one hero icon or portfolio gradient setting/i },
+      { payload: { guid: 'vol1:/theme/theme.json' }, match: /lowercase UUID/i },
+      { payload: { name: '', portfolioGradient: true }, match: /non-empty/i },
+      { payload: { version: '', portfolioGradient: true }, match: /non-empty/i },
       {
         payload: { portfolioGradient: 'yes' },
         match: /must be a boolean/i,
@@ -238,7 +231,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     for (const { payload, match } of badInputs) {
       const method = new DeviceUploadTheme({
         id: 1,
-        payload: { method: 'deviceUploadTheme', ...payload } as any,
+        payload: { method: 'deviceUploadTheme', ...metadata, ...payload } as any,
       });
       expect(() => method.init()).toThrow(match);
     }
@@ -250,7 +243,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     expect(() => resetBadTimeout.init()).toThrow(/positive integer/i);
   });
 
-  test('uploads theme package to vol1:/theme/theme.okpkg, prompts confirmation, and refreshes themePath', async () => {
+  test('uploads theme package to a GUID-specific path, prompts confirmation, and refreshes themeGuid', async () => {
     jest.spyOn(DataManager, 'getSettings').mockReturnValue('react-native');
     const scanJpeg = createJpegBase64(PRO2_THEME_HERO_ICON_SIZE, PRO2_THEME_HERO_ICON_SIZE, 0x22);
     const nftJpeg = createJpegBase64(PRO2_THEME_HERO_ICON_SIZE, PRO2_THEME_HERO_ICON_SIZE, 0x88);
@@ -258,9 +251,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
       id: 1,
       payload: {
         method: 'deviceUploadTheme',
-        id: 'emerald-pro',
-        portfolioColors: ['#10b981', 0x3b82f6, '#f59e0b', '#ec4899', '#8b5cf6'],
-        portfolioOtherColor: '#64748b',
+        ...metadata,
         portfolioGradient: true,
         heroIcons: {
           nftGallery: nftJpeg,
@@ -280,23 +271,23 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
 
     const { device, writes, calls } = createThemeDeviceMock({
       transportType: 'ble',
-      refreshedThemePath: PRO2_THEME_MANIFEST_PATH,
+      refreshedThemeGuid: metadata.guid,
     });
     method.device = device as any;
 
     const res = await method.run();
 
     expect(writes.length).toBeGreaterThan(1);
-    expect(writes[0].path).toBe(PRO2_THEME_PACKAGE_PATH);
+    expect(writes[0].path).toBe(packagePath);
     expect(writes[0].overwrite).toBe(true);
     for (const write of writes) {
-      expect(write.data.byteLength).toBeLessThanOrEqual(1960);
+      expect(write.data.byteLength).toBeLessThanOrEqual(1800);
     }
 
     const lastCall = calls[calls.length - 1];
     expect(lastCall).toEqual({
       name: 'DeviceSettingsSet',
-      params: { settings: { theme_path: PRO2_THEME_PACKAGE_PATH } },
+      params: { settings: { theme_guid: metadata.guid } },
     });
 
     const uiMessages = postMessage.mock.calls.map(([msg]) => msg);
@@ -313,8 +304,8 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
 
     expect(device.refreshProtocolV2SettingsAfterMutation).toHaveBeenCalledTimes(1);
     expect(res).toEqual({
-      path: PRO2_THEME_PACKAGE_PATH,
-      themePath: PRO2_THEME_MANIFEST_PATH,
+      path: packagePath,
+      themeGuid: metadata.guid,
       size: writes[0].total_size,
       entries: [
         'theme.json',
@@ -322,22 +313,48 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
         PRO2_THEME_HERO_ICON_FILES.nftGallery,
       ],
       manifest: {
-        v: 1,
-        id: 'emerald-pro',
-        portfolioColors: [0x10b981, 0x3b82f6, 0xf59e0b, 0xec4899, 0x8b5cf6],
-        portfolioOtherColor: 0x64748b,
-        portfolioGradient: true,
+        ...metadata,
+        files: [PRO2_THEME_HERO_ICON_FILES.scan, PRO2_THEME_HERO_ICON_FILES.nftGallery],
+        options: { portfolio_gradient: true },
       },
       message: 'ok',
     });
   });
 
-  test('supports hero-icon-only theme packages where firmware reports vol1:/theme', async () => {
+  test('rejects an active GUID before writing the package', async () => {
+    const method = new DeviceUploadTheme({
+      id: 1,
+      payload: { method: 'deviceUploadTheme', ...metadata, portfolioGradient: false },
+    });
+    method.init();
+    const { device, calls } = createThemeDeviceMock({ initialThemeGuid: metadata.guid });
+    method.device = device as any;
+    await expect(method.run()).rejects.toThrow('Cannot overwrite the active theme');
+    expect(calls.map(call => call.name)).toEqual(['DeviceSettingsGet']);
+  });
+
+  test('blocks writes when fresh settings omit the active GUID despite a cached default', async () => {
+    const method = new DeviceUploadTheme({
+      id: 1,
+      payload: { method: 'deviceUploadTheme', ...metadata, portfolioGradient: false },
+    });
+    method.init();
+    const { device, writes } = createThemeDeviceMock({ initialThemeGuid: null });
+    device.state.settings.themeGuid = '';
+    method.device = device as any;
+    await expect(method.run()).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceNotSupportMethod,
+    });
+    expect(writes).toHaveLength(0);
+  });
+
+  test('includes a manifest for icon-only themes', async () => {
     const iconJpeg = createJpegBase64(PRO2_THEME_HERO_ICON_SIZE, PRO2_THEME_HERO_ICON_SIZE);
     const method = new DeviceUploadTheme({
       id: 1,
       payload: {
         method: 'deviceUploadTheme',
+        ...metadata,
         heroIcons: { tips: iconJpeg },
       },
     });
@@ -345,44 +362,49 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     method.init();
 
     const { device } = createThemeDeviceMock({
-      refreshedThemePath: PRO2_THEME_DIRECTORY,
+      refreshedThemeGuid: metadata.guid,
     });
     method.device = device as any;
 
     const res = await method.run();
-    expect(res.entries).toEqual([PRO2_THEME_HERO_ICON_FILES.tips]);
-    expect(res.manifest).toBeUndefined();
-    expect(res.themePath).toBe(PRO2_THEME_DIRECTORY);
+    expect(res.entries).toEqual(['theme.json', PRO2_THEME_HERO_ICON_FILES.tips]);
+    expect(res.manifest).toEqual({ ...metadata, files: ['hero_icons/hero_icon_tips.bin'] });
+    expect(res.themeGuid).toBe(metadata.guid);
   });
 
-  test('does not replay or reject upload when post-apply settings refresh fails, and returns null themePath', async () => {
+  test('does not replay or reject upload when post-apply settings refresh fails, and returns null themeGuid', async () => {
     const warn = jest.spyOn(getLogger(LoggerNames.Method), 'warn').mockImplementation(() => {});
     const method = new DeviceUploadTheme({
       id: 1,
       payload: {
         method: 'deviceUploadTheme',
+        ...metadata,
         portfolioGradient: false,
       },
     });
     method.postMessage = jest.fn();
     method.init();
 
-    const { device } = createThemeDeviceMock({
-      initialThemePath: 'vol1:/theme/old.json',
+    const { device, writes } = createThemeDeviceMock({
+      initialThemeGuid: previousGuid,
       failRefresh: true,
     });
     method.device = device as any;
 
     const res = await method.run();
-    expect(res.themePath).toBeNull();
-    expect(res.path).toBe(PRO2_THEME_PACKAGE_PATH);
+    expect(res.themeGuid).toBeNull();
+    expect(res.path).toBe(packagePath);
+    const previousWrites = writes.length;
+    device.state.settings.themeGuid = null;
+    await expect(method.run()).rejects.toThrow('Cannot overwrite the active theme');
+    expect(writes).toHaveLength(previousWrites);
     expect(warn).toHaveBeenCalled();
   });
 
   test('rejects theme upload/reset before transport writes when firmware lacks required messages', async () => {
     const upload = new DeviceUploadTheme({
       id: 1,
-      payload: { method: 'deviceUploadTheme', portfolioGradient: true },
+      payload: { method: 'deviceUploadTheme', ...metadata, portfolioGradient: true },
     });
     upload.init();
     const { device: noSetDevice, typedCall } = createThemeDeviceMock({
@@ -408,14 +430,16 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
   test('does not send DeviceSettingsSet or prompt when file upload fails', async () => {
     const method = new DeviceUploadTheme({
       id: 1,
-      payload: { method: 'deviceUploadTheme', portfolioGradient: true },
+      payload: { method: 'deviceUploadTheme', ...metadata, portfolioGradient: true },
     });
     const postMessage = jest.fn();
     method.postMessage = postMessage;
     method.init();
 
     const { device, typedCall } = createThemeDeviceMock();
-    typedCall.mockRejectedValueOnce(new Error('write failure'));
+    typedCall
+      .mockResolvedValueOnce({ message: { theme_guid: '' } })
+      .mockRejectedValueOnce(new Error('write failure'));
     method.device = device as any;
 
     await expect(method.run()).rejects.toThrow('write failure');
@@ -427,7 +451,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     );
   });
 
-  test('DeviceResetTheme clears theme_path with empty string and refreshes device state', async () => {
+  test('DeviceResetTheme clears theme_guid with empty string and refreshes device state', async () => {
     const method = new DeviceResetTheme({
       id: 1,
       payload: { method: 'deviceResetTheme', timeoutMs: 30_000 },
@@ -447,23 +471,23 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     });
 
     const { device, calls } = createThemeDeviceMock({
-      initialThemePath: PRO2_THEME_MANIFEST_PATH,
-      refreshedThemePath: '',
+      initialThemeGuid: metadata.guid,
+      refreshedThemeGuid: '',
     });
     method.device = device as any;
 
     const res = await method.run();
     expect(calls).toEqual([
-      { name: 'DeviceSettingsSet', params: { settings: { theme_path: '' } } },
+      { name: 'DeviceSettingsSet', params: { settings: { theme_guid: '' } } },
     ]);
     expect(device.refreshProtocolV2SettingsAfterMutation).toHaveBeenCalledTimes(1);
     expect(res).toEqual({
-      themePath: '',
+      themeGuid: '',
       message: 'ok',
     });
   });
 
-  test('DeviceResetTheme warns and returns null themePath if readback fails after confirmed reset', async () => {
+  test('DeviceResetTheme warns and returns null themeGuid if readback fails after confirmed reset', async () => {
     const warn = jest.spyOn(getLogger(LoggerNames.Method), 'warn').mockImplementation(() => {});
     const method = new DeviceResetTheme({
       id: 1,
@@ -472,23 +496,23 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     method.init();
 
     const { device } = createThemeDeviceMock({
-      initialThemePath: PRO2_THEME_MANIFEST_PATH,
+      initialThemeGuid: metadata.guid,
       failRefresh: true,
     });
     method.device = device as any;
 
     const res = await method.run();
     expect(res).toEqual({
-      themePath: null,
+      themeGuid: null,
       message: 'ok',
     });
     expect(warn).toHaveBeenCalled();
   });
 
-  test('invalidates cached themePath via settings-write before readback in reset and upload even if DeviceSettingsGet fails or omits theme_path', async () => {
+  test('invalidates cached themeGuid via settings-write before readback in reset and upload even if DeviceSettingsGet fails or omits theme_guid', async () => {
     const warn = jest.spyOn(getLogger(LoggerNames.Method), 'warn').mockImplementation(() => {});
 
-    const runWithStore = async (action: 'reset' | 'upload', omitThemePathOnReadback = false) => {
+    const runWithStore = async (action: 'reset' | 'upload', omitThemeGuidOnReadback = false) => {
       const store = new DeviceStateStore({
         ...createEmptyDeviceState({ deviceType: 'pro2' as any, serialNo: 'PRO2-001' }),
         protocol: 'V2',
@@ -508,7 +532,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
         },
         settings: {
           ...createEmptyDeviceState().settings,
-          themePath: PRO2_THEME_MANIFEST_PATH,
+          themeGuid: previousGuid,
         },
       });
       const updateSpy = jest.fn((patch: any, source: any) => {
@@ -520,6 +544,9 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
           _res?: string,
           params?: { file?: { path: string; offset: number; total_size: number; data: Uint8Array } }
         ) => {
+          if (name === 'DeviceSettingsGet') {
+            return Promise.resolve({ message: { theme_guid: previousGuid } });
+          }
           if (name === 'FilesystemFileWrite' && params?.file) {
             return Promise.resolve({
               message: {
@@ -553,12 +580,12 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
         updateState: updateSpy,
         ensureProtocolV2RuntimeContext: jest.fn(() =>
           Promise.resolve({
-            supported_messages: [60412, 60805],
+            supported_messages: [60411, 60412, 60805],
           })
         ),
         refreshProtocolV2SettingsAfterMutation: jest.fn(() => {
-          expect(store.getState()?.settings.themePath).toBeNull();
-          if (!omitThemePathOnReadback) {
+          expect(store.getState()?.settings.themeGuid).toBeNull();
+          if (!omitThemeGuidOnReadback) {
             return Promise.reject(new Error('DeviceSettingsGet timeout'));
           }
           store.update(mapDeviceSettingsToState({ brightness: 80 } as any), 'settings-read');
@@ -571,7 +598,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
           ? new DeviceResetTheme({ id: 1, payload: { method: 'deviceResetTheme' } })
           : new DeviceUploadTheme({
               id: 2,
-              payload: { method: 'deviceUploadTheme', portfolioGradient: false },
+              payload: { method: 'deviceUploadTheme', ...metadata, portfolioGradient: false },
             });
       method.postMessage = jest.fn();
       method.init();
@@ -582,39 +609,39 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     };
 
     const resetTimeout = await runWithStore('reset', false);
-    expect(resetTimeout.res).toEqual({ themePath: null, message: 'ok' });
+    expect(resetTimeout.res).toEqual({ themeGuid: null, message: 'ok' });
     expect(resetTimeout.updateSpy).toHaveBeenCalledWith(
-      { settings: { themePath: null } },
+      { settings: { themeGuid: null } },
       'settings-write'
     );
     const resetState = resetTimeout.store.getState();
-    expect(resetState?.settings.themePath).toBeNull();
+    expect(resetState?.settings.themeGuid).toBeNull();
     expect(resetState).toBeDefined();
     if (resetState) {
-      expect(projectFeatures(resetState).themePath).toBeNull();
+      expect(projectFeatures(resetState).themeGuid).toBeNull();
     }
     expect(warn).toHaveBeenCalled();
 
     const uploadTimeout = await runWithStore('upload', false);
-    expect((uploadTimeout.res as any).themePath).toBeNull();
+    expect((uploadTimeout.res as any).themeGuid).toBeNull();
     expect(uploadTimeout.updateSpy).toHaveBeenCalledWith(
-      { settings: { themePath: null } },
+      { settings: { themeGuid: null } },
       'settings-write'
     );
     const uploadState = uploadTimeout.store.getState();
-    expect(uploadState?.settings.themePath).toBeNull();
+    expect(uploadState?.settings.themeGuid).toBeNull();
     expect(uploadState).toBeDefined();
     if (uploadState) {
-      expect(projectFeatures(uploadState).themePath).toBeNull();
+      expect(projectFeatures(uploadState).themeGuid).toBeNull();
     }
 
-    const omittedThemePath = await runWithStore('reset', true);
-    expect(omittedThemePath.res).toEqual({ themePath: null, message: 'ok' });
-    const omittedState = omittedThemePath.store.getState();
-    expect(omittedState?.settings.themePath).toBeNull();
+    const omittedThemeGuid = await runWithStore('reset', true);
+    expect(omittedThemeGuid.res).toEqual({ themeGuid: null, message: 'ok' });
+    const omittedState = omittedThemeGuid.store.getState();
+    expect(omittedState?.settings.themeGuid).toBeNull();
     expect(omittedState).toBeDefined();
     if (omittedState) {
-      expect(projectFeatures(omittedState).themePath).toBeNull();
+      expect(projectFeatures(omittedState).themeGuid).toBeNull();
     }
   });
 
@@ -635,6 +662,9 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
         ) => {
           observedTimeouts.push({ name, timeoutMs: callOpts?.timeoutMs });
           now += 15;
+          if (name === 'DeviceSettingsGet') {
+            return Promise.resolve({ message: { theme_guid: '' } });
+          }
           if (name === 'FilesystemFileWrite' && params.file) {
             return Promise.resolve({
               message: {
@@ -663,6 +693,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
         id: 1,
         payload: {
           method: 'deviceUploadTheme',
+          ...metadata,
           portfolioGradient: true,
           chunkSize: 4096,
           timeoutMs: 200,
@@ -676,9 +707,10 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
 
       const writeCall = observedTimeouts.find(entry => entry.name === 'FilesystemFileWrite');
       const setCall = observedTimeouts.find(entry => entry.name === 'DeviceSettingsSet');
-      expect(writeCall?.timeoutMs).toBeLessThanOrEqual(200);
+      expect(observedTimeouts[0]).toEqual({ name: 'DeviceSettingsGet', timeoutMs: 200 });
+      expect(writeCall?.timeoutMs).toBeLessThan(200);
       expect(setCall?.timeoutMs).toBeLessThan(Number(writeCall?.timeoutMs));
-      expect(res.themePath).toBeNull();
+      expect(res.themeGuid).toBeNull();
       expect(warn).toHaveBeenCalled();
 
       // When total write time already exceeds timeoutMs, confirmation never starts.
@@ -687,6 +719,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
         id: 2,
         payload: {
           method: 'deviceUploadTheme',
+          ...metadata,
           portfolioGradient: true,
           chunkSize: 4096,
           timeoutMs: 60,
@@ -715,7 +748,7 @@ describe('DeviceGetTheme', () => {
     supportedMessages?: number[];
     mode?: 'normal' | 'bootloader' | 'romloader';
     unlocked?: boolean;
-    themePath?: string | null;
+    themeGuid?: string | null;
     manifestBytes?: Uint8Array | null;
     ble?: boolean;
     unlockResultUnlocked?: boolean;
@@ -723,20 +756,24 @@ describe('DeviceGetTheme', () => {
     const supportedMessages = options?.supportedMessages ?? [60411, 60802, 60804];
     const mode = options?.mode ?? 'normal';
     let unlocked = options?.unlocked ?? true;
-    const themePath =
-      options?.themePath !== undefined ? options.themePath : PRO2_THEME_MANIFEST_PATH;
+    const themeGuid = options?.themeGuid !== undefined ? options.themeGuid : metadata.guid;
     const manifestBytes =
-      options?.manifestBytes !== undefined
-        ? options.manifestBytes
-        : encodeUtf8(
-            JSON.stringify({
-              v: 1,
-              id: 'softies',
-              portfolioColors: [0xf6afc8, 0xc0adf9, 0xe683ad, 0xeedffe, 0x9b82db],
-              portfolioOtherColor: 0x9d93a8,
-              portfolioGradient: true,
-            })
-          );
+      options?.manifestBytes === null
+        ? null
+        : buildPro2HostAssetPackage([
+            {
+              name: 'theme.json',
+              data:
+                options?.manifestBytes ??
+                encodeUtf8(
+                  JSON.stringify({
+                    ...metadata,
+                    files: [],
+                    options: { portfolio_gradient: true },
+                  })
+                ),
+            },
+          ]);
 
     const typedCall = jest.fn(
       (
@@ -771,7 +808,7 @@ describe('DeviceGetTheme', () => {
     const getDeviceState = jest.fn(() =>
       Promise.resolve({
         status: { mode, unlocked },
-        settings: { themePath },
+        settings: { themeGuid },
       })
     );
 
@@ -816,7 +853,7 @@ describe('DeviceGetTheme', () => {
   test('short-circuits default themes without unlocking or filesystem reads', async () => {
     const { device, typedCall, unlockDevice } = createGetThemeDeviceMock({
       unlocked: false,
-      themePath: '',
+      themeGuid: '',
     });
     const method = new DeviceGetTheme({ id: 1, payload: { method: 'deviceGetTheme' } });
     method.init();
@@ -824,8 +861,7 @@ describe('DeviceGetTheme', () => {
 
     await expect(method.run()).resolves.toEqual({
       active: false,
-      themePath: null,
-      themeId: null,
+      themeGuid: null,
       manifest: null,
       manifestPresent: false,
       unlocked: false,
@@ -842,8 +878,7 @@ describe('DeviceGetTheme', () => {
 
     await expect(passiveMethod.run()).resolves.toEqual({
       active: true,
-      themePath: PRO2_THEME_MANIFEST_PATH,
-      themeId: null,
+      themeGuid: metadata.guid,
       manifest: null,
       manifestPresent: false,
       unlocked: false,
@@ -871,14 +906,11 @@ describe('DeviceGetTheme', () => {
     );
     expect(interactiveRes).toEqual({
       active: true,
-      themePath: PRO2_THEME_MANIFEST_PATH,
-      themeId: 'softies',
+      themeGuid: metadata.guid,
       manifest: {
-        v: 1,
-        id: 'softies',
-        portfolioColors: [0xf6afc8, 0xc0adf9, 0xe683ad, 0xeedffe, 0x9b82db],
-        portfolioOtherColor: 0x9d93a8,
-        portfolioGradient: true,
+        ...metadata,
+        files: [],
+        options: { portfolio_gradient: true },
       },
       manifestPresent: true,
       unlocked: true,
@@ -888,10 +920,9 @@ describe('DeviceGetTheme', () => {
   test('reads chunked theme.json over BLE and handles missing or invalid manifests gracefully', async () => {
     const largeManifest = encodeUtf8(
       JSON.stringify({
-        v: 1,
-        id: 'custom-ble-theme',
-        portfolioColors: [0x111111, 0x222222, 0x333333, 0x444444, 0x555555],
-        note: 'x'.repeat(1100),
+        ...metadata,
+        files: [],
+        note: Array.from({ length: 500 }, (_, index) => index.toString(36)).join('-'),
       })
     );
     expect(largeManifest.byteLength).toBeGreaterThan(900);
@@ -908,24 +939,29 @@ describe('DeviceGetTheme', () => {
 
     const bleRes = await bleMethod.run();
     bleSpy.mockRestore();
-    expect(bleRes.themeId).toBe('custom-ble-theme');
+    expect(bleRes.manifest?.guid).toBe(metadata.guid);
     expect(bleRes.manifestPresent).toBe(true);
     expect(bleMock.typedCall).toHaveBeenCalledWith(
       'FilesystemPathInfoQuery',
       'FilesystemPathInfo',
-      {
-        path: PRO2_THEME_MANIFEST_PATH,
-      }
+      { path: packagePath },
+      undefined
     );
-    expect(bleMock.typedCall).toHaveBeenNthCalledWith(2, 'FilesystemFileRead', 'FilesystemFile', {
-      file: { path: PRO2_THEME_MANIFEST_PATH, offset: 0, total_size: 0 },
-      chunk_len: 900,
-      ui_percentage: 0,
-    });
-    expect(bleMock.typedCall).toHaveBeenNthCalledWith(3, 'FilesystemFileRead', 'FilesystemFile', {
-      file: { path: PRO2_THEME_MANIFEST_PATH, offset: 900, total_size: 0 },
-      chunk_len: largeManifest.byteLength - 900,
-      ui_percentage: 100,
+    const reads = bleMock.typedCall.mock.calls.filter(([type]) => type === 'FilesystemFileRead');
+    expect(reads.length).toBeGreaterThan(3);
+    for (const [, , request] of reads) {
+      expect(request.file).toMatchObject({ path: packagePath });
+      expect(request.chunk_len).toBeLessThanOrEqual(900);
+    }
+
+    const mismatchedMock = createGetThemeDeviceMock({ themeGuid: previousGuid });
+    const mismatchedMethod = new DeviceGetTheme({ id: 4, payload: { method: 'deviceGetTheme' } });
+    mismatchedMethod.init();
+    mismatchedMethod.device = mismatchedMock.device as any;
+    await expect(mismatchedMethod.run()).resolves.toMatchObject({
+      themeGuid: previousGuid,
+      manifest: null,
+      manifestPresent: true,
     });
 
     const missingMock = createGetThemeDeviceMock({ unlocked: true, manifestBytes: null });
@@ -934,8 +970,7 @@ describe('DeviceGetTheme', () => {
     missingMethod.device = missingMock.device as any;
     await expect(missingMethod.run()).resolves.toEqual({
       active: true,
-      themePath: PRO2_THEME_MANIFEST_PATH,
-      themeId: null,
+      themeGuid: metadata.guid,
       manifest: null,
       manifestPresent: false,
       unlocked: true,
@@ -950,8 +985,7 @@ describe('DeviceGetTheme', () => {
     corruptMethod.device = corruptMock.device as any;
     await expect(corruptMethod.run()).resolves.toEqual({
       active: true,
-      themePath: PRO2_THEME_MANIFEST_PATH,
-      themeId: null,
+      themeGuid: metadata.guid,
       manifest: null,
       manifestPresent: true,
       unlocked: true,
@@ -1026,7 +1060,7 @@ describe('DeviceGetTheme', () => {
       await new Promise(resolve => {
         setTimeout(resolve, 25);
       });
-      expect(res).toEqual({ themePath: null, message: 'ok' });
+      expect(res).toEqual({ themeGuid: null, message: 'ok' });
       expect(warn).toHaveBeenCalled();
       expect(device.refreshProtocolV2SettingsAfterMutation).not.toHaveBeenCalled();
       expect(unhandled).toEqual([]);
@@ -1060,6 +1094,9 @@ describe('DeviceGetTheme', () => {
         ) => {
           if (name === 'DeviceStatusGet') {
             return { message: { unlocked: false } };
+          }
+          if (name === 'DeviceSettingsGet') {
+            return { message: { theme_guid: '' } };
           }
           if (name === 'FilesystemFileWrite' && opts?.fileWritePipeline && params.file) {
             pipelineCallCount += 1;
@@ -1100,6 +1137,7 @@ describe('DeviceGetTheme', () => {
         id: 1,
         payload: {
           method: 'deviceUploadTheme',
+          ...metadata,
           heroIcons: { scan: scanJpeg },
           timeoutMs: 120,
           deadlineAt: now + 120,
@@ -1130,57 +1168,26 @@ describe('DeviceGetTheme', () => {
     }
   });
 
-  test('skips PIN unlock and manifest reads for icon-only themes reporting the directory path', async () => {
-    const lockedMock = createGetThemeDeviceMock({
+  test('does not use a legacy path as a GUID or prompt to unlock for invalid settings', async () => {
+    const { device, unlockDevice, typedCall } = createGetThemeDeviceMock({
       unlocked: false,
-      themePath: PRO2_THEME_DIRECTORY,
+      themeGuid: 'vol1:/theme/theme.json',
     });
-    const postMessage = jest.fn();
-    const lockedMethod = new DeviceGetTheme({
+    const method = new DeviceGetTheme({
       id: 1,
-      payload: { method: 'deviceGetTheme', unlockOnLocked: true, timeoutMs: 30_000 },
-    });
-    lockedMethod.postMessage = postMessage;
-    lockedMethod.init();
-    lockedMethod.device = lockedMock.device as any;
-
-    await expect(lockedMethod.run()).resolves.toEqual({
-      active: true,
-      themePath: PRO2_THEME_DIRECTORY,
-      themeId: null,
-      manifest: null,
-      manifestPresent: false,
-      unlocked: false,
-    });
-    expect(lockedMock.unlockDevice).not.toHaveBeenCalled();
-    expect(lockedMock.typedCall).not.toHaveBeenCalled();
-    expect(postMessage).not.toHaveBeenCalled();
-
-    const unlockedMock = createGetThemeDeviceMock({
-      unlocked: true,
-      themePath: PRO2_THEME_DIRECTORY,
-    });
-    const unlockedMethod = new DeviceGetTheme({
-      id: 2,
       payload: { method: 'deviceGetTheme', unlockOnLocked: true },
     });
-    unlockedMethod.init();
-    unlockedMethod.device = unlockedMock.device as any;
+    method.init();
+    method.device = device as any;
+    await expect(method.run()).resolves.toMatchObject({ active: false, themeGuid: null });
+    expect(unlockDevice).not.toHaveBeenCalled();
+    expect(typedCall).not.toHaveBeenCalled();
+  });
 
-    await expect(unlockedMethod.run()).resolves.toEqual({
-      active: true,
-      themePath: PRO2_THEME_DIRECTORY,
-      themeId: null,
-      manifest: null,
-      manifestPresent: false,
-      unlocked: true,
-    });
-    expect(unlockedMock.unlockDevice).not.toHaveBeenCalled();
-    expect(unlockedMock.typedCall).not.toHaveBeenCalled();
-
+  test('skips PIN unlock when package readback is unsupported', async () => {
     const unsupportedReadMock = createGetThemeDeviceMock({
       unlocked: false,
-      themePath: PRO2_THEME_MANIFEST_PATH,
+      themeGuid: metadata.guid,
       supportedMessages: [60411],
     });
     const unsupportedReadMethod = new DeviceGetTheme({
@@ -1192,8 +1199,7 @@ describe('DeviceGetTheme', () => {
 
     await expect(unsupportedReadMethod.run()).resolves.toEqual({
       active: true,
-      themePath: PRO2_THEME_MANIFEST_PATH,
-      themeId: null,
+      themeGuid: metadata.guid,
       manifest: null,
       manifestPresent: false,
       unlocked: false,
@@ -1305,7 +1311,7 @@ describe('DeviceGetTheme', () => {
                   return Promise.resolve({ message: { unlocked: false } });
                 }
                 if (name === 'DeviceSettingsGet') {
-                  return Promise.resolve({ message: { theme_path: PRO2_THEME_MANIFEST_PATH } });
+                  return Promise.resolve({ message: { theme_guid: metadata.guid } });
                 }
                 if (name === 'DeviceSessionAskPin') {
                   askPinTimeouts.push(opts?.timeoutMs);

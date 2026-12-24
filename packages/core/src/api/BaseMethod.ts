@@ -177,6 +177,9 @@ export abstract class BaseMethod<Params = undefined> {
   /** Shared by composite methods so nested calls do not repeat the root preflight. */
   protocolV2UnlockContext?: ProtocolV2UnlockContext;
 
+  /** Optional preflight executed before Protocol V2 pre-unlock prompts for a PIN. */
+  protocolV2PreflightBeforeUnlock?(): Promise<void> | void;
+
   /** Absolute epoch deadline (ms) shared across unlock, transfer, confirmation, and readback. */
   protocolV2DeadlineAt?: number;
 

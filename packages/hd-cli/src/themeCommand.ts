@@ -6,16 +6,14 @@ import { HardwareErrorCode } from '@onekeyfe/hd-shared';
 import type {
   DeviceUploadThemeHeroIcons,
   DeviceUploadThemeParams,
-  Pro2ThemeColorInput,
   Pro2ThemeHeroIconKey,
-  Pro2ThemePortfolioColors,
 } from '@onekeyfe/hd-core';
 
 export type UploadThemeCliOptions = {
-  id?: string;
+  guid?: string;
+  name?: string;
+  themeVersion?: string;
   manifest?: string;
-  portfolioColors?: string;
-  portfolioOtherColor?: string;
   portfolioGradient?: string;
   heroIcon?: string[];
   chunkSize?: string;
@@ -23,11 +21,10 @@ export type UploadThemeCliOptions = {
 };
 
 type ThemeManifestFile = {
-  v?: unknown;
-  id?: unknown;
-  portfolioColors?: unknown;
-  portfolioOtherColor?: unknown;
-  portfolioGradient?: unknown;
+  guid?: string;
+  name?: string;
+  version?: string;
+  options?: { portfolio_gradient?: boolean };
 };
 
 export function parsePositiveInt(value: string, label: string): number {
@@ -41,24 +38,6 @@ export function parsePositiveInt(value: string, label: string): number {
   return parsed;
 }
 
-function parseColorValue(value: unknown, label: string): Pro2ThemeColorInput {
-  if (typeof value === 'number') return value;
-  if (typeof value !== 'string') {
-    throw new Error(`Parameter ${label} must be a #RRGGBB string or integer.`);
-  }
-  const trimmed = value.trim();
-  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
-    return trimmed;
-  }
-  if (/^0[xX][0-9a-fA-F]{6}$/.test(trimmed)) {
-    return Number.parseInt(trimmed.slice(2), 16);
-  }
-  if (/^\d+$/.test(trimmed)) {
-    return Number.parseInt(trimmed, 10);
-  }
-  throw new Error(`Invalid color for ${label}: "${value}" (expected #RRGGBB or RGB888 integer)`);
-}
-
 function parseBooleanValue(value: string, label: string): boolean {
   const normalized = value.trim().toLowerCase();
   if (normalized === 'true') return true;
@@ -67,10 +46,9 @@ function parseBooleanValue(value: string, label: string): boolean {
 }
 
 export function buildUploadThemeParams(opts: UploadThemeCliOptions): DeviceUploadThemeParams {
-  const result: DeviceUploadThemeParams = {};
+  let parsed: ThemeManifestFile = {};
 
   if (opts.manifest) {
-    let parsed: ThemeManifestFile;
     try {
       parsed = JSON.parse(readFileSync(resolve(opts.manifest), 'utf8')) as ThemeManifestFile;
     } catch (error) {
@@ -83,56 +61,23 @@ export function buildUploadThemeParams(opts: UploadThemeCliOptions): DeviceUploa
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('Theme manifest file must contain a JSON object.');
     }
-    if (parsed.v !== undefined && parsed.v !== 1) {
-      throw new Error(`Unsupported theme manifest version: ${String(parsed.v)}`);
-    }
-    if (parsed.id !== undefined) {
-      if (typeof parsed.id !== 'string') {
-        throw new Error('Theme manifest field "id" must be a string.');
-      }
-      result.id = parsed.id;
-    }
-    if (parsed.portfolioColors !== undefined) {
-      if (!Array.isArray(parsed.portfolioColors) || parsed.portfolioColors.length !== 5) {
-        throw new Error('Theme manifest field "portfolioColors" must contain 5 colors.');
-      }
-      result.portfolioColors = parsed.portfolioColors.map((color, index) =>
-        parseColorValue(color, `manifest.portfolioColors[${index}]`)
-      ) as Pro2ThemePortfolioColors;
-    }
-    if (parsed.portfolioOtherColor !== undefined) {
-      result.portfolioOtherColor = parseColorValue(
-        parsed.portfolioOtherColor,
-        'manifest.portfolioOtherColor'
-      );
-    }
-    if (parsed.portfolioGradient !== undefined) {
-      if (typeof parsed.portfolioGradient !== 'boolean') {
-        throw new Error('Theme manifest field "portfolioGradient" must be a boolean.');
-      }
-      result.portfolioGradient = parsed.portfolioGradient;
+    if (
+      parsed.options !== undefined &&
+      (!parsed.options || typeof parsed.options !== 'object' || Array.isArray(parsed.options))
+    ) {
+      throw new Error('Theme manifest options must be an object.');
     }
   }
 
-  if (opts.id !== undefined) {
-    result.id = opts.id;
+  const guid = opts.guid ?? parsed.guid;
+  const name = opts.name ?? parsed.name;
+  const version = opts.themeVersion ?? parsed.version;
+  if (!guid || !name || !version) {
+    throw new Error('Supply --guid, --name and --theme-version or provide them in --manifest.');
   }
-
-  if (opts.portfolioColors !== undefined) {
-    const items = opts.portfolioColors.split(',').map(item => item.trim());
-    if (items.length !== 5) {
-      throw new Error('--portfolio-colors must contain 5 comma-separated colors.');
-    }
-    result.portfolioColors = items.map((item, index) =>
-      parseColorValue(item, `--portfolio-colors[${index}]`)
-    ) as Pro2ThemePortfolioColors;
-  }
-
-  if (opts.portfolioOtherColor !== undefined) {
-    result.portfolioOtherColor = parseColorValue(
-      opts.portfolioOtherColor,
-      '--portfolio-other-color'
-    );
+  const result: DeviceUploadThemeParams = { guid, name, version };
+  if (parsed.options?.portfolio_gradient !== undefined) {
+    result.portfolioGradient = parsed.options.portfolio_gradient;
   }
 
   if (opts.portfolioGradient !== undefined) {
@@ -216,7 +161,7 @@ export async function runWithCliTimeout<T>({
   pending.catch(() => undefined);
 
   // Allow Core's shared deadline handler to finalize a confirmed settings write
-  // (returning themePath: null when only post-confirm readback timed out) before
+  // (returning themeGuid: null when only post-confirm readback timed out) before
   // CLI cancels the SDK call.
   const graceMs = finalizeGraceMs ?? Math.min(250, Math.max(20, Math.floor(timeoutMs * 0.1)));
   let timer: ReturnType<typeof setTimeout> | undefined;

@@ -17,6 +17,8 @@ const LogPayloadBlockMethod: Set<string> = new Set([
   'deviceUploadTheme',
   'deviceUploadWallpaper',
   'uploadPortfolio',
+  'deviceTotpImport',
+  'deviceTotpExport',
   'fileWrite',
   'fileRead',
   'zcashGetAddress',

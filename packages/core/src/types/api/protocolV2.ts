@@ -22,6 +22,25 @@ import type {
   DeviceUploadNftParams,
   DeviceUploadNftResponse,
 } from '../../api/protocol-v2/DeviceUploadNft';
+import type {
+  DeviceTimeGetParams,
+  DeviceTimeGetResult,
+  DeviceTimeSyncModeInput,
+  DeviceTimeSyncModeName,
+  DeviceTimeSyncParams,
+  DeviceTimeSyncResult,
+  DeviceTotpExportParams,
+  DeviceTotpExportResult,
+  DeviceTotpGetStatusParams,
+  DeviceTotpImportParams,
+  DeviceTotpImportResult,
+  DeviceTotpStatusResult,
+  TotpAccountImportInput,
+  TotpAlgorithmInput,
+  TotpAlgorithmName,
+  TotpDigitsValue,
+  TotpExportSecretItem,
+} from '../../api/protocol-v2/totpHelpers';
 
 // Re-export implementation parameter types as the single source of truth.
 export type { DeviceRebootParams, RebootTypeInput } from '../../api/protocol-v2/helpers';
@@ -47,6 +66,25 @@ export type {
   DeviceUploadNftParams,
   DeviceUploadNftResponse,
 } from '../../api/protocol-v2/DeviceUploadNft';
+export type {
+  DeviceTimeGetParams,
+  DeviceTimeGetResult,
+  DeviceTimeSyncModeInput,
+  DeviceTimeSyncModeName,
+  DeviceTimeSyncParams,
+  DeviceTimeSyncResult,
+  DeviceTotpExportParams,
+  DeviceTotpExportResult,
+  DeviceTotpGetStatusParams,
+  DeviceTotpImportParams,
+  DeviceTotpImportResult,
+  DeviceTotpStatusResult,
+  TotpAccountImportInput,
+  TotpAlgorithmInput,
+  TotpAlgorithmName,
+  TotpDigitsValue,
+  TotpExportSecretItem,
+};
 
 // ── Shared response shapes (Protocol V2 file system) ────────────────────
 
@@ -111,3 +149,28 @@ export declare function uploadPortfolio(
   connectId: string,
   params: UploadPortfolioParams
 ): Response<FileInfo & { portfolioUpdated: true }>;
+
+export declare function deviceTotpGetStatus(
+  connectId: string,
+  params?: CommonParams & DeviceTotpGetStatusParams
+): Response<DeviceTotpStatusResult>;
+
+export declare function deviceTotpImport(
+  connectId: string,
+  params: CommonParams & DeviceTotpImportParams
+): Response<DeviceTotpImportResult>;
+
+export declare function deviceTotpExport(
+  connectId: string,
+  params?: CommonParams & DeviceTotpExportParams
+): Response<DeviceTotpExportResult>;
+
+export declare function deviceTimeSync(
+  connectId: string,
+  params?: CommonParams & DeviceTimeSyncParams
+): Response<DeviceTimeSyncResult>;
+
+export declare function deviceTimeGet(
+  connectId: string,
+  params?: CommonParams & DeviceTimeGetParams
+): Response<DeviceTimeGetResult>;
