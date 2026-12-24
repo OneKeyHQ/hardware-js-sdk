@@ -10,7 +10,7 @@ import type { Device } from '../../device/Device';
 import type { DeviceStatus, TotpRecord } from '@onekeyfe/hd-transport';
 
 export const TOTP_WIRE_IDS = {
-  // Real firmware-pro2 (origin/feat/utc_sync df93eb5b6) Device Control wire IDs:
+  // Real firmware-pro2 (origin/feat/utc_sync 160944760) Device Control wire IDs:
   DeviceTimeSync: 60470,
   DeviceTimeGet: 60471,
   DeviceTime: 60472,
@@ -115,7 +115,7 @@ export type DeviceTotpExportResult = {
 };
 
 export type DeviceTimeSyncParams = {
-  /** Unix timestamp in seconds (matches firmware-pro2 DeviceTimeSync.unix_second). Defaults to Date.now() / 1000. */
+  /** Unix timestamp in seconds. The SDK sends milliseconds to the device. Defaults to the current time. */
   unixSecond?: number;
   /** Alias for unixSecond for backwards compatibility with callers. */
   unixTimestamp?: number;

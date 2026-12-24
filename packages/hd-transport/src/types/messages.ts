@@ -5569,7 +5569,7 @@ export type StarknetSignedTx = {
 
 // DeviceTimeSync
 export type DeviceTimeSync = {
-  unix_second: number;
+  unix_millisecond: number;
 };
 
 // DeviceTimeGet
@@ -5577,8 +5577,8 @@ export type DeviceTimeGet = {};
 
 // DeviceTime
 export type DeviceTime = {
-  unix_second: number;
-  last_sync_second: number;
+  unix_millisecond: number;
+  last_sync_millisecond: number;
 };
 
 export enum TotpAlgorithm {

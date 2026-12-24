@@ -1,3 +1,5 @@
+import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
+
 import { BaseMethod } from '../BaseMethod';
 import {
   TOTP_SILENT_SYNC_TIMEOUT_MS,
@@ -36,13 +38,24 @@ export default class DeviceTimeGet extends BaseMethod<DeviceTimeGetParams> {
       { timeoutMs: this.params.timeoutMs }
     );
 
-    const unixSecond = Number(message.unix_second ?? 0);
-    const lastSyncSecond = Number(message.last_sync_second ?? 0);
+    const unixMillisecond = Number(message.unix_millisecond);
+    const lastSyncMillisecond = Number(message.last_sync_millisecond);
+    if (
+      !Number.isSafeInteger(unixMillisecond) ||
+      unixMillisecond < 0 ||
+      !Number.isSafeInteger(lastSyncMillisecond) ||
+      lastSyncMillisecond < 0
+    ) {
+      throw ERRORS.TypedError(
+        HardwareErrorCode.ResponseUnexpectTypeError,
+        'Invalid DeviceTime timestamps returned by device.'
+      );
+    }
 
     return {
-      unixSecond,
-      lastSyncSecond,
-      hasSynced: lastSyncSecond > 0,
+      unixSecond: Math.floor(unixMillisecond / 1000),
+      lastSyncSecond: Math.floor(lastSyncMillisecond / 1000),
+      hasSynced: lastSyncMillisecond > 0,
     };
   }
 }

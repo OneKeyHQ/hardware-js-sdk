@@ -14254,7 +14254,7 @@
     },
     "DeviceTimeSync": {
       "fields": {
-        "unix_second": {
+        "unix_millisecond": {
           "rule": "required",
           "type": "uint64",
           "id": 1
@@ -14266,12 +14266,12 @@
     },
     "DeviceTime": {
       "fields": {
-        "unix_second": {
+        "unix_millisecond": {
           "rule": "required",
           "type": "uint64",
           "id": 1
         },
-        "last_sync_second": {
+        "last_sync_millisecond": {
           "rule": "required",
           "type": "uint64",
           "id": 2

@@ -4,7 +4,7 @@ const path = require('path');
 const protobuf = require('protobufjs');
 
 const TOTP_WIRE_IDS = {
-  // Real firmware-pro2 (origin/feat/utc_sync df93eb5b6) Device Control wire IDs:
+  // Real firmware-pro2 (origin/feat/utc_sync 160944760) Device Control wire IDs:
   MessageType_DeviceTimeSync: 60470,
   MessageType_DeviceTimeGet: 60471,
   MessageType_DeviceTime: 60472,

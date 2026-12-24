@@ -734,19 +734,19 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
   });
 
   describe('DeviceTimeSync & DeviceTimeGet (aligned with firmware-pro2 feat/utc_sync)', () => {
-    it('sends unix_second on DeviceTimeSync (60470) -> Success and reads DeviceTimeGet (60471) -> DeviceTime (60472)', async () => {
+    it('sends unix_millisecond on DeviceTimeSync (60470) -> Success and reads DeviceTimeGet (60471) -> DeviceTime (60472)', async () => {
       const { device, typedCall } = createMockPro2Device({
         typedCallImpl: (type, _resType, msg) => {
           if (type === 'DeviceTimeSync') {
-            expect(msg).toEqual({ unix_second: expect.any(Number) });
+            expect(msg).toEqual({ unix_millisecond: expect.any(Number) });
             return { type: 'Success', message: {} };
           }
           if (type === 'DeviceTimeGet') {
             return {
               type: 'DeviceTime',
               message: {
-                unix_second: 1796200456,
-                last_sync_second: 1796200123,
+                unix_millisecond: '1796200456987',
+                last_sync_millisecond: '1796200123999',
               },
             };
           }
@@ -779,7 +779,7 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
       expect(typedCall).toHaveBeenCalledWith(
         'DeviceTimeSync',
         'Success',
-        { unix_second: 1796200123 },
+        { unix_millisecond: 1_796_200_123_000 },
         expect.any(Object)
       );
 
@@ -803,6 +803,13 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         mode: 'background_silent',
       });
 
+      expect(typedCall).toHaveBeenLastCalledWith(
+        'DeviceTimeSync',
+        'Success',
+        { unix_millisecond: 1_796_200_456_000 },
+        expect.any(Object)
+      );
+
       const getTimeMethod = new DeviceTimeGet({
         id: 15,
         type: 'call',
@@ -818,6 +825,25 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         unixSecond: 1796200456,
         lastSyncSecond: 1796200123,
         hasSynced: true,
+      });
+    });
+
+    it('preserves a zero last sync and rejects unsafe DeviceTime values', async () => {
+      const message = { unix_millisecond: 1_796_200_456_789, last_sync_millisecond: 0 };
+      const { device } = createMockPro2Device({
+        typedCallImpl: () => ({ type: 'DeviceTime', message }),
+      });
+      const method = new DeviceTimeGet({ id: 18, payload: { method: 'deviceTimeGet' } });
+      method.device = device as any;
+      method.init();
+      await expect(method.run()).resolves.toEqual({
+        unixSecond: 1_796_200_456,
+        lastSyncSecond: 0,
+        hasSynced: false,
+      });
+      message.unix_millisecond = Number.MAX_SAFE_INTEGER + 1;
+      await expect(method.run()).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.ResponseUnexpectTypeError,
       });
     });
 
@@ -863,13 +889,13 @@ describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
         method.init();
 
         // Simulate 45s BLE pairing / connection delay between init() and run()
-        nowSpy.mockReturnValue(1_796_200_045_000);
+        nowSpy.mockReturnValue(1_796_200_045_678);
         const res = await method.run();
         expect(res.syncedTimestamp).toBe(1_796_200_045);
         expect(typedCall).toHaveBeenCalledWith(
           'DeviceTimeSync',
           'Success',
-          { unix_second: 1_796_200_045 },
+          { unix_millisecond: 1_796_200_045_678 },
           expect.any(Object)
         );
       } finally {

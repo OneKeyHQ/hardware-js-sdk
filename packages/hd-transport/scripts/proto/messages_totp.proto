@@ -1,4 +1,4 @@
-// Pro 2 Device Time Sync (aligned with firmware-pro2 @ feat/utc_sync df93eb5b6)
+// Pro 2 Device Time Sync (aligned with firmware-pro2 @ feat/utc_sync 160944760)
 // and Authenticator (TOTP) Protocol V2 (aligned with guowei0105/firmware-pro2 @ feat/pro2-totp-authenticator 761480ea9).
 //
 // Wire IDs:
@@ -15,7 +15,7 @@ package hw.onekey.messages.totp;
 // ==================== Device Time Sync (60470~60472) ====================
 
 message DeviceTimeSync {
-  required uint64 unix_second = 1;
+  required uint64 unix_millisecond = 1;
 }
 
 message DeviceTimeGet {
@@ -23,8 +23,8 @@ message DeviceTimeGet {
 }
 
 message DeviceTime {
-  required uint64 unix_second = 1;
-  required uint64 last_sync_second = 2; // Zero if no previous setting was retained.
+  required uint64 unix_millisecond = 1;
+  required uint64 last_sync_millisecond = 2; // Zero if no previous setting was retained.
 }
 
 // ==================== Authenticator TOTP (61800~61805) ====================
