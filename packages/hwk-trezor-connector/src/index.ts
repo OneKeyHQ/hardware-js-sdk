@@ -483,11 +483,11 @@ export abstract class TrezorConnectorBase implements IConnector {
       const rawRead = transport.read.bind(transport);
       const rawWrite = transport.write.bind(transport);
       transport.read = readSignal => {
-        if (sessionRef.current?.deviceSession.isThp) sessionRef.current.thpExchangeActive = true;
+        if (sessionRef.current) sessionRef.current.thpExchangeActive = true;
         return withSessionSignal(sessionRef.current?.abortController.signal, readSignal, rawRead);
       };
       transport.write = (chunk, writeSignal) => {
-        if (sessionRef.current?.deviceSession.isThp) sessionRef.current.thpExchangeActive = true;
+        if (sessionRef.current) sessionRef.current.thpExchangeActive = true;
         return withSessionSignal(sessionRef.current?.abortController.signal, writeSignal, s =>
           rawWrite(chunk, s)
         );

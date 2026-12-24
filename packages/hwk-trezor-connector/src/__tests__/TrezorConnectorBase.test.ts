@@ -4243,9 +4243,11 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
     expect(connector.disconnectCallbacks.get('ble-1')).toEqual([]);
   });
 
-  test('cancel() aborts a pending post-init BLE read immediately and allows subsequent reads (#2)', async () => {
+  test('cancel() aborts a pending post-init V1 wire read, retires and closes transport, and allows immediate reconnect (#2)', async () => {
     const signals: Array<AbortSignal | undefined> = [];
+    const disconnects: string[] = [];
     const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.on('device-disconnect', e => disconnects.push(e.connectId));
     connector.onRead = sig => {
       signals.push(sig);
       return new Promise((_, reject) => {
@@ -4265,6 +4267,10 @@ describe('TrezorConnectorBase BLE lifecycle guards', () => {
       error: { code: HardwareErrorCode.UserAborted },
     });
     expect(signals[0]?.aborted).toBe(true);
+    expect(disconnects).toEqual(['ble-1']);
+    expect(connector.closes).toEqual(['ble-1#1']);
+
+    await connector.connect('ble-1');
     connector.onRead = async sig => {
       signals.push(sig);
       return Buffer.alloc(0);
