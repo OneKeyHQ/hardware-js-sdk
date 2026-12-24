@@ -126,6 +126,7 @@ export type {
   IHardwareWallet,
   CancelCapability,
   IDeviceManagerMethods,
+  IGetFeaturesOptions,
   IWalletStateMethods,
   SearchDevicesOptions,
   PassphraseResponse,
@@ -137,6 +138,8 @@ export type {
   TrezorSafetyCheckLevel,
   ICommonCallParams,
   IHardwareConnectionContext,
+  HardwareConnectionTransport,
+  HardwareTransportPolicy,
   KnownDeviceConnection,
   HardwareCallExtra,
   DeviceSelectionContext,
@@ -184,7 +187,7 @@ export type {
   DeviceChangeEvent,
 } from './types/transport';
 
-export { DeviceJobQueue } from './utils/DeviceJobQueue';
+export { DeviceJobQueue, abortWithReason } from './utils/DeviceJobQueue';
 export type { JobOptions, ActiveJobInfo, CancelScopeHandle } from './utils/DeviceJobQueue';
 export { OperationRegistry, OPERATION_DEFAULT_TTL_MS } from './utils/OperationRegistry';
 export type { HardwareOperation, OperationEndReason } from './utils/OperationRegistry';
@@ -215,14 +218,17 @@ export type {
   ConnectorSerializedError,
   ConnectorErrorParams,
   ConnectorConfig,
+  ConnectorConnectOptions,
   ConnectorSearchDevicesOptions,
   IConnector,
   IHardwareBridge,
 } from './types/connector';
 export {
+  assertTrezorDeviceIdentity,
   createBridgedConnector,
   createCombinedConnector,
   EConnectorInteraction,
+  isTrezorDeviceIdentityMismatch,
   serializeConnectorError,
   rehydrateConnectorError,
 } from './types/connector';

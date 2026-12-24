@@ -1,3 +1,5 @@
+import { getCoreConnectIdKey } from '../utils/bleConnectId';
+
 /**
  * Manages polling state for device connection attempts.
  *
@@ -16,8 +18,9 @@ export class PollingStateManager {
    * @returns The new polling ID
    */
   start(connectId: string): number {
-    const currentId = (this.activePolls.get(connectId) ?? 0) + 1;
-    this.activePolls.set(connectId, currentId);
+    const key = getCoreConnectIdKey(connectId);
+    const currentId = (this.activePolls.get(key) ?? 0) + 1;
+    this.activePolls.set(key, currentId);
     return currentId;
   }
 
@@ -27,7 +30,7 @@ export class PollingStateManager {
    * @param pollingId - The polling ID to check
    */
   isActive(connectId: string, pollingId: number): boolean {
-    return this.activePolls.get(connectId) === pollingId;
+    return this.activePolls.get(getCoreConnectIdKey(connectId)) === pollingId;
   }
 
   /**
@@ -35,7 +38,7 @@ export class PollingStateManager {
    * @param connectId - Device identifier
    */
   stop(connectId: string): void {
-    this.activePolls.delete(connectId);
+    this.activePolls.delete(getCoreConnectIdKey(connectId));
   }
 
   /**

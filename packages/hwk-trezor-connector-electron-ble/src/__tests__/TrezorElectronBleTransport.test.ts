@@ -1,4 +1,5 @@
 import { Buffer } from 'buffer';
+import { jest as timerJest } from '@jest/globals';
 import { HardwareErrorCode } from '@onekeyfe/hwk-adapter-core';
 import { TREZOR_BLE_UUIDS } from '@onekeyfe/hwk-trezor-adapter';
 
@@ -6,21 +7,27 @@ import { TrezorElectronBleConnector } from '../TrezorElectronBleConnector';
 import { TREZOR_BLE_CONNECT_PROFILE } from '../bleProfile';
 import { TrezorElectronBleTransport } from '../TrezorElectronBleTransport';
 
-import type { ThirdPartyBleApi } from '@onekeyfe/hwk-desktop-noble-ble';
+import type { ThirdPartyBleApi, ThirdPartyBleDeviceInfo } from '@onekeyfe/hwk-desktop-noble-ble';
 
 type NotificationHandler = (id: string, hex: string) => void;
 type DisconnectHandler = (id: string) => void;
 
 /** Fake `window.desktopApi.trezorBle` for unit tests. */
 class FakeBridge implements ThirdPartyBleApi {
-  scan = jest.fn(async (_durationMs?: number) => [
-    {
-      id: 'BLE-1',
-      name: 'Trezor Safe 7',
-      rssi: -50,
-      advertisedServiceUuids: [TREZOR_BLE_UUIDS.service],
-    },
-  ]);
+  scan = jest.fn(
+    async (): Promise<ThirdPartyBleDeviceInfo[]> => [
+      {
+        id: 'BLE-1',
+        name: 'Trezor Safe 7',
+        rssi: -50,
+        advertisedServiceUuids: [TREZOR_BLE_UUIDS.service],
+      },
+    ]
+  );
+
+  getDevice = jest.fn(async () => null);
+
+  readRssi = jest.fn(async () => -50);
 
   stopScan = jest.fn(async (_vendor?: string) => undefined);
 
@@ -30,7 +37,7 @@ class FakeBridge implements ThirdPartyBleApi {
 
   disconnect = jest.fn(async (_id: string) => undefined);
 
-  subscribe = jest.fn(async (_id: string) => undefined);
+  subscribe = jest.fn(async (_id: string): Promise<void> => undefined);
 
   unsubscribe = jest.fn(async (_id: string) => undefined);
 
@@ -91,6 +98,18 @@ describe('TrezorElectronBleTransport', () => {
     await transport.disconnect('BLE-1');
     expect(bridge.unsubscribe).toHaveBeenCalledWith('BLE-1');
     expect(bridge.disconnect).toHaveBeenCalledWith('BLE-1');
+  });
+
+  test('a replacement link survives the previous unsubscribe completing late', async () => {
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    await transport.connect('BLE-1');
+    bridge.unsubscribe.mockImplementationOnce(async () => {
+      await transport.connect('BLE-1');
+      return undefined;
+    });
+    await transport.disconnect('BLE-1');
+    expect(bridge.disconnect).not.toHaveBeenCalled();
   });
 
   test('write forwards as hex', async () => {
@@ -157,6 +176,120 @@ describe('TrezorElectronBleTransport', () => {
 });
 
 describe('TrezorElectronBleConnector', () => {
+  test('a failed THP initialization releases the link and queued data before a manual retry', async () => {
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    const failure = new Error('RetriesExceeded');
+    const initialize = jest
+      .fn()
+      .mockImplementationOnce(async () => {
+        bridge.emitNotification('BLE-1', '01');
+        throw failure;
+      })
+      .mockResolvedValue({ model: 'T3W1' });
+    const connector = new TrezorElectronBleConnector({
+      transport,
+      deviceSessionFactory: jest.fn().mockReturnValue({ initialize }),
+    });
+    bridge.disconnect.mockRejectedValueOnce(new Error('already disconnected'));
+    await expect(connector.connect('BLE-1')).rejects.toBe(failure);
+    expect(bridge.disconnect).toHaveBeenCalledWith('BLE-1');
+    expect(bridge.connect).toHaveBeenCalledTimes(1);
+
+    await connector.connect('BLE-1');
+    expect(bridge.connect).toHaveBeenCalledTimes(2);
+    expect(bridge.subscribe).toHaveBeenCalledTimes(2);
+    await transport.write('BLE-1', Uint8Array.of(2));
+    bridge.emitNotification('BLE-1', '03');
+    await expect(transport.read('BLE-1')).resolves.toEqual(Uint8Array.of(3));
+  });
+
+  test.each(['cancel', 'disconnect', 'close', 'reset'])(
+    'a late initialization failure after %s spares the replacement link',
+    async reason => {
+      const bridge = new FakeBridge();
+      const transport = new TrezorElectronBleTransport({ bridge });
+      const initialize = async () => {
+        if (reason === 'cancel') await transport.cancelPairing('BLE-1');
+        else if (reason === 'disconnect') bridge.emitDisconnect('BLE-1');
+        else if (reason === 'close') await transport.disconnect('BLE-1');
+        else transport.reset();
+        bridge.disconnect.mockClear();
+        await transport.connect('BLE-1');
+        throw new Error('old request');
+      };
+      const connector = new TrezorElectronBleConnector({
+        transport,
+        deviceSessionFactory: jest.fn().mockReturnValue({ initialize }),
+      });
+      await expect(connector.connect('BLE-1')).rejects.toThrow('old request');
+      expect(bridge.disconnect).not.toHaveBeenCalled();
+      await expect(transport.write('BLE-1', Uint8Array.of(1))).resolves.toBeUndefined();
+    }
+  );
+
+  function connectedFixture() {
+    const bridge = new FakeBridge();
+    const call = jest.fn();
+    const connector = new TrezorElectronBleConnector({
+      transportOptions: { bridge },
+      deviceSessionFactory: jest.fn().mockReturnValue({
+        initialize: async () => ({ model: 'T3W1' }),
+        call,
+      }),
+    });
+    return { bridge, call, connector };
+  }
+
+  test.each([
+    [HardwareErrorCode.DeviceDisconnected, undefined, true],
+    [HardwareErrorCode.TransportError, undefined, true],
+    [HardwareErrorCode.OperationTimeout, 'transport', true],
+    [HardwareErrorCode.OperationTimeout, undefined, false],
+    [HardwareErrorCode.UserRejected, 'device', false],
+  ] as const)('call error %i from %s closes only a failed link', async (code, origin, close) => {
+    const { bridge, call, connector } = connectedFixture();
+    const onDisconnect = jest.fn();
+    connector.on('device-disconnect', onDisconnect);
+    await connector.connect('BLE-1');
+    call.mockRejectedValueOnce({ code, origin, message: 'original' });
+    bridge.disconnect.mockRejectedValueOnce(new Error('already disconnected'));
+    await expect(connector.call('BLE-1', 'getFeatures', { refresh: true })).resolves.toMatchObject({
+      success: false,
+      error: { code, message: 'original' },
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(onDisconnect).not.toHaveBeenCalled();
+    expect(bridge.disconnect).toHaveBeenCalledTimes(close ? 1 : 0);
+    await connector.connect('BLE-1');
+    expect(bridge.connect).toHaveBeenCalledTimes(close ? 2 : 1);
+  });
+
+  test('a rejected local Features snapshot leaves the link available', async () => {
+    const { bridge, connector } = connectedFixture();
+    await connector.connect('BLE-1');
+    await expect(connector.call('BLE-1', '__acceptFeatures', 0)).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceDisconnected },
+    });
+    expect(bridge.disconnect).not.toHaveBeenCalled();
+  });
+
+  test('a late call error cannot retire a replacement session', async () => {
+    const { bridge, call, connector } = connectedFixture();
+    await connector.connect('BLE-1');
+    call.mockImplementationOnce(async () => {
+      bridge.emitDisconnect('BLE-1');
+      await connector.connect('BLE-1');
+      throw Object.assign(new Error('old link'), { code: HardwareErrorCode.DeviceDisconnected });
+    });
+    await connector.call('BLE-1', 'getFeatures', { refresh: true });
+    await expect(connector.call('BLE-1', 'getFeatures', {})).resolves.toMatchObject({
+      success: true,
+    });
+    expect(bridge.disconnect).not.toHaveBeenCalled();
+  });
+
   test('enumerateDevices maps bridge.scan results to ConnectorDevice', async () => {
     const bridge = new FakeBridge();
     const transport = new TrezorElectronBleTransport({ bridge });
@@ -408,6 +541,19 @@ describe('targeted pairing cancellation', () => {
     transport.reset();
   });
 
+  it('ignores a cancellation acknowledgement for a replaced link', async () => {
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    await transport.connect('BLE-1');
+    bridge.cancelPairing.mockImplementationOnce(async () => {
+      bridge.emitDisconnect('BLE-1');
+      await transport.connect('BLE-1');
+      return undefined;
+    });
+    await transport.cancelPairing('BLE-1');
+    await expect(transport.write('BLE-1', Uint8Array.of(1))).resolves.toBeUndefined();
+  });
+
   it('targeted cancel retires only that local link and allows reconnecting it', async () => {
     const bridge = new FakeBridge();
     const transport = new TrezorElectronBleTransport({ bridge });
@@ -426,6 +572,231 @@ describe('targeted pairing cancellation', () => {
     await expect(transport.write('BLE-2', new Uint8Array())).resolves.toBeUndefined();
     await transport.connect('BLE-1');
     expect(bridge.connect).toHaveBeenCalledTimes(3);
+    transport.reset();
+  });
+
+  it('read(id, signal) removes only the aborted waiter and delivers to remaining waiters', async () => {
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    await transport.connect('BLE-1');
+
+    const controller = new AbortController();
+    const first = transport.read('BLE-1', controller.signal);
+    const second = transport.read('BLE-1');
+    controller.abort(new Error('cancelled-first'));
+
+    await expect(first).rejects.toThrow('cancelled-first');
+    bridge.emitNotification('BLE-1', 'cafe');
+    await expect(second).resolves.toEqual(Uint8Array.of(0xca, 0xfe));
+    transport.reset();
+  });
+
+  it('connectSupportsAbortSignal aborts an in-flight Electron BLE connect and initializeSession', async () => {
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    const connector = new TrezorElectronBleConnector({
+      transport,
+      deviceSessionFactory: ({ transport: byteTransport }) =>
+        ({
+          initialize: async () => {
+            await byteTransport.read();
+            return { model: 'T3W1' };
+          },
+        } as never),
+    });
+    expect(connector.connectSupportsAbortSignal).toBe(true);
+
+    // 1. Abort during bridge.connect
+    let finishConnect!: () => void;
+    bridge.connect.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          finishConnect = () => resolve({ id: 'BLE-1', name: 'Trezor Safe 7' });
+        })
+    );
+    const ac1 = new AbortController();
+    const connecting = connector.connect('BLE-1', { signal: ac1.signal });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    ac1.abort(new Error('abort-connect'));
+    await expect(connecting).rejects.toThrow('abort-connect');
+    expect(bridge.cancelPairing).toHaveBeenCalledWith({
+      vendor: TREZOR_BLE_CONNECT_PROFILE.vendor,
+      id: 'BLE-1',
+    });
+    finishConnect();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    // 2. Abort during initializeSession read
+    const ac2 = new AbortController();
+    const initializing = connector.connect('BLE-1', { signal: ac2.signal });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    ac2.abort(new Error('abort-init'));
+    await expect(initializing).rejects.toThrow('abort-init');
+    transport.reset();
+  });
+
+  it('bounds init reads (5s first frame, 120s interactive) and leaves post-init THP reads unbounded', async () => {
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    timerJest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    try {
+      const bridge = new FakeBridge();
+      const transport = new TrezorElectronBleTransport({ bridge });
+      let byteTransportRef!: { read: (signal?: AbortSignal) => Promise<Buffer> };
+
+      // 1. First frame during init times out at 5s with OperationTimeout (origin: transport).
+      const timeoutConnector = new TrezorElectronBleConnector({
+        transport,
+        deviceSessionFactory: ({ transport: bt }) =>
+          ({
+            initialize: async () => {
+              await bt.read();
+              return { model: 'T3W1' };
+            },
+          } as never),
+      });
+      const firstFramePending = timeoutConnector.connect('BLE-1');
+      await flush();
+      timerJest.advanceTimersByTime(5_000);
+      await expect(firstFramePending).rejects.toMatchObject({
+        code: HardwareErrorCode.OperationTimeout,
+        origin: 'transport',
+      });
+
+      // 2. After first frame arrives during init, interactive init waits up to 120s, and post-init stays unbounded.
+      const connector = new TrezorElectronBleConnector({
+        transport,
+        deviceSessionFactory: ({ transport: bt }) => {
+          byteTransportRef = bt;
+          return {
+            initialize: async () => {
+              await bt.read(); // frame 1
+              await bt.read(); // interactive frame 2 (>5s, <120s)
+              return { model: 'T3W1' };
+            },
+          } as never;
+        },
+      });
+      const initPromise = connector.connect('BLE-1');
+      await flush();
+      bridge.emitNotification('BLE-1', '01');
+      await flush();
+      timerJest.advanceTimersByTime(60_000);
+      bridge.emitNotification('BLE-1', '02');
+      await expect(initPromise).resolves.toMatchObject({ sessionId: 'BLE-1' });
+
+      // Post-init THP READ_RESPONSE survives past 120s without a transport timeout.
+      const postInitRead = byteTransportRef.read();
+      timerJest.advanceTimersByTime(300_000);
+      bridge.emitNotification('BLE-1', '03');
+      await expect(postInitRead).resolves.toEqual(Buffer.from([0x03]));
+      transport.reset();
+    } finally {
+      timerJest.useRealTimers();
+    }
+  });
+
+  it('bounds stalled writes (5s init / 10s post-init) and aborts on cancel (#3)', async () => {
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    timerJest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    try {
+      const bridge = new FakeBridge();
+      const transport = new TrezorElectronBleTransport({ bridge });
+      bridge.write.mockImplementation(() => new Promise<undefined>(() => undefined));
+      const initConnector = new TrezorElectronBleConnector({
+        transport,
+        deviceSessionFactory: ({ transport: bt }) =>
+          ({
+            initialize: async () => {
+              await bt.write(Buffer.of(1));
+              return { model: 'T3W1' };
+            },
+          } as never),
+      });
+      const initWrite = initConnector.connect('BLE-1');
+      await flush();
+      timerJest.advanceTimersByTime(5_000);
+      await expect(initWrite).rejects.toMatchObject({
+        code: HardwareErrorCode.OperationTimeout,
+        origin: 'transport',
+      });
+
+      let btRef!: { write: (chunk: Buffer) => Promise<void> };
+      const postConnector = new TrezorElectronBleConnector({
+        transport,
+        deviceSessionFactory: ({ transport: bt }) => {
+          btRef = bt;
+          return { initialize: async () => ({ model: 'T3W1' }) } as never;
+        },
+      });
+      await postConnector.connect('BLE-1');
+      const postTimeout = btRef.write(Buffer.of(2));
+      timerJest.advanceTimersByTime(10_000);
+      await expect(postTimeout).rejects.toMatchObject({
+        code: HardwareErrorCode.OperationTimeout,
+        origin: 'transport',
+      });
+      const postCancel = btRef.write(Buffer.of(3));
+      await postConnector.cancel('BLE-1');
+      await expect(postCancel).rejects.toMatchObject({ code: HardwareErrorCode.UserAborted });
+      transport.reset();
+    } finally {
+      timerJest.useRealTimers();
+    }
+  });
+
+  it('reset() closes active Electron pairing links without unhandled rejections (#6)', async () => {
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const bridge = new FakeBridge();
+    bridge.cancelPairing.mockRejectedValue(new Error('bridge closed'));
+    bridge.disconnect.mockRejectedValue(new Error('already closed'));
+    const transport = new TrezorElectronBleTransport({ bridge });
+    bridge.connect.mockImplementationOnce(() => new Promise(() => undefined));
+    void transport.connect('BLE-1').catch(() => undefined);
+    await flush();
+    transport.reset();
+    expect(bridge.cancelPairing).toHaveBeenCalledWith({
+      vendor: TREZOR_BLE_CONNECT_PROFILE.vendor,
+      id: 'BLE-1',
+    });
+
+    const connector = new TrezorElectronBleConnector({
+      transport: new TrezorElectronBleTransport({ bridge }),
+      deviceSessionFactory: () => ({ initialize: () => new Promise(() => undefined) } as never),
+    });
+    void connector.connect('BLE-2').catch(() => undefined);
+    await flush();
+    connector.reset();
+    await flush();
+    expect(bridge.disconnect).toHaveBeenCalledWith('BLE-2');
+  });
+
+  it('cancelling a committed THP session closes via super.cancel without calling cancelPairing', async () => {
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const bridge = new FakeBridge();
+    const transport = new TrezorElectronBleTransport({ bridge });
+    const connector = new TrezorElectronBleConnector({
+      transport,
+      deviceSessionFactory: ({ transport: bt }) =>
+        ({
+          isThp: true,
+          initialize: async () => ({ model: 'T3W1' }),
+          call: async () => {
+            await bt.write(Buffer.of(1));
+            await bt.read();
+            return { type: 'Features', message: { model: 'T3W1' } };
+          },
+        } as never),
+    });
+    await connector.connect('BLE-1');
+    const pending = connector.call('BLE-1', 'getFeatures', { refresh: true });
+    await flush();
+    await connector.cancel('BLE-1');
+    await expect(pending).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.UserAborted },
+    });
+    expect(bridge.disconnect).toHaveBeenCalledWith('BLE-1');
+    expect(bridge.cancelPairing).not.toHaveBeenCalled();
     transport.reset();
   });
 });

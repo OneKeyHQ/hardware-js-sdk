@@ -6,8 +6,10 @@ import {
   SDK,
   TypedEventEmitter,
   UI_REQUEST,
+  UI_REQUEST_CANCELLED_TAG,
   UI_RESPONSE,
   UiRequestRegistry,
+  assertTrezorDeviceIdentity,
   buildAllNetworkCancelledFailure,
   canReplayHardwareMethodAfterTransportFailure,
   createHwkError,
@@ -18,6 +20,7 @@ import {
   isHardwareErrorCode,
   isHardwareOperationId,
   isHwkRecoveryHint,
+  isTrezorDeviceIdentityMismatch,
   isUserRefusal,
   isWalletSafetyFailure,
   operationMayHaveCompletedParams,
@@ -71,14 +74,18 @@ import type {
   EvmSignTypedDataParams,
   EvmSignature,
   EvmSignedTx,
+  HardwareConnectionTransport,
   HardwareEvent,
   HardwareEventMap,
+  HardwareTransportPolicy,
+  HwkError,
   IBtcMethods,
   ICommonCallParams,
   IConnector,
   IDeviceManagerMethods,
   IDeviceManagerOperationContext,
   IEvmMethods,
+  IGetFeaturesOptions,
   IHardwareConnectionContext,
   IHardwareWallet,
   ISolMethods,
@@ -193,6 +200,7 @@ export interface TrezorKnownDeviceConnection {
 export interface TrezorAdapterOptions {
   /** Persisted endpoints are routing hints, never proof of device identity. */
   knownDeviceConnections?: readonly TrezorKnownDeviceConnection[];
+  isTransportAllowed?: HardwareTransportPolicy;
 }
 
 export class TrezorAdapter implements IHardwareWallet {
@@ -203,6 +211,8 @@ export class TrezorAdapter implements IHardwareWallet {
   readonly cancelCapability = 'stops-waiting' as const;
 
   private readonly _connector: IConnector;
+
+  private readonly _isTransportAllowed: HardwareTransportPolicy;
 
   private readonly _emitter = new TypedEventEmitter<HardwareEventMap>();
 
@@ -223,7 +233,10 @@ export class TrezorAdapter implements IHardwareWallet {
 
   private readonly _sessions = new Map<string, string>();
 
-  private readonly _connectingPromises = new Map<string, Promise<string>>();
+  private readonly _connectingPromises = new Map<
+    string,
+    { promise: Promise<string>; transport?: ConnectionType }
+  >();
 
   // connectIds disconnected mid-connect; the session they produce is torn down, not cached.
   private readonly _disconnectRequested = new Set<string>();
@@ -251,6 +264,13 @@ export class TrezorAdapter implements IHardwareWallet {
 
   private _pendingConnectorTeardowns = 0;
 
+  private readonly _usbAttachments = new WeakMap<DeviceInfo, number>();
+
+  private readonly _closingSessions = new Map<
+    string,
+    { transport: HardwareConnectionTransport; closed: Promise<void> }
+  >();
+
   private _stateGeneration = 0;
 
   // Per-device queue with preemption + AbortSignal. Same-device chain calls
@@ -259,10 +279,14 @@ export class TrezorAdapter implements IHardwareWallet {
   // sign methods emit REQUEST_PREEMPTION so the consumer can decide.
   private readonly _jobQueue: DeviceJobQueue;
 
+  // The serial job's input key can name a different endpoint than its resolved session.
+  private _activeJobConnection?: { connectId: string; transport?: ConnectionType };
+
   private readonly _knownDeviceConnections = new Map<string, TrezorKnownDeviceConnection>();
 
   constructor(connector: IConnector, options?: TrezorAdapterOptions) {
     this._connector = connector;
+    this._isTransportAllowed = options?.isTransportAllowed ?? (() => true);
     for (const connection of options?.knownDeviceConnections ?? []) {
       if (connection.deviceId) {
         this._knownDeviceConnections.set(connection.deviceId, { ...connection });
@@ -479,7 +503,7 @@ export class TrezorAdapter implements IHardwareWallet {
 
   private static _mapTrezorFailureCode(error: unknown): HardwareErrorCode | undefined {
     const directCode = (error as { code?: unknown } | null | undefined)?.code;
-    if (directCode === 'Device_InitializeFailed') {
+    if (directCode === 'Device_InitializeFailed' || directCode === 'Failure_PinCancelled') {
       return HardwareErrorCode.PinCancelled;
     }
     if (directCode === 'Failure_ActionCancelled') {
@@ -487,6 +511,9 @@ export class TrezorAdapter implements IHardwareWallet {
     }
     if (directCode === 'ThpPairingRequired') {
       return HardwareErrorCode.ThpPairingRequired;
+    }
+    if (directCode === 'ThpAckTimeout') {
+      return HardwareErrorCode.OperationTimeout;
     }
     if (directCode === 'Failure_UnexpectedMessage') {
       return HardwareErrorCode.MethodNotSupported;
@@ -619,19 +646,40 @@ export class TrezorAdapter implements IHardwareWallet {
     connectId: string,
     signal: AbortSignal | undefined,
     stateGeneration: number,
-    transportType?: ConnectionType
+    transportType?: ConnectionType,
+    trezorExpectedDeviceId?: string,
+    onTransportSelected?: (transport: ConnectionType) => void
   ): Promise<string> {
     const connectOnce = async () => {
       if (signal?.aborted) {
         throw (signal as AbortSignal & { reason?: unknown }).reason ?? new Error('Aborted');
       }
-      this._assertConnectorIdle('connectDevice');
+      const route =
+        transportType ??
+        (this._closingSessions.size ? this._devices.get(connectId)?.connectionType : undefined);
+      this._assertConnectorIdle('connectDevice', connectId ? route : undefined, connectId);
       const releaseOperation = this._retainConnectorOperation(`connect:${connectId}`);
+      let isConnectAbortable: (() => boolean) | undefined;
+      const abortOptions =
+        this._connector.connectSupportsAbortSignal && signal
+          ? {
+              signal,
+              onAbortableConnect: (isAbortable = () => true) => {
+                isConnectAbortable = isAbortable;
+              },
+            }
+          : undefined;
       let connectPromise: ReturnType<IConnector['connect']>;
       try {
-        connectPromise = transportType
-          ? this._connector.connect(connectId, { transportType })
-          : this._connector.connect(connectId);
+        connectPromise =
+          route || abortOptions || trezorExpectedDeviceId || onTransportSelected
+            ? this._connector.connect(connectId, {
+                transportType: route,
+                ...abortOptions,
+                ...(trezorExpectedDeviceId && { trezorExpectedDeviceId }),
+                ...(onTransportSelected && { onTransportSelected }),
+              })
+            : this._connector.connect(connectId);
       } catch (error) {
         releaseOperation();
         throw error;
@@ -649,12 +697,12 @@ export class TrezorAdapter implements IHardwareWallet {
         return session;
       } catch (error) {
         if (signal.aborted) {
-          // The underlying connect cannot be cancelled. Keep the connector
-          // reserved until its late session has been disconnected.
-          void connectPromise
+          const cleanup = connectPromise
             .then(orphan => this._connector.disconnect(orphan.sessionId).catch(() => undefined))
             .catch(() => undefined)
             .finally(releaseOperation);
+          // Keep the current job active until a cancellable connector has closed its link.
+          if (isConnectAbortable?.()) await cleanup;
         } else {
           releaseOperation();
         }
@@ -682,7 +730,8 @@ export class TrezorAdapter implements IHardwareWallet {
     if (
       signal?.aborted ||
       stateGeneration !== this._stateGeneration ||
-      this._disconnectRequested.delete(connectId)
+      this._disconnectRequested.delete(connectId) ||
+      !this._allowsConnectionType(session.deviceInfo.connectionType)
     ) {
       const releaseCleanup = this._retainConnectorOperation(`disconnect:${session.sessionId}`);
       try {
@@ -701,7 +750,66 @@ export class TrezorAdapter implements IHardwareWallet {
   }
 
   get activeTransport(): TransportType | null {
-    return this._connector.connectionType;
+    return this._allowsConnectionType(this._connector.connectionType)
+      ? this._connector.connectionType
+      : this._allowedTransports()[0] ?? null;
+  }
+
+  async disconnectTransport(transport: HardwareConnectionTransport): Promise<void> {
+    const reason = createHwkError({
+      code: HardwareErrorCode.DeviceDisconnected,
+      message: 'Trezor transport disconnected',
+      params: { reason: 'disconnect' },
+    });
+    if (transport === 'ble') this._uiRegistry.cancel(UI_REQUEST.REQUEST_SELECT_DEVICE);
+    // A device event may already have removed the session. Only the running job
+    // knows which transport its input key resolved to.
+    const key = this._jobQueue.getActiveJob()?.deviceId;
+    if (this._activeJobConnection?.transport === transport && key !== undefined) {
+      if (!isHardwareOperationId(key)) {
+        this._jobQueue.cancelActiveAndPending(key, reason);
+      } else if (!this._operations.findActive(key)) {
+        // The device event ends the pin before endByTransport can visit it.
+        const ended = this._operations.find(key);
+        if (ended) this._cancelOperationWork(ended, 'disconnect');
+      }
+    }
+    this._operations.endByTransport(transport, operation => {
+      this._cancelOperationWork(operation, 'disconnect');
+    });
+    const cancelConnection = (connectId: string) => {
+      if (key !== connectId || !this._activeJobConnection) {
+        this._jobQueue.cancelActiveAndPending(connectId, reason);
+      }
+      if (
+        !this._activeJobConnection?.transport &&
+        this._activeJobConnection?.connectId === connectId &&
+        key !== undefined &&
+        !isHardwareOperationId(key)
+      ) {
+        this._jobQueue.cancelActiveAndPending(key, reason);
+      }
+    };
+    const cleanup: Promise<void>[] = [];
+    for (const [connectId, pending] of this._connectingPromises) {
+      if (pending.transport !== transport) continue;
+      this._disconnectRequested.add(connectId);
+      cancelConnection(connectId);
+      cleanup.push(this._connector.cancel(connectId));
+    }
+    for (const [connectId, sessionId] of this._sessions) {
+      const device = this._devices.get(connectId);
+      if (device?.connectionType !== transport) continue;
+      this._forgetSession(connectId);
+      cancelConnection(connectId);
+      cleanup.push(
+        this._runConnectorTeardown(() => this._connector.disconnect(sessionId), {
+          connectId,
+          transport,
+        })
+      );
+    }
+    await Promise.allSettled(cleanup);
   }
 
   async init(_config?: unknown): Promise<void> {}
@@ -760,7 +868,8 @@ export class TrezorAdapter implements IHardwareWallet {
   async searchDevices(options?: SearchDevicesOptions): Promise<DeviceInfo[]> {
     // The host raises its BLE permission / power dialog from this request; the
     // native BLE scan itself only returns an empty list when Bluetooth is off.
-    await this._ensureDevicePermission(undefined, undefined, options?.transportType);
+    const transport = options?.transportType ?? this._policySearchTransport();
+    await this._ensureDevicePermission(undefined, undefined, transport);
     return this._searchDevices(options);
   }
 
@@ -768,20 +877,22 @@ export class TrezorAdapter implements IHardwareWallet {
     options?: SearchDevicesOptions,
     signal?: AbortSignal
   ): Promise<DeviceInfo[]> {
-    if (options?.transportType && !this._availableTransports().includes(options.transportType))
-      return [];
-    if (options?.resetSession) {
+    const transport = options?.transportType ?? this._policySearchTransport();
+    if (transport && !this._allowedTransports().includes(transport)) return [];
+    if (options?.resetSession && transport === 'ble') {
+      await this.disconnectTransport('ble');
+    } else if (options?.resetSession) {
       await this._resetStateAndDisconnectSessions();
     } else {
-      await this._connectorTeardownTail;
+      await this._waitForTeardowns(transport);
     }
     if (signal?.aborted) throw signal.reason;
     const stateGeneration = this._stateGeneration;
     const scanned = await this._connector.searchDevices(
-      options?.waitForAllTransports || options?.transportType
+      options?.waitForAllTransports || transport
         ? {
-            ...(options.waitForAllTransports ? { waitForAll: true } : {}),
-            ...(options.transportType ? { transportType: options.transportType } : {}),
+            ...(options?.waitForAllTransports ? { waitForAll: true } : {}),
+            ...(transport ? { transportType: transport } : {}),
           }
         : undefined
     );
@@ -797,8 +908,7 @@ export class TrezorAdapter implements IHardwareWallet {
     // otherwise getDeviceInfo would return DeviceNotFound for an active session.
     for (const connectId of [...this._devices.keys()]) {
       if (
-        (!options?.transportType ||
-          this._devices.get(connectId)?.connectionType === options.transportType) &&
+        (!transport || this._devices.get(connectId)?.connectionType === transport) &&
         !scannedIds.has(connectId) &&
         !this._sessions.has(connectId)
       ) {
@@ -807,11 +917,22 @@ export class TrezorAdapter implements IHardwareWallet {
     }
     for (const device of scanned) {
       const info = this._connectorDeviceToDeviceInfo(device);
+      if (!this._allowsConnectionType(info.connectionType)) continue;
+      const attachment = device.raw?.usbAttachmentId;
+      if (
+        info.connectionType === 'usb' &&
+        !device.capabilities?.persistentDeviceIdentity &&
+        typeof attachment === 'number'
+      ) {
+        this._usbAttachments.set(info, attachment);
+      }
       // Discovery descriptors do not carry the firmware-verified identity.
       if (!this._sessions.has(info.connectId)) this._devices.set(info.connectId, info);
     }
     return Array.from(this._devices.values()).filter(
-      device => !options?.transportType || device.connectionType === options.transportType
+      device =>
+        this._allowsConnectionType(device.connectionType) &&
+        (!transport || device.connectionType === transport)
     );
   }
 
@@ -873,12 +994,13 @@ export class TrezorAdapter implements IHardwareWallet {
   async connectDevice(searchTargetId: string): Promise<Response<string>> {
     const scope = this._jobQueue.createCancelScope(searchTargetId);
     try {
+      const transport = this._devices.get(searchTargetId)?.connectionType;
       await TrezorAdapter._abortable(
         scope.signal,
         this._ensureDevicePermission(
           searchTargetId,
           undefined,
-          this._devices.get(searchTargetId)?.connectionType
+          transport ?? this._policySearchTransport()
         )
       );
       await this._ensureSession(searchTargetId, scope.signal);
@@ -923,13 +1045,17 @@ export class TrezorAdapter implements IHardwareWallet {
    * that waits on a prompt nobody will answer. Device I/O already on the wire still drains.
    */
   private _cancelOperationWork(
-    operation: NonNullable<ReturnType<OperationRegistry['find']>>
+    operation: NonNullable<ReturnType<OperationRegistry['find']>>,
+    endReason: 'explicit' | 'disconnect' = 'explicit'
   ): void {
     const { operationId } = operation;
     const reason = createHwkError({
       code: HardwareErrorCode.OperationEnded,
-      message: 'Trezor operation was released',
-      params: { operationId, reason: 'explicit' },
+      message:
+        endReason === 'disconnect'
+          ? 'Trezor transport disconnected'
+          : 'Trezor operation was released',
+      params: { operationId, reason: endReason },
     });
     // Only calls pinned to this operation are its own; a call by bare connectId on the same device
     // belongs to its caller and keeps running.
@@ -1120,13 +1246,13 @@ export class TrezorAdapter implements IHardwareWallet {
 
   getFeatures(
     connectId: string,
-    operationContext?: IDeviceManagerOperationContext
+    options?: IGetFeaturesOptions
   ): Promise<Response<Record<string, unknown>>> {
     return this._callDeviceManagerMethod<Record<string, unknown>>(
       'getFeatures',
       connectId,
-      {},
-      operationContext
+      options?.refresh === true ? { refresh: true } : {},
+      options
     );
   }
 
@@ -1460,7 +1586,9 @@ export class TrezorAdapter implements IHardwareWallet {
             if (
               !operationId &&
               expectedIdentity?.value &&
-              (!connectId || operationContext?.knownConnections !== undefined)
+              (!connectId ||
+                operationContext?.knownConnections !== undefined ||
+                !this._isTransportAllowed('ble'))
             ) {
               const resolved = await this._resolveExpectedDeviceConnectId(
                 expectedIdentity.value,
@@ -1676,65 +1804,146 @@ export class TrezorAdapter implements IHardwareWallet {
     sessionId: string,
     method: string,
     params: unknown,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    businessCall = false
   ): Promise<unknown> {
     if (signal?.aborted) {
       throw (signal as AbortSignal & { reason?: unknown }).reason ?? new Error('Aborted');
     }
-    this._assertConnectorIdle(method);
+    const connectId = [...this._sessions].find(([, id]) => id === sessionId)?.[0];
+    const device = connectId !== undefined ? this._devices.get(connectId) : undefined;
+    this._assertConnectorIdle(method, device?.connectionType, connectId);
     const releaseOperation = this._retainConnectorOperation(`call:${sessionId}`);
+    const invalidateBleOnLinkFailure = (error: unknown) => {
+      if (
+        method !== '__acceptFeatures' &&
+        connectId !== undefined &&
+        device?.connectionType === 'ble' &&
+        this._sessions.get(connectId) === sessionId &&
+        this._devices.get(connectId) === device &&
+        TrezorAdapter._isBleLinkFailure(error)
+      ) {
+        this._forgetSession(connectId);
+        this._operations.endByConnectionKey(connectId, 'disconnect');
+      }
+    };
     let promise: Promise<unknown>;
     try {
-      promise = this._connector.call(sessionId, method, params).finally(() => {
-        releaseOperation();
-      });
+      // Observe raw connector settlement independently of caller abort so a late
+      // BLE link failure after cancel still evicts the dead session.
+      promise = this._connector
+        .call(sessionId, method, params)
+        .then(
+          result => {
+            try {
+              return TrezorAdapter._unwrapConnectorResult(result);
+            } catch (error) {
+              invalidateBleOnLinkFailure(error);
+              throw error;
+            }
+          },
+          error => {
+            invalidateBleOnLinkFailure(error);
+            throw error;
+          }
+        )
+        .finally(() => {
+          releaseOperation();
+        });
     } catch (error) {
+      invalidateBleOnLinkFailure(error);
       releaseOperation();
       throw error;
     }
-    const result = signal ? await TrezorAdapter._abortable(signal, promise) : await promise;
-    return TrezorAdapter._unwrapConnectorResult(result);
+    try {
+      return signal ? await TrezorAdapter._abortable(signal, promise) : await promise;
+    } catch (error) {
+      const reason = error as Partial<HwkError> | null;
+      if (
+        businessCall &&
+        signal?.aborted &&
+        error === signal.reason &&
+        (reason?.code === HardwareErrorCode.OperationEnded ||
+          reason?.code === HardwareErrorCode.DeviceDisconnected) &&
+        reason.params?.reason === 'disconnect' &&
+        !canReplayHardwareMethodAfterTransportFailure(method)
+      ) {
+        throw createHwkError({
+          code: reason.code,
+          message: `Trezor ${method} may have completed before the connection was lost`,
+          params: operationMayHaveCompletedParams(method, reason.params),
+          recovery: { scope: 'unknown' },
+        });
+      }
+      throw error;
+    }
   }
 
-  private _assertConnectorIdle(method: string): void {
+  private _assertConnectorIdle(
+    method: string,
+    transport?: ConnectionType,
+    connectId?: string
+  ): void {
     // Trezor's connector owns one physical protocol pipe even when the public
     // adapter has multiple logical device ids.
     if (
       this._resetPromise ||
       this._pendingConnectorTeardowns > 0 ||
+      (connectId !== undefined && this._closingSessions.has(connectId)) ||
+      [...this._closingSessions.values()].some(
+        close => !transport || close.transport === transport
+      ) ||
       this._unsettledConnectorOperations.size > 0
     ) {
       throw TrezorAdapter._createDeviceBusyError(method);
     }
   }
 
-  private _runConnectorTeardown(task: () => Promise<void>): Promise<void> {
-    const previous = this._connectorTeardownTail;
+  private _waitForTeardowns(transport?: ConnectionType) {
+    const pending = [...this._closingSessions.values()]
+      .filter(close => !transport || close.transport === transport)
+      .map(close => close.closed);
+    return Promise.all([this._connectorTeardownTail, ...pending]);
+  }
+
+  private async _runConnectorTeardown(
+    task: () => Promise<void>,
+    interrupt?: { connectId: string; transport: HardwareConnectionTransport }
+  ): Promise<void> {
     let releaseTail: () => void = () => undefined;
-    this._connectorTeardownTail = new Promise<void>(resolve => {
+    const closed = new Promise<void>(resolve => {
       releaseTail = resolve;
     });
-    this._pendingConnectorTeardowns += 1;
-    return (async () => {
-      try {
-        await previous;
-        // Connector cancel is advisory. Do not close a Trezor transport while
-        // its raw protocol request is still draining.
-        await this._waitForConnectorOperationsToDrain();
-        await task();
-      } finally {
-        this._pendingConnectorTeardowns -= 1;
-        releaseTail();
+    try {
+      if (interrupt) {
+        // Register before disconnect can synchronously emit events or unblock pending I/O.
+        this._closingSessions.set(interrupt.connectId, { transport: interrupt.transport, closed });
+        return await task();
       }
-    })();
+      const previous = this._waitForTeardowns();
+      this._connectorTeardownTail = previous.then(() => closed);
+      this._pendingConnectorTeardowns += 1;
+      await previous;
+      // Cancellation is advisory. A full drain must also join outstanding raw requests.
+      await this._waitForConnectorOperationsToDrain();
+      await task();
+    } finally {
+      if (interrupt) this._closingSessions.delete(interrupt.connectId);
+      else this._pendingConnectorTeardowns -= 1;
+      releaseTail();
+    }
+  }
+
+  private _forgetSession(connectId: string): void {
+    this._sessions.delete(connectId);
+    this._verifiedPassphraseSessionsByConnectId.delete(connectId);
   }
 
   private async _disconnectSession(
     connectId: string,
     sessionId = this._sessions.get(connectId)
   ): Promise<void> {
-    this._sessions.delete(connectId);
-    this._verifiedPassphraseSessionsByConnectId.delete(connectId);
+    this._forgetSession(connectId);
     if (sessionId) await this._runConnectorTeardown(() => this._connector.disconnect(sessionId));
   }
 
@@ -1742,11 +1951,24 @@ export class TrezorAdapter implements IHardwareWallet {
     return this._connector.availableTransports ?? [this._connector.connectionType];
   }
 
-  /** Transports the connector offers and the host's model table allows; discovery opens no other. */
+  private _allowsConnectionType(transport: ConnectionType): boolean {
+    return transport === 'qr' || this._isTransportAllowed(transport);
+  }
+
+  private _policySearchTransport(): ConnectionType | undefined {
+    if (!this._isTransportAllowed('ble')) return 'usb';
+    if (!this._isTransportAllowed('usb')) return 'ble';
+    return undefined;
+  }
+
+  /** Transports allowed by the connector, host policy and the wallet's model table. */
   private _allowedTransports(context?: IHardwareConnectionContext): readonly ConnectionType[] {
     const supported: readonly ConnectionType[] | undefined = context?.supportedTransports;
     const available = this._availableTransports();
-    return supported ? available.filter(transport => supported.includes(transport)) : available;
+    return available.filter(
+      transport =>
+        this._allowsConnectionType(transport) && (!supported || supported.includes(transport))
+    );
   }
 
   private async _releaseProvisionalConnection(
@@ -1754,8 +1976,7 @@ export class TrezorAdapter implements IHardwareWallet {
     signal: AbortSignal
   ): Promise<void> {
     const sessionId = this._sessions.get(connectId);
-    this._sessions.delete(connectId);
-    this._verifiedPassphraseSessionsByConnectId.delete(connectId);
+    this._forgetSession(connectId);
     if (!sessionId) return;
     // Register the teardown barrier before returning cancellation. The raw
     // protocol call still owns the pipe until it drains, but not its caller.
@@ -1919,6 +2140,13 @@ export class TrezorAdapter implements IHardwareWallet {
   ): Promise<Response<T>> {
     const call = TrezorAdapter._normalizeCallArgs(connectId, deviceId, params);
     const commonParams = TrezorAdapter._splitCommonParams(call.params);
+    const { rest } = commonParams;
+    const refreshFeatures =
+      methodName === 'getFeatures' &&
+      rest !== null &&
+      typeof rest === 'object' &&
+      'refresh' in rest &&
+      rest.refresh === true;
     const positionalOperationId = isHardwareOperationId(call.connectId)
       ? call.connectId
       : undefined;
@@ -1952,6 +2180,8 @@ export class TrezorAdapter implements IHardwareWallet {
       const response = await this._jobQueue.enqueue(
         trezorQueueKey({ operationId, connectId: call.connectId }),
         async signal => {
+          // Identity resolution can initialize a cold session before calling getFeatures.
+          const featureSessions = refreshFeatures ? new Map(this._sessions) : undefined;
           let effectiveConnectId = call.connectId;
           let selectionRequestId: string | undefined;
           try {
@@ -1959,12 +2189,15 @@ export class TrezorAdapter implements IHardwareWallet {
               !bundleContext?.connection &&
               !operationId &&
               deviceId &&
-              (!connectId || commonParams.connectionContext?.knownConnections !== undefined)
+              (!connectId ||
+                commonParams.connectionContext?.knownConnections !== undefined ||
+                !this._isTransportAllowed('ble'))
             ) {
               const resolved = await this._resolveExpectedDeviceConnectId(
                 deviceId,
                 signal,
-                commonParams.connectionContext
+                commonParams.connectionContext,
+                refreshFeatures
               );
               effectiveConnectId = resolved.connectId;
               selectionRequestId = resolved.selectionRequestId;
@@ -1975,14 +2208,15 @@ export class TrezorAdapter implements IHardwareWallet {
           const response = await this._callWithRetry<T>(
             bundleContext?.connection?.connectId ?? effectiveConnectId,
             methodName,
-            call.params,
+            commonParams,
             deviceId || '',
             requiresWalletIntent,
-            true,
+            !refreshFeatures,
             signal,
             operationId,
             selectionRequestId,
-            bundleContext
+            bundleContext,
+            featureSessions
           );
           if (!response.success && selectionRequestId) {
             // A selected endpoint is provisional until wallet verification succeeds.
@@ -2022,17 +2256,18 @@ export class TrezorAdapter implements IHardwareWallet {
   private async _callWithRetry<T>(
     connectId: string,
     methodName: TrezorMethodName,
-    params: unknown,
+    params: ReturnType<typeof TrezorAdapter._splitCommonParams>,
     expectedDeviceId: string,
     requiresWalletIntent: boolean,
     allowRetry: boolean,
     signal: AbortSignal,
     operationId?: string,
     selectionRequestId?: string,
-    bundleContext?: TrezorBundleContext
+    bundleContext?: TrezorBundleContext,
+    featureSessions?: ReadonlyMap<string, string>
   ): Promise<Response<T>> {
-    const { passphraseState, useEmptyPassphrase, rest, connectionContext } =
-      TrezorAdapter._splitCommonParams(params);
+    const { passphraseState, useEmptyPassphrase, rest, connectionContext } = params;
+    this._activeJobConnection = { connectId };
     let pendingBindingRequestId = selectionRequestId;
     let businessCallStarted = false;
     const restorePassphraseRequestContext = this._setPassphraseRequestContext(connectId, {
@@ -2049,9 +2284,10 @@ export class TrezorAdapter implements IHardwareWallet {
           );
         }
       }
+      const targetedFeaturesId = featureSessions && expectedDeviceId ? expectedDeviceId : undefined;
       const sessionId = operationId
         ? this._sessions.get(this._operations.resolve(operationId).connectId)
-        : await this._ensureSession(connectId, signal);
+        : await this._ensureSession(connectId, signal, undefined, targetedFeaturesId);
       if (!sessionId) {
         if (operationId) {
           this._operations.end(operationId, 'disconnect');
@@ -2063,6 +2299,7 @@ export class TrezorAdapter implements IHardwareWallet {
         }
         return failure(HardwareErrorCode.DeviceNotFound, 'Trezor session was not found');
       }
+      this._activeJobConnection.transport = this._devices.get(connectId)?.connectionType;
       if (bundleContext && !bundleContext.connection) {
         bundleContext.connection = { connectId, sessionId };
       }
@@ -2106,10 +2343,32 @@ export class TrezorAdapter implements IHardwareWallet {
         this._rememberVerifiedConnection(expectedDeviceId, connectId);
       }
       businessCallStarted = true;
-      const result = await TrezorAdapter._abortable(
+      if (targetedFeaturesId && featureSessions) {
+        return success(
+          (await this._readTargetedFeatures(
+            connectId,
+            sessionId,
+            targetedFeaturesId,
+            featureSessions.get(connectId) === sessionId,
+            signal
+          )) as T
+        );
+      }
+      const connectorParams =
+        featureSessions && featureSessions.get(connectId) !== sessionId ? {} : rest;
+      const result = await this._callConnector(
+        sessionId,
+        methodName,
+        connectorParams,
         signal,
-        this._callConnector(sessionId, methodName, rest, signal)
+        true
       );
+      if (featureSessions && this._sessions.get(connectId) !== sessionId) {
+        throw createHwkError({
+          code: HardwareErrorCode.DeviceDisconnected,
+          message: 'Trezor device disconnected',
+        });
+      }
       return success(result as T);
     } catch (error) {
       // If we were aborted, surface as-is — don't take the retry/recovery path.
@@ -2134,8 +2393,7 @@ export class TrezorAdapter implements IHardwareWallet {
         code === HardwareErrorCode.OperationTimeout ||
         code === HardwareErrorCode.TransportError;
       if (ambiguousTransportFailure) {
-        this._sessions.delete(connectId);
-        this._verifiedPassphraseSessionsByConnectId.delete(connectId);
+        this._forgetSession(connectId);
         const mayHaveCompleted =
           businessCallStarted && !canReplayHardwareMethodAfterTransportFailure(methodName);
         const mayHaveCompletedMessage = `Trezor ${methodName} may have completed before the connection was lost`;
@@ -2197,6 +2455,7 @@ export class TrezorAdapter implements IHardwareWallet {
       });
       return this._errorToFailure(error);
     } finally {
+      this._activeJobConnection = undefined;
       restorePassphraseRequestContext();
       // Early returns above leave the host dialog waiting; close the request here
       // so every exit that did not verify the binding reports a terminal status.
@@ -2207,18 +2466,75 @@ export class TrezorAdapter implements IHardwareWallet {
     }
   }
 
+  private async _readTargetedFeatures(
+    connectId: string,
+    sessionId: string,
+    expectedDeviceId: string,
+    refresh: boolean,
+    signal: AbortSignal
+  ): Promise<unknown> {
+    const device = this._devices.get(connectId);
+    const snapshot = (await this._callConnector(
+      sessionId,
+      '__readFeatures',
+      { expectedDeviceId, refresh },
+      signal
+    )) as { id: number; features: Record<string, unknown> };
+    if (signal.aborted) {
+      throw (
+        signal.reason ??
+        createHwkError({ code: HardwareErrorCode.UserAborted, message: 'User aborted operation' })
+      );
+    }
+    if (this._sessions.get(connectId) !== sessionId || this._devices.get(connectId) !== device) {
+      throw createHwkError({
+        code: HardwareErrorCode.DeviceDisconnected,
+        message: 'Trezor device disconnected',
+      });
+    }
+    assertTrezorDeviceIdentity(expectedDeviceId, snapshot.features?.device_id);
+    // The read has completed and the adapter has accepted its identity. Commit
+    // this exact snapshot before returning it, even when the connector is remote.
+    return this._callConnector(sessionId, '__acceptFeatures', snapshot.id);
+  }
+
   private async _ensureSession(
     connectId: string,
     signal?: AbortSignal,
-    transportType?: ConnectionType
+    transportType?: ConnectionType,
+    trezorExpectedDeviceId?: string
   ): Promise<string> {
+    const available = this._availableTransports();
+    const transport =
+      transportType ??
+      this._devices.get(connectId)?.connectionType ??
+      this._policySearchTransport() ??
+      (available.length === 1 ? available[0] : undefined);
+    if (transport && !this._allowedTransports().includes(transport)) {
+      throw createHwkError({
+        code: HardwareErrorCode.TransportNotAvailable,
+        message: 'Trezor transport is not available',
+      });
+    }
     const existing = this._sessions.get(connectId);
     if (existing) return existing;
 
     const pending = this._connectingPromises.get(connectId);
-    if (pending) return pending;
+    if (pending) return pending.promise;
 
     const stateGeneration = this._stateGeneration;
+    const pendingEntry: { promise: Promise<string>; transport?: ConnectionType } = {
+      promise: Promise.resolve(''),
+      transport,
+    };
+    const onTransportSelected = transport
+      ? undefined
+      : (selected: ConnectionType) => {
+          pendingEntry.transport = selected;
+          if (this._activeJobConnection?.connectId === connectId) {
+            this._activeJobConnection.transport = selected;
+          }
+        };
     const promise = (async () => {
       if (signal?.aborted) {
         throw Object.assign(new Error('Trezor connection aborted'), {
@@ -2228,21 +2544,28 @@ export class TrezorAdapter implements IHardwareWallet {
       // Fail fast: a single connect attempt. On an "unavailable device" error we
       // drop the cached session/passphrase state and rethrow (no retry loop).
       try {
-        return await this._connectSession(connectId, signal, stateGeneration, transportType);
+        return await this._connectSession(
+          connectId,
+          signal,
+          stateGeneration,
+          transportType ?? this._policySearchTransport(),
+          trezorExpectedDeviceId,
+          onTransportSelected
+        );
       } catch (error) {
         if (TrezorAdapter._isConnectionUnavailableError(error)) {
-          this._sessions.delete(connectId);
-          this._verifiedPassphraseSessionsByConnectId.delete(connectId);
+          this._forgetSession(connectId);
         }
         throw error;
       }
     })();
 
-    this._connectingPromises.set(connectId, promise);
+    pendingEntry.promise = promise;
+    this._connectingPromises.set(connectId, pendingEntry);
     try {
       return await promise;
     } finally {
-      if (this._connectingPromises.get(connectId) === promise) {
+      if (this._connectingPromises.get(connectId)?.promise === promise) {
         this._connectingPromises.delete(connectId);
       }
       this._disconnectRequested.delete(connectId);
@@ -2254,17 +2577,31 @@ export class TrezorAdapter implements IHardwareWallet {
     return this._sessions.has(connectId) || this._connectingPromises.has(connectId);
   }
 
+  private _knownUsbIds(deviceId: string, context?: IHardwareConnectionContext): string[] {
+    if (context?.knownConnections !== undefined) {
+      return context.knownConnections.flatMap(connection =>
+        connection.transport === 'usb' ? [connection.connectId] : []
+      );
+    }
+    const id = this._knownDeviceConnections.get(deviceId)?.usbConnectId;
+    return id ? [id] : [];
+  }
+
   private async _resolveExpectedDeviceConnectId(
     expectedDeviceId: string,
     signal: AbortSignal,
-    context?: IHardwareConnectionContext
+    context?: IHardwareConnectionContext,
+    targetedFeatures = false
   ): Promise<{ connectId: string; selectionRequestId?: string }> {
+    const trezorExpectedDeviceId = targetedFeatures ? expectedDeviceId : undefined;
+    const allowedTransports = this._allowedTransports(context);
     const connectedMatch = Array.from(this._devices.values()).find(
-      device => device.deviceId === expectedDeviceId && this._sessions.has(device.connectId)
+      device =>
+        device.deviceId === expectedDeviceId &&
+        allowedTransports.includes(device.connectionType) &&
+        this._sessions.has(device.connectId)
     );
     if (connectedMatch) return { connectId: connectedMatch.connectId };
-
-    const allowedTransports = this._allowedTransports(context);
     if (allowedTransports.includes('usb')) {
       await TrezorAdapter._abortable(
         signal,
@@ -2280,12 +2617,7 @@ export class TrezorAdapter implements IHardwareWallet {
 
     const mismatchedDeviceIds: string[] = [];
     const knownConnection = this._knownDeviceConnections.get(expectedDeviceId);
-    const knownUsbIds =
-      context?.knownConnections !== undefined
-        ? context.knownConnections.flatMap(connection =>
-            connection.transport === 'usb' ? [connection.connectId] : []
-          )
-        : [knownConnection?.usbConnectId].filter((id): id is string => Boolean(id));
+    const knownUsbIds = this._knownUsbIds(expectedDeviceId, context);
     const suppliedBleIds = context?.knownConnections?.flatMap(connection =>
       connection.transport === 'ble' ? [connection.connectId] : []
     );
@@ -2295,9 +2627,7 @@ export class TrezorAdapter implements IHardwareWallet {
     // A saved USB locator (serial at enumeration) confirms presence unopened, so
     // other Trezors are not THP-probed; without one, every USB candidate is probed.
     const usbCandidates = candidates.filter(
-      device =>
-        device.connectionType === 'usb' &&
-        (!knownUsbIds.length || knownUsbIds.includes(device.connectId))
+      device => !knownUsbIds.length || knownUsbIds.includes(device.connectId)
     );
     // USB discovery may expose only an ephemeral locator. Probe Features to
     // identify it, but never silently pair arbitrary nearby BLE devices.
@@ -2308,12 +2638,26 @@ export class TrezorAdapter implements IHardwareWallet {
         // Connecting only initializes Features. No wallet or business method is
         // dispatched until the firmware device_id matches the stored identity.
         // eslint-disable-next-line no-await-in-loop
-        sessionId = await this._ensureSession(candidate.connectId, signal, 'usb');
+        sessionId = await this._ensureSession(
+          candidate.connectId,
+          signal,
+          'usb',
+          trezorExpectedDeviceId
+        );
         const actualDeviceId = this._devices.get(candidate.connectId)?.deviceId ?? '';
         if (actualDeviceId === expectedDeviceId) return { connectId: candidate.connectId };
         mismatchedDeviceIds.push(actualDeviceId || 'unknown');
       } catch (error) {
         if (signal.aborted) throw error;
+        if (
+          trezorExpectedDeviceId &&
+          knownUsbIds.length !== 1 &&
+          isTrezorDeviceIdentityMismatch(error)
+        ) {
+          const actual = error.params?.actual;
+          mismatchedDeviceIds.push(typeof actual === 'string' && actual ? actual : 'unknown');
+          continue;
+        }
         // Connector initialization failures intentionally keep the transport
         // reusable for a same-device retry. Do not open another candidate on
         // the same protocol pipe until the caller resolves that failure.
@@ -2354,7 +2698,7 @@ export class TrezorAdapter implements IHardwareWallet {
         this._ensureDevicePermission(knownBleConnectId, expectedDeviceId, 'ble')
       );
       const probeOpensSession = !this._hasSessionOrConnect(knownBleConnectId);
-      await this._ensureSession(knownBleConnectId, signal, 'ble');
+      await this._ensureSession(knownBleConnectId, signal, 'ble', trezorExpectedDeviceId);
       const actualDeviceId = this._devices.get(knownBleConnectId)?.deviceId;
       if (actualDeviceId === expectedDeviceId) return { connectId: knownBleConnectId };
       if (probeOpensSession) await this._disconnectSession(knownBleConnectId);
@@ -2364,7 +2708,7 @@ export class TrezorAdapter implements IHardwareWallet {
       });
     }
 
-    if (context?.supportedTransports && !context.supportedTransports.includes('ble')) {
+    if (!allowedTransports.includes('ble')) {
       throw createHwkError({
         code: HardwareErrorCode.DeviceNotFound,
         message: 'This Trezor model has no Bluetooth transport; connect it over USB',
@@ -2376,36 +2720,43 @@ export class TrezorAdapter implements IHardwareWallet {
         message: 'No known Trezor connection is available',
       });
     }
-    return this._selectBleDeviceForBinding(expectedDeviceId, signal, context, 'missing-binding');
+    return this._selectBleDeviceForBinding(
+      expectedDeviceId,
+      signal,
+      context,
+      'missing-binding',
+      trezorExpectedDeviceId
+    );
   }
 
   private async _selectBleDeviceForBinding(
     expectedDeviceId: string,
     signal: AbortSignal,
     context: IHardwareConnectionContext | undefined,
-    reason: 'missing-binding' | 'manual-rebind'
+    reason: 'missing-binding' | 'manual-rebind',
+    trezorExpectedDeviceId?: string
   ): Promise<{ connectId: string; selectionRequestId?: string }> {
     const availableTransports = this._allowedTransports(context);
     const allowUsbFallback = reason !== 'manual-rebind' && availableTransports.includes('usb');
-    const knownUsbIds = context?.knownConnections
-      ? context.knownConnections.flatMap(connection =>
-          connection.transport === 'usb' ? [connection.connectId] : []
-        )
-      : [this._knownDeviceConnections.get(expectedDeviceId)?.usbConnectId];
-    if (availableTransports.includes('ble')) {
+    const knownUsbIds = this._knownUsbIds(expectedDeviceId, context);
+    if (reason === 'manual-rebind' || availableTransports.includes('ble')) {
       await TrezorAdapter._abortable(
         signal,
         this._ensureDevicePermission(undefined, expectedDeviceId, 'ble')
       );
     }
-    const bleCandidates = (
-      await TrezorAdapter._abortable(
-        signal,
-        this._searchDevices({ transportType: 'ble', waitForAllTransports: true }, signal)
-      )
-    ).filter(device => device.connectionType === 'ble');
+    if (!this._isTransportAllowed('ble')) {
+      throw createHwkError({
+        code: HardwareErrorCode.TransportNotAvailable,
+        message: 'Trezor Bluetooth transport is not available',
+      });
+    }
+    const bleCandidates = await TrezorAdapter._abortable(
+      signal,
+      this._searchDevices({ transportType: 'ble', waitForAllTransports: true }, signal)
+    );
     if (signal.aborted) throw signal.reason;
-    const rejectedConnectIds = new Set<string>();
+    const rejectedConnectIds = new Map<string, number | undefined>();
     const bindingSessionId = this._uiRegistry.createRequestId();
     let rejectedConnectId: string | undefined;
     while (
@@ -2419,11 +2770,15 @@ export class TrezorAdapter implements IHardwareWallet {
         allowUsbFallback,
         scan: async () => {
           if (allowUsbFallback) {
-            const usbCandidates = (
-              await this._searchDevices({ transportType: 'usb' }, signal)
-            ).filter(
-              device => device.connectionType === 'usb' && !rejectedConnectIds.has(device.connectId)
-            );
+            const scanned = await this._searchDevices({ transportType: 'usb' }, signal);
+            const usbCandidates = scanned.filter(device => {
+              if (!rejectedConnectIds.has(device.connectId)) return true;
+              // A locator can be reused. Only a proven attachment change permits
+              // a new identity check, never a fresh descriptor object alone.
+              const previous = rejectedConnectIds.get(device.connectId);
+              const current = this._usbAttachments.get(device);
+              return previous !== undefined && current !== undefined && current !== previous;
+            });
             const candidate =
               usbCandidates.find(device => knownUsbIds.includes(device.connectId)) ??
               usbCandidates[0];
@@ -2431,9 +2786,7 @@ export class TrezorAdapter implements IHardwareWallet {
           }
           return (
             await this._searchDevices({ transportType: 'ble', waitForAllTransports: true }, signal)
-          ).filter(
-            device => device.connectionType === 'ble' && !rejectedConnectIds.has(device.connectId)
-          );
+          ).filter(device => !rejectedConnectIds.has(device.connectId));
         },
         request: {
           devices: bleCandidates.filter(device => !rejectedConnectIds.has(device.connectId)),
@@ -2449,21 +2802,33 @@ export class TrezorAdapter implements IHardwareWallet {
         },
       });
       let probeOpensSession = false;
+      let matchesExpectedDevice = false;
       try {
         if (reason === 'manual-rebind') {
           this._operations.endByConnectionKey(selected.connectId, 'explicit');
           await this._releaseProvisionalConnection(selected.connectId, signal);
         }
         probeOpensSession = !this._hasSessionOrConnect(selected.connectId);
-        await this._ensureSession(selected.connectId, signal, selected.connectionType);
+        await this._ensureSession(
+          selected.connectId,
+          signal,
+          selected.connectionType,
+          trezorExpectedDeviceId
+        );
+        matchesExpectedDevice =
+          this._devices.get(selected.connectId)?.deviceId === expectedDeviceId;
       } catch (error) {
-        this._emitBindingStatus(requestId, signal.aborted ? 'cancelled' : 'failed');
-        throw error;
+        if (signal.aborted || !trezorExpectedDeviceId || !isTrezorDeviceIdentityMismatch(error)) {
+          this._emitBindingStatus(requestId, signal.aborted ? 'cancelled' : 'failed');
+          throw error;
+        }
       }
-      if (this._devices.get(selected.connectId)?.deviceId !== expectedDeviceId) {
-        if (probeOpensSession) await this._disconnectSession(selected.connectId);
+      if (!matchesExpectedDevice) {
+        const sessionId = this._sessions.get(selected.connectId);
+        if (probeOpensSession && sessionId)
+          await this._disconnectSession(selected.connectId, sessionId);
         rejectedConnectId = selected.connectId;
-        rejectedConnectIds.add(selected.connectId);
+        rejectedConnectIds.set(selected.connectId, this._usbAttachments.get(selected));
         continue;
       }
       if (selected.connectionType === 'usb') {
@@ -2623,6 +2988,15 @@ export class TrezorAdapter implements IHardwareWallet {
     }
   }
 
+  private static _isBleLinkFailure(error: unknown): boolean {
+    const { code, origin } = error as Partial<HwkError>;
+    return (
+      code === HardwareErrorCode.DeviceDisconnected ||
+      code === HardwareErrorCode.TransportError ||
+      (code === HardwareErrorCode.OperationTimeout && origin === 'transport')
+    );
+  }
+
   private async _reuseVerifiedPassphraseSession(
     connectId: string,
     sessionId: string,
@@ -2635,6 +3009,7 @@ export class TrezorAdapter implements IHardwareWallet {
       return false;
     }
 
+    const device = this._devices.get(connectId);
     try {
       if (cached.protocol === 'thp') {
         if (!cached.thpSessionId) return false;
@@ -2657,8 +3032,17 @@ export class TrezorAdapter implements IHardwareWallet {
       }
       return true;
     } catch (error) {
+      const code = TrezorAdapter._errorCode(error);
+      const mapped = isHardwareErrorCode(code) ? code : TrezorAdapter._mapTrezorFailureCode(error);
+      if (
+        signal.aborted ||
+        isUserRefusal(mapped) ||
+        (error as { _tag?: unknown } | null | undefined)?._tag === UI_REQUEST_CANCELLED_TAG ||
+        (device?.connectionType === 'ble' && TrezorAdapter._isBleLinkFailure(error))
+      ) {
+        throw error;
+      }
       this._forgetVerifiedPassphraseSession(connectId, passphraseState);
-      if (signal.aborted) throw error;
       return false;
     }
   }
@@ -2778,8 +3162,7 @@ export class TrezorAdapter implements IHardwareWallet {
 
   private _onDeviceDisconnect = (data: { connectId: string }): void => {
     this._operations.endByConnectionKey(data.connectId, 'disconnect');
-    this._sessions.delete(data.connectId);
-    this._verifiedPassphraseSessionsByConnectId.delete(data.connectId);
+    this._forgetSession(data.connectId);
     this._devices.delete(data.connectId);
     this._emitter.emit(DEVICE.DISCONNECT, {
       type: DEVICE.DISCONNECT,
@@ -2893,7 +3276,7 @@ export class TrezorAdapter implements IHardwareWallet {
   }
 
   private _errorToFailure(error: unknown) {
-    const typed = error as {
+    const typed = (error ?? {}) as {
       code?: unknown;
       message?: string;
       recovery?: unknown;

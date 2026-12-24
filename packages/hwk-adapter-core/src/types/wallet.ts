@@ -119,11 +119,15 @@ export type DeviceAuthenticityResult = {
 
 /** Persisted connection hints, never proof of device or wallet identity. */
 export type KnownDeviceConnection =
-  | { transport: 'usb' | 'ble'; connectId: string }
+  | { transport: HardwareConnectionTransport; connectId: string }
   | { transport: 'qr' };
 
 /** Opaque host lookup identifiers. Never forward these to firmware or logs. */
 export type HardwareCallExtra = Readonly<Record<string, string>>;
+
+export type HardwareConnectionTransport = 'usb' | 'ble';
+
+export type HardwareTransportPolicy = (transport: HardwareConnectionTransport) => boolean;
 
 export interface IHardwareConnectionContext {
   knownConnections?: readonly KnownDeviceConnection[];
@@ -131,7 +135,7 @@ export interface IHardwareConnectionContext {
   /** False makes discovery fail instead of asking the user to select a new endpoint. */
   allowDeviceSelection?: boolean;
   /** Transports the host's model table allows; discovery never opens others. Omitted = any. */
-  supportedTransports?: readonly ('usb' | 'ble')[];
+  supportedTransports?: readonly HardwareConnectionTransport[];
 }
 
 export type DeviceSelectionContext =
@@ -210,6 +214,11 @@ export type IHardwareCallParams<T> = T & IHardwareCommonCallParams;
 export interface IDeviceManagerOperationContext extends IHardwareConnectionContext {
   operationId?: string;
   expectedDeviceIdentity?: WalletIdentity;
+}
+
+export interface IGetFeaturesOptions extends IDeviceManagerOperationContext {
+  /** Read fresh features from Trezor, reusing the initialization response for a new session. */
+  refresh?: boolean;
 }
 
 export interface AllNetworkAddressParams {
@@ -525,7 +534,7 @@ export interface HardwareEventMap {
 export interface IDeviceManagerMethods {
   getFeatures?(
     connectId: string,
-    operationContext?: IDeviceManagerOperationContext
+    options?: IGetFeaturesOptions
   ): Promise<Response<Record<string, unknown>>>;
   deviceSettings?(
     connectId: string,
@@ -613,6 +622,7 @@ export interface IHardwareWallet<TConfig = unknown>
   // Transport
   getAvailableTransports(): TransportType[];
   switchTransport(type: TransportType): Promise<void>;
+  disconnectTransport?(transport: HardwareConnectionTransport): Promise<void>;
 
   // Device
   searchDevices(options?: SearchDevicesOptions): Promise<DeviceInfo[]>;

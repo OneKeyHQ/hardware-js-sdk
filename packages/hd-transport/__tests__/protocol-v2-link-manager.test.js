@@ -560,4 +560,180 @@ describe('ProtocolV2LinkManager', () => {
     expect(adapter.writeFrame).toHaveBeenCalledTimes(1);
     expect(adapter.readFrame).not.toHaveBeenCalled();
   });
+
+  test('unifies queue, generation, link, and sequence cursor across mixed-case BLE UUIDs when explicit BLE normalizeKey is configured', async () => {
+    const upperUuid = 'BF0BB072-1234-5678-9ABC-DEF01234C554';
+    const lowerUuid = 'bf0bb072-1234-5678-9abc-def01234c554';
+    const sentSeqs = [];
+    const onLinkInvalidated = jest.fn();
+    let releaseFirstRead;
+    let markFirstReadStarted;
+    const firstReadStarted = new Promise(resolve => {
+      markFirstReadStarted = resolve;
+    });
+    const firstReadBlocked = new Promise(resolve => {
+      releaseFirstRead = resolve;
+    });
+    const success = ProtocolV2.encodeFrame(
+      schemas,
+      'Success',
+      { message: 'ok' },
+      { router: 1, packetSrc: 0, seq: 1 }
+    );
+    const adapters = [];
+    let readCount = 0;
+    const createAdapter = jest.fn(() => {
+      let requestSeq = 0;
+      const adapter = {
+        router: 1,
+        generation: adapters.length + 1,
+        prepareCall: jest.fn(),
+        writeFrame: jest.fn(frame => {
+          [, , , , , , requestSeq] = frame;
+          sentSeqs.push(requestSeq);
+          return Promise.resolve();
+        }),
+        readFrame: jest.fn(async () => {
+          readCount += 1;
+          if (readCount === 1) {
+            markFirstReadStarted();
+            await firstReadBlocked;
+          }
+          return rewriteSeq(success, requestSeq);
+        }),
+        reset: jest.fn(() => Promise.resolve()),
+      };
+      adapters.push(adapter);
+      return adapter;
+    });
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'recoverable',
+      normalizeKey: key => (typeof key === 'string' ? key.trim().toLowerCase() : key),
+      onLinkInvalidated,
+    });
+
+    const first = manager.call(upperUuid, createAdapter, 'Ping', { message: '1' });
+    await firstReadStarted;
+    const second = manager.call(lowerUuid, createAdapter, 'Ping', { message: '2' });
+
+    // Second call under lowercase spelling must wait behind the first call on the shared queue.
+    expect(sentSeqs).toEqual([1]);
+
+    releaseFirstRead();
+    await Promise.all([first, second]);
+
+    expect(createAdapter).toHaveBeenCalledTimes(1);
+    expect(sentSeqs).toEqual([1, 2]);
+
+    // Invalidation under lowercase spelling resets the uppercase link and passes original wire key.
+    await manager.invalidateLink(lowerUuid, 'reconnect');
+    expect(adapters[0].reset).toHaveBeenCalledWith('reconnect');
+    expect(onLinkInvalidated).toHaveBeenCalledWith(upperUuid, 'reconnect');
+
+    // Rebuilding under uppercase spelling retains the shared V2 sequence cursor.
+    await manager.call(upperUuid, createAdapter, 'Ping', { message: '3' });
+    expect(createAdapter).toHaveBeenCalledTimes(2);
+    expect(sentSeqs).toEqual([1, 2, 3]);
+  });
+
+  test('unifies generation invalidation across mixed-case Android BLE MACs when explicit BLE normalizeKey is configured', async () => {
+    const upperMac = 'AA:BB:CC:DD:EE:FF';
+    const lowerMac = 'aa:bb:cc:dd:ee:ff';
+    let releaseWrite;
+    let markWriteStarted;
+    const writeStarted = new Promise(resolve => {
+      markWriteStarted = resolve;
+    });
+    const writeBlocked = new Promise(resolve => {
+      releaseWrite = resolve;
+    });
+    const success = ProtocolV2.encodeFrame(
+      schemas,
+      'Success',
+      { message: 'ok' },
+      { router: 1, packetSrc: 0, seq: 1 }
+    );
+    const adapter = {
+      router: 1,
+      generation: 1,
+      prepareCall: jest.fn(),
+      writeFrame: jest.fn(async () => {
+        markWriteStarted();
+        await writeBlocked;
+      }),
+      readFrame: jest.fn(() => Promise.resolve(success)),
+      reset: jest.fn(),
+    };
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'recoverable',
+      normalizeKey: key => (typeof key === 'string' ? key.trim().toLowerCase() : key),
+    });
+
+    const active = manager.call(upperMac, () => adapter, 'Ping', { message: 'active' });
+    await writeStarted;
+    const queued = manager.call(lowerMac, () => adapter, 'Ping', { message: 'queued' });
+    await manager.invalidateLink(lowerMac, 'mac link reset');
+    releaseWrite();
+
+    await expect(active).rejects.toThrow('mac link reset');
+    await expect(queued).rejects.toThrow('mac link reset');
+  });
+
+  test('defaults to exact key isolation for opaque hex lowlevel/webble IDs, WebBLE Base64 IDs, and USB paths', async () => {
+    const sentByDevice = {
+      hexUpper: [],
+      hexLower: [],
+      webbleA: [],
+      webbleB: [],
+      usbUpper: [],
+      usbLower: [],
+    };
+    const factoryHexUpper = createAdapterFactory(sentByDevice.hexUpper);
+    const factoryHexLower = createAdapterFactory(sentByDevice.hexLower);
+    const factoryWebbleA = createAdapterFactory(sentByDevice.webbleA);
+    const factoryWebbleB = createAdapterFactory(sentByDevice.webbleB);
+    const factoryUsbUpper = createAdapterFactory(sentByDevice.usbUpper);
+    const factoryUsbLower = createAdapterFactory(sentByDevice.usbLower);
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'recoverable',
+    });
+
+    await manager.call('ABCDEF0123456789', factoryHexUpper.createAdapter, 'Ping', {
+      message: 'hex-a',
+    });
+    await manager.call('abcdef0123456789', factoryHexLower.createAdapter, 'Ping', {
+      message: 'hex-b-1',
+    });
+    await manager.call('abcdef0123456789', factoryHexLower.createAdapter, 'Ping', {
+      message: 'hex-b-2',
+    });
+    await manager.call('AbCdEf0123456789+/==', factoryWebbleA.createAdapter, 'Ping', {
+      message: 'a',
+    });
+    await manager.call('abcdef0123456789+/==', factoryWebbleB.createAdapter, 'Ping', {
+      message: 'b',
+    });
+    await manager.call('usb-1209-4f4c-OneKey', factoryUsbUpper.createAdapter, 'Ping', {
+      message: 'u1',
+    });
+    await manager.call('usb-1209-4f4c-onekey', factoryUsbLower.createAdapter, 'Ping', {
+      message: 'u2',
+    });
+
+    expect(factoryHexUpper.adapters).toHaveLength(1);
+    expect(factoryHexLower.adapters).toHaveLength(1);
+    expect(sentByDevice.hexUpper).toEqual([1]);
+    expect(sentByDevice.hexLower).toEqual([1, 2]);
+    expect(factoryWebbleA.adapters).toHaveLength(1);
+    expect(factoryWebbleB.adapters).toHaveLength(1);
+    expect(sentByDevice.webbleA).toEqual([1]);
+    expect(sentByDevice.webbleB).toEqual([1]);
+    expect(factoryUsbUpper.adapters).toHaveLength(1);
+    expect(factoryUsbLower.adapters).toHaveLength(1);
+    expect(sentByDevice.usbUpper).toEqual([1]);
+    expect(sentByDevice.usbLower).toEqual([1]);
+  });
 });

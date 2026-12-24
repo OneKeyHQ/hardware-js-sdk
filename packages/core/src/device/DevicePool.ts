@@ -4,6 +4,13 @@ import EventEmitter from 'events';
 import { Device } from './Device';
 import { DEVICE } from '../events';
 import { LoggerNames, getLogger } from '../utils';
+import {
+  canonicalizeCoreBleConnectId,
+  isCaseInsensitiveBleEnv,
+  isCoreBleConnectIdFoldable,
+  matchesCoreConnectId,
+} from '../utils/bleConnectId';
+import { DataManager } from '../data-manager';
 import TransportManager from '../data-manager/TransportManager';
 
 import type { InitOptions } from './Device';
@@ -33,14 +40,49 @@ export type DeviceDescriptorDiff = {
   descriptors: DeviceDescriptor[];
 };
 
+const canonicalizeDescriptor = (descriptor: DeviceDescriptor): DeviceDescriptor => {
+  const matchOptions = descriptor.commType ? { commType: descriptor.commType } : undefined;
+  const canonicalId =
+    typeof descriptor.id === 'string' && descriptor.id
+      ? canonicalizeCoreBleConnectId(descriptor.id, matchOptions)
+      : descriptor.id;
+  const canonicalPath =
+    typeof descriptor.path === 'string' && descriptor.path
+      ? canonicalizeCoreBleConnectId(descriptor.path, matchOptions)
+      : descriptor.path;
+  if (canonicalId === descriptor.id && canonicalPath === descriptor.path) {
+    return descriptor;
+  }
+  return {
+    ...descriptor,
+    id: canonicalId,
+    path: canonicalPath,
+  };
+};
+
+const isSameDescriptorPath = (left: DeviceDescriptor, right: DeviceDescriptor) => {
+  if (left.commType && right.commType && left.commType !== right.commType) {
+    return false;
+  }
+  if (left.path === right.path) return true;
+  if (!left.path || !right.path) return false;
+  return matchesCoreConnectId(left.path, right.path, {
+    commType: left.commType ?? right.commType,
+  });
+};
+
 const getDiff = (
   current: DeviceDescriptor[],
   descriptors: DeviceDescriptor[]
 ): DeviceDescriptorDiff => {
-  const connected = descriptors.filter(d => current.find(x => x.path === d.path) === undefined);
-  const disconnected = current.filter(d => descriptors.find(x => x.path === d.path) === undefined);
+  const connected = descriptors.filter(
+    d => current.find(x => isSameDescriptorPath(x, d)) === undefined
+  );
+  const disconnected = current.filter(
+    d => descriptors.find(x => isSameDescriptorPath(x, d)) === undefined
+  );
   const changedSessions = descriptors.filter(d => {
-    const currentDescriptor = current.find(x => x.path === d.path);
+    const currentDescriptor = current.find(x => isSameDescriptorPath(x, d));
     if (currentDescriptor) {
       return currentDescriptor.session !== d.session;
     }
@@ -50,7 +92,7 @@ const getDiff = (
   const released = changedSessions.filter(d => typeof d.session !== 'string');
 
   const changedDebugSessions = descriptors.filter(d => {
-    const currentDescriptor = current.find(x => x.path === d.path);
+    const currentDescriptor = current.find(x => isSameDescriptorPath(x, d));
     if (currentDescriptor) {
       return currentDescriptor.debugSession !== d.debugSession;
     }
@@ -96,6 +138,62 @@ export class DevicePool extends EventEmitter {
     this.connector = connector;
   }
 
+  static getCachedDevice(connectId?: string, commType?: string): Device | undefined {
+    if (!connectId) return undefined;
+    const exactCandidate = this.devicesCache[connectId];
+    if (
+      exactCandidate &&
+      (!commType ||
+        !exactCandidate.originalDescriptor?.commType ||
+        exactCandidate.originalDescriptor.commType === commType)
+    ) {
+      return exactCandidate;
+    }
+    const entries = Object.entries(this.devicesCache);
+    // Prefer exact match (including namespaced entries) before eligible folded matches.
+    const exactNamespaced = entries.find(([, device]) => {
+      const candidateCommType = device?.originalDescriptor?.commType;
+      if (commType && candidateCommType && candidateCommType !== commType) {
+        return false;
+      }
+      const candidateId =
+        device?.getConnectId?.() ||
+        device?.originalDescriptor?.path ||
+        device?.originalDescriptor?.id;
+      return candidateId === connectId;
+    });
+    if (exactNamespaced) {
+      return exactNamespaced[1];
+    }
+    // Folded lookup is allowed only when the caller established an explicit commType
+    // or the active environment itself has case-insensitive BLE locators (RN / Noble).
+    const canFoldLookup =
+      commType !== undefined || isCaseInsensitiveBleEnv(DataManager.getSettings?.('env'));
+    if (!canFoldLookup) {
+      return undefined;
+    }
+    const matchedEntry = entries.find(([cacheKey, device]) => {
+      const candidateCommType = device?.originalDescriptor?.commType;
+      if (commType && candidateCommType && candidateCommType !== commType) {
+        return false;
+      }
+      const keyToMatch =
+        device?.getConnectId?.() ||
+        device?.originalDescriptor?.path ||
+        device?.originalDescriptor?.id ||
+        cacheKey;
+      return (
+        matchesCoreConnectId(cacheKey, connectId, {
+          commType: commType ?? candidateCommType,
+        }) ||
+        matchesCoreConnectId(keyToMatch, connectId, {
+          commType: commType ?? candidateCommType,
+        })
+      );
+    });
+    return matchedEntry?.[1];
+  }
+
   static async getDevices(
     descriptorList: DeviceDescriptor[],
     connectId?: string,
@@ -106,14 +204,28 @@ export class DevicePool extends EventEmitter {
     const devices: Record<string, Device> = {};
     const deviceList = [];
 
+    // Prefer exact descriptor match before eligible folded BLE matches.
+    const matchedDescriptor = connectId
+      ? descriptorList.find(descriptor => descriptor.path === connectId) ??
+        descriptorList.find(descriptor =>
+          matchesCoreConnectId(descriptor.path, connectId, { commType: descriptor.commType })
+        )
+      : undefined;
+
     // If there is a connectId
     // it means that you only want to get data from cache
     if (connectId) {
-      const device = this.devicesCache[connectId];
+      const device = this.getCachedDevice(connectId, matchedDescriptor?.commType);
       if (device) {
         const cachedPath = device.originalDescriptor.path;
         const exist = canPathIdentifyDevice(cachedPath)
-          ? descriptorList.find(d => d.path === cachedPath)
+          ? descriptorList.find(
+              d =>
+                d.path === cachedPath &&
+                (!d.commType ||
+                  !device.originalDescriptor.commType ||
+                  d.commType === device.originalDescriptor.commType)
+            ) ?? descriptorList.find(d => isSameDescriptorPath(d, device.originalDescriptor))
           : undefined;
         if (
           exist &&
@@ -121,33 +233,64 @@ export class DevicePool extends EventEmitter {
           !(device.needReloadDevice && device.isUnacquired())
         ) {
           // Log.debug('find existed Device: ', connectId);
-          device.updateDescriptor(exist, true);
+          device.updateDescriptor(canonicalizeDescriptor(exist), true);
           await this._refreshRuntimeState(device, initOptions);
           devices[connectId] = device;
           deviceList.push(device);
-          await this._checkDevicePool(initOptions, connectId);
+          await this._checkDevicePool(initOptions, connectId, exist);
           return { devices, deviceList };
         }
         Log.debug('found device in cache, but path is different: ', connectId);
       }
     }
 
-    const matchedDescriptor = connectId
-      ? descriptorList.find(descriptor => descriptor.path === connectId)
-      : undefined;
     const descriptorsToInitialize = matchedDescriptor ? [matchedDescriptor] : descriptorList;
 
-    for await (const descriptor of descriptorsToInitialize) {
+    for await (const rawDescriptor of descriptorsToInitialize) {
+      const descriptor = canonicalizeDescriptor(rawDescriptor);
       const device = await this._createDevice(descriptor, initOptions);
 
-      const connectId = device.getConnectId();
-      if (connectId) {
-        if (this.devicesCache[connectId]) {
-          const cache = this.devicesCache[connectId];
-          cache.updateDescriptor(descriptor, true);
+      const deviceConnectId = device.getConnectId();
+      if (deviceConnectId) {
+        const existingCache = this.getCachedDevice(deviceConnectId, descriptor.commType);
+        if (existingCache && existingCache !== device) {
+          existingCache.updateDescriptor(descriptor, true);
         }
-        this.devicesCache[connectId] = device;
-        devices[connectId] = device;
+        for (const existingKey of Object.keys(this.devicesCache)) {
+          const existingDevice = this.devicesCache[existingKey];
+          const existingCommType = existingDevice?.originalDescriptor?.commType;
+          const isCompatibleCommType =
+            !existingCommType || !descriptor.commType || existingCommType === descriptor.commType;
+          const existingId =
+            existingDevice?.getConnectId?.() ||
+            existingDevice?.originalDescriptor?.path ||
+            existingDevice?.originalDescriptor?.id ||
+            existingKey;
+          if (
+            isCompatibleCommType &&
+            existingKey !== deviceConnectId &&
+            (matchesCoreConnectId(existingKey, deviceConnectId, {
+              commType: descriptor.commType ?? existingCommType,
+            }) ||
+              matchesCoreConnectId(existingId, deviceConnectId, {
+                commType: descriptor.commType ?? existingCommType,
+              }))
+          ) {
+            delete this.devicesCache[existingKey];
+          }
+        }
+        const occupant = this.devicesCache[deviceConnectId];
+        const occupantCommType = occupant?.originalDescriptor?.commType;
+        const hasIncompatibleOccupant =
+          !!occupant &&
+          !!occupantCommType &&
+          !!descriptor.commType &&
+          occupantCommType !== descriptor.commType;
+        const storageKey = hasIncompatibleOccupant
+          ? `${descriptor.commType}\0${deviceConnectId}`
+          : deviceConnectId;
+        this.devicesCache[storageKey] = device;
+        devices[deviceConnectId] = device;
       }
 
       deviceList.push(device);
@@ -155,23 +298,61 @@ export class DevicePool extends EventEmitter {
     // Log.debug('get devices result : ', devices, deviceList);
     // console.log('device poll -> connected: ', this.connectedPool);
     // console.log('device poll -> disconnected: ', this.disconnectPool);
-    await this._checkDevicePool(initOptions, matchedDescriptor ? connectId : undefined);
+    await this._checkDevicePool(
+      initOptions,
+      matchedDescriptor ? connectId : undefined,
+      matchedDescriptor
+    );
     return { devices, deviceList };
   }
 
   static clearDeviceCache(connectId?: string) {
     // Log.debug('clear device pool cache: connectId', connectId);
     // Log.debug('clear device pool cache: ', this.devicesCache);
-    if (connectId) {
+    if (!connectId) return;
+    const exactDevice = this.devicesCache[connectId];
+    const exactCommType = exactDevice?.originalDescriptor?.commType;
+    if (exactDevice) {
       delete this.devicesCache[connectId];
+      // An exact non-foldable (opaque/WebBLE/USB) entry must not sweep folded BLE aliases.
+      if (exactCommType && !isCoreBleConnectIdFoldable(connectId, { commType: exactCommType })) {
+        return;
+      }
+    }
+    if (!exactCommType && !isCaseInsensitiveBleEnv(DataManager.getSettings?.('env'))) {
+      return;
+    }
+    for (const cacheKey of Object.keys(this.devicesCache)) {
+      const device = this.devicesCache[cacheKey];
+      const candidateCommType = device?.originalDescriptor?.commType;
+      const isCompatibleCommType =
+        !exactCommType || !candidateCommType || candidateCommType === exactCommType;
+      if (isCompatibleCommType) {
+        const candidateId =
+          device?.getConnectId?.() ||
+          device?.originalDescriptor?.path ||
+          device?.originalDescriptor?.id ||
+          cacheKey;
+        if (
+          matchesCoreConnectId(cacheKey, connectId, {
+            commType: exactCommType ?? candidateCommType,
+          }) ||
+          matchesCoreConnectId(candidateId, connectId, {
+            commType: exactCommType ?? candidateCommType,
+          })
+        ) {
+          delete this.devicesCache[cacheKey];
+        }
+      }
     }
   }
 
   static async _createDevice(
-    descriptor: DeviceDescriptor,
+    rawDescriptor: DeviceDescriptor,
     initOptions?: InitOptions
   ): Promise<Device> {
-    const cachedDevice = this.getDeviceByPath(descriptor.path);
+    const descriptor = canonicalizeDescriptor(rawDescriptor);
+    const cachedDevice = this.getDeviceByPath(descriptor.path, descriptor.commType);
     const forceProtocolDetection = initOptions?.forceProtocolDetection === true;
     const isNewDevice = !cachedDevice;
     const device = cachedDevice ?? Device.fromDescriptor(descriptor);
@@ -267,15 +448,39 @@ export class DevicePool extends EventEmitter {
     }
   }
 
-  static async _checkDevicePool(initOptions?: InitOptions, connectId?: string) {
-    await this._sendConnectMessage(initOptions, connectId);
+  static async _checkDevicePool(
+    initOptions?: InitOptions,
+    connectId?: string,
+    targetDescriptor?: DeviceDescriptor
+  ) {
+    await this._sendConnectMessage(initOptions, connectId, targetDescriptor);
     this._sendDisconnectMessage();
   }
 
-  static async _sendConnectMessage(initOptions?: InitOptions, connectId?: string) {
+  static async _sendConnectMessage(
+    initOptions?: InitOptions,
+    connectId?: string,
+    targetDescriptor?: DeviceDescriptor
+  ) {
+    const hasExactPathMatch =
+      !targetDescriptor &&
+      !!connectId &&
+      this.connectedPool.some(descriptor => descriptor.path === connectId);
     for (let i = this.connectedPool.length - 1; i >= 0; i--) {
       const descriptor = this.connectedPool[i];
-      if (!connectId || descriptor.path === connectId) {
+      let shouldEmit = !connectId;
+      if (connectId) {
+        if (targetDescriptor) {
+          shouldEmit = isSameDescriptorPath(descriptor, targetDescriptor);
+        } else if (hasExactPathMatch) {
+          shouldEmit = descriptor.path === connectId;
+        } else {
+          shouldEmit = matchesCoreConnectId(descriptor.path, connectId, {
+            commType: descriptor.commType,
+          });
+        }
+      }
+      if (shouldEmit) {
         const device = await this._createDevice(descriptor, initOptions);
         Log.debug('emit DEVICE.CONNECT: ', device?.features);
         this.emitter.emit(DEVICE.CONNECT, device);
@@ -287,7 +492,9 @@ export class DevicePool extends EventEmitter {
   static _sendDisconnectMessage() {
     for (let i = this.disconnectPool.length - 1; i >= 0; i--) {
       const descriptor = this.disconnectPool[i];
-      const device = descriptor?.path ? this.getDeviceByPath(descriptor.path) : null;
+      const device = descriptor?.path
+        ? this.getDeviceByPath(descriptor.path, descriptor.commType)
+        : null;
       if (device) {
         device.markTransportDisconnected();
         this.emitter.emit(DEVICE.DISCONNECT, device);
@@ -311,7 +518,7 @@ export class DevicePool extends EventEmitter {
     }
 
     diff.connected.forEach(d => {
-      const device = this.getDeviceByPath(d.path);
+      const device = this.getDeviceByPath(d.path, d.commType);
       if (!device) {
         this._addConnectedDeviceToPool(d);
         return;
@@ -321,8 +528,8 @@ export class DevicePool extends EventEmitter {
     });
 
     diff.disconnected.forEach(d => {
-      this._removeDeviceFromConnectedPool(d.path);
-      const device = this.getDeviceByPath(d.path);
+      this._removeDeviceFromConnectedPool(d.path, d.commType);
+      const device = this.getDeviceByPath(d.path, d.commType);
       if (!device) {
         this._addDisconnectedDeviceToPool(d);
         return;
@@ -334,15 +541,37 @@ export class DevicePool extends EventEmitter {
     });
   }
 
-  static getDeviceByPath(path: string) {
+  static getDeviceByPath(path: string, commType?: string) {
     // A path that cannot identify a device would match an arbitrary cache entry,
     // so report a miss and let the caller read the device instead.
     if (!canPathIdentifyDevice(path)) return undefined;
-    return Object.values(this.devicesCache).find(d => d.originalDescriptor.path === path);
+    const cachedDevices = Object.values(this.devicesCache);
+    const exactMatch = cachedDevices.find(d => {
+      const cachedCommType = d.originalDescriptor.commType;
+      if (commType && cachedCommType && cachedCommType !== commType) {
+        return false;
+      }
+      return d.originalDescriptor.path === path;
+    });
+    if (exactMatch) return exactMatch;
+    if (commType === undefined && !isCaseInsensitiveBleEnv(DataManager.getSettings?.('env'))) {
+      return undefined;
+    }
+    return cachedDevices.find(d => {
+      const cachedCommType = d.originalDescriptor.commType;
+      if (commType && cachedCommType && cachedCommType !== commType) {
+        return false;
+      }
+      return matchesCoreConnectId(d.originalDescriptor.path, path, {
+        commType: commType ?? cachedCommType,
+      });
+    });
   }
 
   static _addConnectedDeviceToPool(descriptor: DeviceDescriptor) {
-    const existDescriptorIndex = this.connectedPool.findIndex(d => d.path === descriptor.path);
+    const existDescriptorIndex = this.connectedPool.findIndex(d =>
+      isSameDescriptorPath(d, descriptor)
+    );
     if (existDescriptorIndex > -1) {
       this.connectedPool.splice(existDescriptorIndex, 1, descriptor);
       return;
@@ -351,15 +580,32 @@ export class DevicePool extends EventEmitter {
     this.connectedPool.push(descriptor);
   }
 
-  static _removeDeviceFromConnectedPool(path: string) {
-    const index = this.connectedPool.findIndex(d => d.path === path);
+  static _removeDeviceFromConnectedPool(path: string, commType?: string) {
+    const exactIndex = this.connectedPool.findIndex(d => {
+      if (commType && d.commType && d.commType !== commType) {
+        return false;
+      }
+      return d.path === path;
+    });
+    if (exactIndex > -1) {
+      this.connectedPool.splice(exactIndex, 1);
+      return;
+    }
+    const index = this.connectedPool.findIndex(d => {
+      if (commType && d.commType && d.commType !== commType) {
+        return false;
+      }
+      return matchesCoreConnectId(d.path, path, { commType: commType ?? d.commType });
+    });
     if (index > -1) {
       this.connectedPool.splice(index, 1);
     }
   }
 
   static _addDisconnectedDeviceToPool(descriptor: DeviceDescriptor) {
-    const existDescriptorIndex = this.disconnectPool.findIndex(d => d.path === descriptor.path);
+    const existDescriptorIndex = this.disconnectPool.findIndex(d =>
+      isSameDescriptorPath(d, descriptor)
+    );
     if (existDescriptorIndex > -1) {
       this.disconnectPool.splice(existDescriptorIndex, 1, descriptor);
       return;

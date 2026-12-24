@@ -29,6 +29,7 @@ import {
   createDeferred,
   isLegacyProtocolV1BleName,
   isOnekeyBluetoothDevice,
+  normalizeBleConnectId,
   parseOnekeyBleColorCode,
 } from '@onekeyfe/hd-shared';
 
@@ -81,6 +82,8 @@ const transport: typeof transportModule =
 const { check, ProtocolV1, parseTransportConfigure } = transport;
 
 const Log = bleLogger;
+
+const canonicalizeRnBleId = (id: string): string => normalizeBleConnectId(id, 'upper');
 
 const transportCache: Record<string, BleTransport> = {};
 // ble-plx shares one manager across transport instances in this JS runtime.
@@ -454,18 +457,18 @@ function getManufacturerDataLength(device?: Device | null) {
 function rememberBleColorCode(device?: Device | null) {
   if (!device?.id || !device.manufacturerData) return;
   const colorCode = parseOnekeyBleColorCode(Buffer.from(device.manufacturerData, 'base64'));
-  const key = device.id.toLowerCase();
+  const key = canonicalizeRnBleId(device.id).toLowerCase();
   if (colorCode && bleColorCodesById.get(key) !== colorCode) {
     bleColorCodesById.set(key, colorCode);
     Log?.debug('[ReactNativeBleTransport] BLE color code', {
-      deviceId: device.id,
+      deviceId: canonicalizeRnBleId(device.id),
       bleColorCode: colorCode,
     });
   }
 }
 
 function withBleColorCode(device: IOneKeyDevice): IOneKeyDevice {
-  const bleColorCode = bleColorCodesById.get(device.id.toLowerCase());
+  const bleColorCode = bleColorCodesById.get(canonicalizeRnBleId(device.id).toLowerCase());
   return bleColorCode ? ({ ...device, bleColorCode } as IOneKeyDevice) : device;
 }
 
@@ -824,7 +827,9 @@ export default class ReactNativeBleTransport {
       };
     },
     classifyError: () => 'link-fatal',
-    onLinkInvalidated: async (uuid, reason) => {
+    normalizeKey: uuid => normalizeBleConnectId(uuid, 'lower'),
+    onLinkInvalidated: async (rawUuid, reason) => {
+      const uuid = canonicalizeRnBleId(rawUuid);
       this.protocolV2Assemblers.get(uuid)?.reset();
       this.rejectProtocolV2Frames(uuid, new Error(reason));
       Log?.debug('[ReactNativeBleTransport] Protocol V2 link invalidated:', uuid, reason);
@@ -1016,7 +1021,15 @@ export default class ReactNativeBleTransport {
     };
   }
 
-  attachDisconnectSubscription(transport: BleTransport, device: Device, uuid: string) {
+  private isCurrentRunPromiseDevice(uuid: string): boolean {
+    return (
+      this.runPromiseDeviceId !== null &&
+      canonicalizeRnBleId(this.runPromiseDeviceId) === canonicalizeRnBleId(uuid)
+    );
+  }
+
+  attachDisconnectSubscription(transport: BleTransport, device: Device, rawUuid: string) {
+    const uuid = canonicalizeRnBleId(rawUuid);
     transport.disconnectSubscription?.remove();
     const { monitorToken } = transport;
     transport.disconnectSubscription = device.onDisconnected(() => {
@@ -1036,7 +1049,7 @@ export default class ReactNativeBleTransport {
       try {
         Log?.debug('device disconnect: ', device?.id);
         this.emitDeviceDisconnect(uuid, device?.name, monitorToken);
-        if (this.runPromise && this.runPromiseDeviceId === uuid) {
+        if (this.runPromise && this.isCurrentRunPromiseDevice(uuid)) {
           const error = ERRORS.TypedError(HardwareErrorCode.BleConnectedError);
           this.runPromise.reject(error);
         }
@@ -1064,7 +1077,8 @@ export default class ReactNativeBleTransport {
     });
   }
 
-  async reconnectFirmwareUploadTransport(uuid: string, transport: BleTransport) {
+  async reconnectFirmwareUploadTransport(rawUuid: string, transport: BleTransport) {
+    const uuid = canonicalizeRnBleId(rawUuid);
     this.firmwareUploadWriteRecoveryIds.add(uuid);
     try {
       transport.disconnectSubscription?.remove();
@@ -1254,25 +1268,29 @@ export default class ReactNativeBleTransport {
       );
 
       const addDevice = (device: Device) => {
+        const canonicalId = canonicalizeRnBleId(device.id);
+        const canonicalDevice =
+          canonicalId === device.id ? device : ({ ...device, id: canonicalId } as Device);
         // A sighting is presence evidence even when the same device was already
         // listed by an earlier round; the connect that follows may spend it.
-        if (Platform.OS === 'ios') this.iosLastAdvertisedAt.set(device.id, Date.now());
-        if (!finished && deviceList.every(d => d.id !== device.id)) {
+        if (Platform.OS === 'ios') this.iosLastAdvertisedAt.set(canonicalId, Date.now());
+        if (!finished && deviceList.every(d => d.id !== canonicalId)) {
           firstDeviceMs ??= Date.now() - scanStartedAt;
-          const displayName = getDeviceDisplayName(device) ?? 'Unknown BLE Device';
+          const displayName = getDeviceDisplayName(canonicalDevice) ?? 'Unknown BLE Device';
 
           deviceList.push({
-            ...device,
+            ...canonicalDevice,
+            id: canonicalId,
             name: displayName,
             commType: 'ble',
           } as IOneKeyDevice);
           Log?.debug('[ReactNativeBleTransport] OneKey BLE device discovered', {
-            deviceId: device.id,
+            deviceId: canonicalId,
             name: displayName,
-            serviceUUIDs: device.serviceUUIDs,
+            serviceUUIDs: canonicalDevice.serviceUUIDs,
             // 5 = advertises a color slot; 4 = BLE firmware before 1.0.23.
-            manufacturerDataLength: getManufacturerDataLength(device),
-            bleColorCode: bleColorCodesById.get(device.id.toLowerCase()),
+            manufacturerDataLength: getManufacturerDataLength(canonicalDevice),
+            bleColorCode: bleColorCodesById.get(canonicalId.toLowerCase()),
           });
         }
       };
@@ -1328,13 +1346,15 @@ export default class ReactNativeBleTransport {
   }
 
   async acquire(input: FirmwareInstallBleAcquireInput) {
-    const { uuid } = input;
+    const rawUuid = input.uuid;
+    const uuid = rawUuid ? canonicalizeRnBleId(rawUuid) : '';
 
     if (!uuid) {
       throw ERRORS.TypedError(HardwareErrorCode.BleRequiredUUID);
     }
 
-    return this.runLifecycleOperation(uuid, () => this.acquireUnlocked(input));
+    const normalizedInput = uuid === rawUuid ? input : { ...input, uuid };
+    return this.runLifecycleOperation(uuid, () => this.acquireUnlocked(normalizedInput));
   }
 
   private createBondAbortController(uuid: string): AbortController {
@@ -1357,7 +1377,8 @@ export default class ReactNativeBleTransport {
     }
   }
 
-  private abortActiveBonding(uuid?: string): void {
+  private abortActiveBonding(rawUuid?: string): void {
+    const uuid = rawUuid !== undefined ? canonicalizeRnBleId(rawUuid) : undefined;
     if (uuid !== undefined) {
       this.activeBondControllers.get(uuid)?.forEach(controller => controller.abort());
       return;
@@ -1412,7 +1433,8 @@ export default class ReactNativeBleTransport {
    * - Retries exhausted: report a re-pairing error for a device this transport
    *   previously observed bonded, otherwise keep the "never paired" error.
    */
-  private async ensureAndroidBond(uuid: string, acquireSignal?: AbortSignal): Promise<void> {
+  private async ensureAndroidBond(rawUuid: string, acquireSignal?: AbortSignal): Promise<void> {
+    const uuid = canonicalizeRnBleId(rawUuid);
     const localController = acquireSignal ? undefined : this.createBondAbortController(uuid);
     const signal = acquireSignal ?? localController?.signal;
     try {
@@ -1491,13 +1513,14 @@ export default class ReactNativeBleTransport {
   private async acquireUnlocked(input: FirmwareInstallBleAcquireInput) {
     this.throwIfBondingStopped();
     const {
-      uuid,
+      uuid: rawUuid,
       forceCleanRunPromise,
       expectedProtocol,
       skipProtocolProbe,
       onlyConnectBleDevice,
       abortSignal,
     } = input;
+    const uuid = canonicalizeRnBleId(rawUuid);
     const bondController = this.createBondAbortController(uuid);
     const bondSignal = bondController.signal;
     try {
@@ -1637,7 +1660,9 @@ export default class ReactNativeBleTransport {
 
       if (!device) {
         const connectedDevice = await blePlxManager.connectedDevices(getBluetoothServiceUuids());
-        const deviceFilter = connectedDevice.filter(device => device.id === uuid);
+        const deviceFilter = connectedDevice.filter(
+          connected => canonicalizeRnBleId(connected.id) === uuid
+        );
         Log?.debug(`found connected device count: ${deviceFilter.length}`);
         [device] = deviceFilter;
       }
@@ -1905,10 +1930,11 @@ export default class ReactNativeBleTransport {
 
   _monitorCharacteristic(
     characteristic: Characteristic,
-    uuid: string,
+    rawUuid: string,
     monitorToken: number,
     notifyTransactionId: string
   ): Subscription {
+    const uuid = canonicalizeRnBleId(rawUuid);
     let bufferLength = 0;
     let buffer: any[] = [];
     const subscription = characteristic.monitor((error, c) => {
@@ -1933,7 +1959,7 @@ export default class ReactNativeBleTransport {
             this.rejectProtocolV2Frames(uuid, staleBondError);
             return;
           }
-          if (this.runPromise && this.runPromiseDeviceId === uuid) {
+          if (this.runPromise && this.isCurrentRunPromiseDevice(uuid)) {
             this.runPromise.reject(staleBondError);
           }
           return;
@@ -1958,7 +1984,7 @@ export default class ReactNativeBleTransport {
           this.rejectProtocolV2Frames(uuid, ERRORS.TypedError(errorCode));
           return;
         }
-        if (this.runPromise && this.runPromiseDeviceId === uuid) {
+        if (this.runPromise && this.isCurrentRunPromiseDevice(uuid)) {
           let ERROR:
             | typeof HardwareErrorCode.BleCharacteristicNotifyError
             | typeof HardwareErrorCode.BleTimeoutError =
@@ -2028,7 +2054,7 @@ export default class ReactNativeBleTransport {
           // );
           bufferLength = 0;
           buffer = [];
-          if (this.runPromiseDeviceId === uuid) {
+          if (this.isCurrentRunPromiseDevice(uuid)) {
             this.runPromise?.resolve(value.toString('hex'));
           }
         }
@@ -2037,7 +2063,7 @@ export default class ReactNativeBleTransport {
         const notifyError = ERRORS.TypedError(HardwareErrorCode.BleWriteCharacteristicError);
         if (this.getActiveProtocol(uuid) === 'V2') {
           this.rejectProtocolV2Frames(uuid, notifyError);
-        } else if (this.runPromiseDeviceId === uuid) {
+        } else if (this.isCurrentRunPromiseDevice(uuid)) {
           this.runPromise?.reject(notifyError);
         }
       }
@@ -2047,11 +2073,12 @@ export default class ReactNativeBleTransport {
   }
 
   async release(
-    uuid: string,
+    rawUuid: string,
     onclose = false,
     keepSession = false,
     options: { retainLink?: boolean } = {}
   ) {
+    const uuid = canonicalizeRnBleId(rawUuid);
     return this.runLifecycleOperation(uuid, () =>
       this.releaseUnlocked(uuid, onclose, keepSession, options)
     );
@@ -2085,11 +2112,12 @@ export default class ReactNativeBleTransport {
     return this.releaseNative(uuid, onclose);
   }
 
-  private async releaseNative(uuid: string, onclose = false) {
+  private async releaseNative(rawUuid: string, onclose = false) {
+    const uuid = canonicalizeRnBleId(rawUuid);
     this.cancelProtocolV2FrameWrite(uuid, new Error('React Native BLE transport released'));
     const transport = transportCache[uuid];
     const manager = this.blePlxManager;
-    if (this.runPromise && this.runPromiseDeviceId === uuid) {
+    if (this.runPromise && this.isCurrentRunPromiseDevice(uuid)) {
       const error = ERRORS.TypedError(HardwareErrorCode.BleForceCleanRunPromise);
       this.runPromise.reject(error);
       this.runPromise = null;
@@ -2162,7 +2190,8 @@ export default class ReactNativeBleTransport {
     return Promise.resolve(true);
   }
 
-  async post(session: string, name: string, data: Record<string, unknown>) {
+  async post(rawSession: string, name: string, data: Record<string, unknown>) {
+    const session = canonicalizeRnBleId(rawSession);
     if (this.getProtocolType(session) === 'V2') {
       await this.protocolV2Links.sendFlowControl(
         session,
@@ -2176,11 +2205,12 @@ export default class ReactNativeBleTransport {
   }
 
   async call(
-    uuid: string,
+    rawUuid: string,
     name: string,
     data: Record<string, unknown>,
     options?: TransportCallOptions
   ) {
+    const uuid = canonicalizeRnBleId(rawUuid);
     if (this.stopped) {
       // eslint-disable-next-line prefer-promise-reject-errors
       return Promise.reject(ERRORS.TypedError('Transport stopped.'));
@@ -2521,12 +2551,14 @@ export default class ReactNativeBleTransport {
     return this.stopPromise;
   }
 
-  async disconnect(session: string) {
+  async disconnect(rawSession: string) {
+    const session = canonicalizeRnBleId(rawSession);
     this.abortActiveBonding(session);
     return this.runLifecycleOperation(session, () => this.disconnectUnlocked(session));
   }
 
-  private async disconnectUnlocked(session: string) {
+  private async disconnectUnlocked(rawSession: string) {
+    const session = canonicalizeRnBleId(rawSession);
     // The next link starts at the stack's default priority; a cached HIGH or a pending
     // Balanced restore from this link must not carry over to it.
     this.clearAndroidPriorityResetTimer(session);
@@ -2656,7 +2688,8 @@ export default class ReactNativeBleTransport {
       });
   }
 
-  private async runLifecycleOperation<T>(uuid: string, operation: () => Promise<T>): Promise<T> {
+  private async runLifecycleOperation<T>(rawUuid: string, operation: () => Promise<T>): Promise<T> {
+    const uuid = canonicalizeRnBleId(rawUuid);
     const previousOperation = this.lifecycleOperations.get(uuid) ?? Promise.resolve();
     let completeOperation!: () => void;
     const operationGate = new Promise<void>(resolve => {
@@ -2676,11 +2709,13 @@ export default class ReactNativeBleTransport {
     }
   }
 
-  async cancel(uuid?: string) {
+  async cancel(rawUuid?: string) {
+    const uuid = rawUuid !== undefined ? canonicalizeRnBleId(rawUuid) : undefined;
     Log?.debug('transport-react-native transport cancel', uuid);
     this.abortActiveBonding(uuid);
     const pending = this.runPromise;
-    const deviceId = this.runPromiseDeviceId;
+    const rawDeviceId = this.runPromiseDeviceId;
+    const deviceId = rawDeviceId ? canonicalizeRnBleId(rawDeviceId) : null;
     if (pending && (uuid === undefined || deviceId === uuid)) {
       pending.reject(ERRORS.TypedError(HardwareErrorCode.CallQueueActionCancelled));
       if (this.runPromise === pending) {
@@ -2790,8 +2825,9 @@ export default class ReactNativeBleTransport {
    * retry that follows a timeout gets no new scan, and the device may have left by then. A
    * firmware-install reconnect keeps its short polling cadence.
    */
-  private takeIosPresentDeviceSighting(uuid: string, skipProtocolProbe?: boolean): boolean {
+  private takeIosPresentDeviceSighting(rawUuid: string, skipProtocolProbe?: boolean): boolean {
     if (Platform.OS !== 'ios') return false;
+    const uuid = canonicalizeRnBleId(rawUuid);
     const seenAt = this.iosLastAdvertisedAt.get(uuid);
     this.iosLastAdvertisedAt.delete(uuid);
     if (skipProtocolProbe || seenAt === undefined) return false;
@@ -3143,7 +3179,8 @@ export default class ReactNativeBleTransport {
   }
 
   /** Protocol to route a call with: confirmed if known, otherwise the one being probed. */
-  private getActiveProtocol(uuid: string): ProtocolType | undefined {
+  private getActiveProtocol(rawUuid: string): ProtocolType | undefined {
+    const uuid = canonicalizeRnBleId(rawUuid);
     return this.deviceProtocol.get(uuid) ?? this.probingProtocols.get(uuid);
   }
 

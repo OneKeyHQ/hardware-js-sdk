@@ -28,6 +28,11 @@ import {
 import { getOwnedUsbDeviceIdentity } from '../api/SearchDevices';
 import { LoggerNames, enableLog, getLogger, setLoggerPostMessage, wait } from '../utils';
 import {
+  canonicalizeCoreBleConnectId,
+  getCoreConnectIdKey,
+  matchesUnqualifiedCoreConnectId,
+} from '../utils/bleConnectId';
+import {
   findDefectiveBatchDevice,
   getDefectiveDeviceInfo,
 } from '../utils/findDefectiveBatchDevice';
@@ -980,15 +985,27 @@ function initDeviceForBle(method: BaseMethod) {
     return initDevice(method);
   }
 
+  const env = DataManager.getSettings('env');
+  const canonicalConnectId = canonicalizeCoreBleConnectId(method.connectId);
+  const cacheKey = getCoreConnectIdKey(canonicalConnectId);
+  let defaultCommType: OneKeyDeviceInfo['commType'] | undefined;
+  if (env === 'react-native') {
+    defaultCommType = 'ble';
+  } else if (env === 'desktop-web-ble') {
+    defaultCommType = 'electron-ble';
+  }
   let device: Device;
-  if (deviceCacheMap.has(method.connectId)) {
-    device = deviceCacheMap.get(method.connectId) as Device;
+  if (deviceCacheMap.has(cacheKey)) {
+    device = deviceCacheMap.get(cacheKey) as Device;
   } else {
     device = Device.fromDescriptor(
-      { id: method.connectId } as OneKeyDeviceInfo,
+      {
+        id: canonicalConnectId,
+        ...(defaultCommType ? { commType: defaultCommType } : {}),
+      } as OneKeyDeviceInfo,
       method.sdkInstanceId
     );
-    deviceCacheMap.set(method.connectId, device);
+    deviceCacheMap.set(cacheKey, device);
   }
   device.deviceConnector = _connector;
   return device;
@@ -1534,6 +1551,7 @@ export const cancel = (context: CoreContext, connectId?: string) => {
         setPrePendingCallPromise(deviceConnectId, device.interruptionFromUser());
         canceledDevices.push(device);
       };
+      const deviceCacheKey = getCoreConnectIdKey(connectId);
       for (const requestId of requestIds) {
         const task = requestQueue.getTask(requestId);
         Log.debug('Cancel Api connect task: ', getSafeLogTask(task));
@@ -1542,14 +1560,14 @@ export const cancel = (context: CoreContext, connectId?: string) => {
           // assigned only after the poll succeeds. Interrupt the cached BLE
           // Device so an in-flight acquire/initialize cannot finish.
           interruptDevice(task.method?.device, connectId);
-          interruptDevice(deviceCacheMap.get(connectId), connectId);
+          interruptDevice(deviceCacheMap.get(deviceCacheKey), connectId);
           requestQueue.rejectRequest(
             requestId,
             ERRORS.TypedError(HardwareErrorCode.CallQueueActionCancelled)
           );
         }
       }
-      interruptDevice(deviceCacheMap.get(connectId), connectId);
+      interruptDevice(deviceCacheMap.get(deviceCacheKey), connectId);
       pollingManager.stop(connectId);
     } catch (e) {
       Log.error('Cancel API Error: ', e);
@@ -1586,7 +1604,7 @@ export const cancel = (context: CoreContext, connectId?: string) => {
           const taskConnectId = task.method?.connectId;
           interruptDevice(task.method?.device, taskConnectId);
           if (taskConnectId) {
-            interruptDevice(deviceCacheMap.get(taskConnectId), taskConnectId);
+            interruptDevice(deviceCacheMap.get(getCoreConnectIdKey(taskConnectId)), taskConnectId);
             pollingManager.stop(taskConnectId);
           }
           requestQueue.rejectRequest(
@@ -1595,7 +1613,9 @@ export const cancel = (context: CoreContext, connectId?: string) => {
           );
         }
       }
-      deviceCacheMap.forEach((device, cacheConnectId) => interruptDevice(device, cacheConnectId));
+      deviceCacheMap.forEach((device, cacheConnectId) =>
+        interruptDevice(device, device.originalDescriptor?.id || device.mainId || cacheConnectId)
+      );
       pollingManager.stopAll();
     } else {
       _deviceList?.allDevices().forEach(device => {
@@ -1657,10 +1677,16 @@ const shouldCheckPassphraseState = (method: BaseMethod, device: Device) => {
 
 const cleanup = (uiPromises: PendingUiPromises, connectId?: string) => {
   const pendingUiPromises = connectId
-    ? uiPromises.filter(
-        uiPromise =>
-          uiPromise.data?.mainId === connectId || uiPromise.data?.getConnectId() === connectId
-      )
+    ? uiPromises.filter(uiPromise => {
+        const matchOptions =
+          uiPromise.data?.originalDescriptor?.commType !== undefined
+            ? { commType: uiPromise.data.originalDescriptor.commType }
+            : undefined;
+        return (
+          matchesUnqualifiedCoreConnectId(uiPromise.data?.mainId, connectId, matchOptions) ||
+          matchesUnqualifiedCoreConnectId(uiPromise.data?.getConnectId(), connectId, matchOptions)
+        );
+      })
     : uiPromises.splice(0);
   if (connectId) {
     pendingUiPromises.forEach(promise => removeUiPromise(uiPromises, promise));
@@ -1697,8 +1723,8 @@ const onDeviceDisconnectHandler = (device: Device) => {
 
 const onTransportDeviceDisconnectHandler = (event: TransportDeviceDisconnectEvent) => {
   const device =
-    deviceCacheMap.get(event.connectId) ??
-    DevicePool.devicesCache[event.connectId] ??
+    deviceCacheMap.get(getCoreConnectIdKey(event.connectId)) ??
+    DevicePool.getCachedDevice(event.connectId) ??
     DevicePool.getDeviceByPath(event.connectId);
   if (!device) {
     Log.debug('Ignoring transport disconnect for an unknown device:', event.connectId);
@@ -1996,21 +2022,23 @@ export default class Core extends EventEmitter {
         if (isContextActive()) this.emit(CORE_EVENT, message);
       },
       methodSynchronize: this.methodSynchronize,
-      getPrePendingCallPromise: (connectId: string) => this.prePendingCallPromises.get(connectId),
+      getPrePendingCallPromise: (connectId: string) =>
+        this.prePendingCallPromises.get(getCoreConnectIdKey(connectId)),
       setPrePendingCallPromise: (connectId: string, promise?: Promise<void>) => {
         if (!isContextActive()) {
           return;
         }
+        const key = getCoreConnectIdKey(connectId);
         if (!promise) {
-          this.prePendingCallPromises.delete(connectId);
+          this.prePendingCallPromises.delete(key);
           return;
         }
-        const previous = this.prePendingCallPromises.get(connectId);
+        const previous = this.prePendingCallPromises.get(key);
         const cleanupPromise =
           previous && previous !== promise
             ? Promise.all([previous, promise]).then(() => undefined)
             : promise;
-        this.prePendingCallPromises.set(connectId, cleanupPromise);
+        this.prePendingCallPromises.set(key, cleanupPromise);
         // cancel() is fire-and-forget. Observe failures immediately, while
         // preserving the rejected barrier for the next caller's safety check.
         cleanupPromise.catch(error => {
@@ -2018,8 +2046,9 @@ export default class Core extends EventEmitter {
         });
       },
       removePrePendingCallPromise: (connectId: string, promise: Promise<void>) => {
-        if (this.prePendingCallPromises.get(connectId) === promise) {
-          this.prePendingCallPromises.delete(connectId);
+        const key = getCoreConnectIdKey(connectId);
+        if (this.prePendingCallPromises.get(key) === promise) {
+          this.prePendingCallPromises.delete(key);
         }
       },
       // callback 任务管理

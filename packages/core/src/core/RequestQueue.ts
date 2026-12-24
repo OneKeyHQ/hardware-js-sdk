@@ -1,6 +1,7 @@
 import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 
 import { LoggerNames, getLogger } from '../utils';
+import { getCoreConnectIdKey, matchesUnqualifiedCoreConnectId } from '../utils/bleConnectId';
 
 import type { Deferred } from '@onekeyfe/hd-shared';
 import type { BaseMethod } from '../api/BaseMethod';
@@ -78,10 +79,14 @@ export default class RequestQueue {
 
   private isRequestForConnectId(request: RequestTask, connectId: string) {
     const { method } = request;
+    const matchOptions =
+      method.device?.originalDescriptor?.commType !== undefined
+        ? { commType: method.device.originalDescriptor.commType }
+        : undefined;
     return (
-      method.connectId === connectId ||
-      method.device?.mainId === connectId ||
-      method.device?.getConnectId() === connectId
+      matchesUnqualifiedCoreConnectId(method.connectId, connectId, matchOptions) ||
+      matchesUnqualifiedCoreConnectId(method.device?.mainId, connectId, matchOptions) ||
+      matchesUnqualifiedCoreConnectId(method.device?.getConnectId(), connectId, matchOptions)
     );
   }
 
@@ -145,13 +150,14 @@ export default class RequestQueue {
   }
 
   public registerPendingCallbackTask(connectId: string, callbackPromise: Deferred<void>) {
-    this.pendingCallbackTasks.set(connectId, callbackPromise);
+    const key = getCoreConnectIdKey(connectId);
+    this.pendingCallbackTasks.set(key, callbackPromise);
 
     callbackPromise.promise.finally(() => {
       Log.debug(`Callback task completed for connectId: ${connectId}`);
       // Delete by identity so a newer task that replaced this slot isn't orphaned.
-      if (this.pendingCallbackTasks.get(connectId) === callbackPromise) {
-        this.pendingCallbackTasks.delete(connectId);
+      if (this.pendingCallbackTasks.get(key) === callbackPromise) {
+        this.pendingCallbackTasks.delete(key);
       }
     });
   }
@@ -160,7 +166,7 @@ export default class RequestQueue {
     connectId: string,
     exceptTask?: Deferred<void>
   ): Promise<void> {
-    const pendingTask = this.pendingCallbackTasks.get(connectId);
+    const pendingTask = this.pendingCallbackTasks.get(getCoreConnectIdKey(connectId));
     // Skip only the caller's own task (self-wait); a different one is still awaited.
     if (pendingTask && pendingTask !== exceptTask) {
       Log.debug(`Waiting for pending callback task to complete for connectId: ${connectId}`);
@@ -169,7 +175,7 @@ export default class RequestQueue {
   }
 
   public cancelCallbackTasks(connectId: string) {
-    const pendingTask = this.pendingCallbackTasks.get(connectId);
+    const pendingTask = this.pendingCallbackTasks.get(getCoreConnectIdKey(connectId));
     if (pendingTask) {
       pendingTask.resolve();
     }

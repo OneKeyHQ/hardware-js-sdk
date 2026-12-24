@@ -848,4 +848,83 @@ describe('TrezorAdapter passphrase sessions', () => {
       success: true,
     });
   });
+
+  it('evicts the dead BLE session when a cancelled call later settles with a link failure', async () => {
+    let failRawCall!: (error: Error) => void;
+    const connector = createConnector({
+      chain: method => {
+        if (method === 'btcGetAddress') {
+          return new Promise((_, reject) => {
+            failRawCall = reject;
+          });
+        }
+        return { method };
+      },
+    });
+    const adapter = new TrezorAdapter(connector);
+    const ended: unknown[] = [];
+    adapter.on(SDK.OPERATION_ENDED, event => ended.push(event.payload));
+
+    const connected = await adapter.connectDevice('safe-7');
+    if (!connected.success) throw new Error('connectDevice failed');
+    const pending = adapter.btcGetAddress('safe-7', 'safe-7', {
+      path: 'p0',
+      useEmptyPassphrase: true,
+      operationId: connected.payload,
+    });
+    await waitUntil(() => Boolean(failRawCall));
+
+    // Abort the active call locally, then settle the underlying raw BLE call with DeviceDisconnected.
+    adapter.cancel('safe-7');
+    await expect(pending).resolves.toMatchObject({ success: false });
+
+    failRawCall(
+      Object.assign(new Error('BLE link dropped'), { code: HardwareErrorCode.DeviceDisconnected })
+    );
+    await new Promise(resolve => {
+      setTimeout(resolve, 0);
+    });
+
+    expect(ended).toContainEqual({ operationId: connected.payload, reason: 'disconnect' });
+    // Session was evicted, so a follow-up call reconnects cleanly rather than reusing the dead link.
+    (connector.connect as jest.Mock).mockClear();
+    await adapter.connectDevice('safe-7');
+    expect(connector.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['Failure_ActionCancelled', HardwareErrorCode.UserRejected],
+    ['Failure_PinCancelled', HardwareErrorCode.PinCancelled],
+  ] as const)(
+    'rethrows firmware refusal %s during verified passphrase session reuse instead of re-prompting',
+    async (firmwareCode, expectedCode) => {
+      let deriveCalls = 0;
+      const connector = createConnector({
+        createResults: [{ protocol: 'thp', thpSessionId: 'sess-1' }],
+        states: ['aabbccdd'],
+      });
+      const baseCall = connector.call.getMockImplementation()!;
+      connector.call.mockImplementation(async (sessionId, method, params) => {
+        if (method === 'btcGetPublicKey') {
+          deriveCalls += 1;
+          if (deriveCalls === 2) {
+            throw Object.assign(new Error(firmwareCode), { code: firmwareCode });
+          }
+        }
+        return baseCall(sessionId, method, params);
+      });
+      const adapter = new TrezorAdapter(connector);
+      await adapter.connectDevice('safe-7');
+      await adapter.btcGetAddress('safe-7', 'safe-7', { path: 'p0', passphraseState: 'aabbccdd' });
+      connector.call.mockClear();
+
+      const res = await adapter.btcGetAddress('safe-7', 'safe-7', {
+        path: 'p1',
+        passphraseState: 'aabbccdd',
+      });
+
+      expect(res).toMatchObject({ success: false, payload: { code: expectedCode } });
+      expect(callsTo(connector, '__thpCreateSession')).toHaveLength(0);
+    }
+  );
 });

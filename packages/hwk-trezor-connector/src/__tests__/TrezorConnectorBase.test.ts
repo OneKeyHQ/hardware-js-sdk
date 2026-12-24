@@ -8,6 +8,7 @@ import {
   prepareSolanaOffchainMessageV1,
   rehydrateConnectorError,
 } from '@onekeyfe/hwk-adapter-core';
+import { TrezorProtocolError } from '@onekeyfe/hwk-trezor-core';
 import { protobufManager } from '@onekeyfe/hwk-trezor-protobuf';
 import { DefaultDefinitions } from '@onekeyfe/hwk-trezor-protobuf/hwk';
 import { v1 as protocolV1 } from '@onekeyfe/hwk-trezor-protocol';
@@ -241,6 +242,64 @@ describe('TrezorConnectorBase device resolution', () => {
       code: HardwareErrorCode.DeviceMismatch,
       message: 'Selected device is not a supported Trezor device.',
     });
+  });
+});
+
+describe('TrezorConnectorBase targeted Features', () => {
+  const device = { connectId: 'link', deviceId: 'expected', name: 'Trezor', model: 'T3W1' };
+  const initial = trezorFeatures({ device_id: 'expected', label: 'Original' });
+
+  it('rejects the wrong identity during initialization without publishing', async () => {
+    const connector = new SessionBackedTestTrezorConnector([device], initial);
+    const listener = jest.fn();
+    connector.on(DEVICE.FEATURES, listener);
+    connector.on('device-connect', listener);
+
+    await expect(
+      connector.connect(device.connectId, { trezorExpectedDeviceId: 'different' })
+    ).rejects.toMatchObject({ code: HardwareErrorCode.DeviceMismatch });
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('publishes only an accepted snapshot and reuses it for ordinary reads', async () => {
+    const latest = { ...initial, label: '' };
+    const connector = new SessionBackedTestTrezorConnector([device], initial, [
+      { type: 'Features', message: { ...initial, device_id: 'different' } },
+      { type: 'Features', message: latest },
+    ]);
+    const session = await connector.connect(device.connectId);
+    const listener = jest.fn();
+    connector.on(DEVICE.FEATURES, listener);
+    const args = { expectedDeviceId: 'expected', refresh: true };
+
+    await expect(connector.call(session.sessionId, '__readFeatures', args)).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceMismatch },
+    });
+    const snapshot = (await callConnector(
+      connector,
+      session.sessionId,
+      '__readFeatures',
+      args
+    )) as {
+      id: number;
+    };
+    expect(listener).not.toHaveBeenCalled();
+    await expect(callConnector(connector, session.sessionId, 'getFeatures', {})).resolves.toEqual(
+      initial
+    );
+    listener.mockClear();
+
+    await expect(
+      callConnector(connector, session.sessionId, '__acceptFeatures', snapshot.id)
+    ).resolves.toEqual(latest);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith({
+      device: expect.objectContaining({ features: latest, name: '' }),
+    });
+    await expect(callConnector(connector, session.sessionId, 'getFeatures', {})).resolves.toEqual(
+      latest
+    );
   });
 });
 
@@ -4022,5 +4081,337 @@ describe('TrezorConnectorBase Bluetooth bootloader refusal', () => {
     expect(rehydrateConnectorError(JSON.parse(JSON.stringify(result.error)))).toMatchObject({
       code: HardwareErrorCode.ThpPairingFailed,
     });
+  });
+});
+
+describe('TrezorConnectorBase BLE lifecycle guards', () => {
+  class BleLifecycleConnector extends TrezorConnectorBase {
+    protected override readonly closeOnLinkFailure = true;
+
+    readonly closes: string[] = [];
+
+    readonly disconnectCallbacks = new Map<string, Array<() => void>>();
+
+    onCreateTransport?: (connectId: string, signal?: AbortSignal) => Promise<void> | void;
+
+    onClose?: (closeTag: string) => Promise<void> | void;
+
+    onRead?: (signal?: AbortSignal) => Promise<Buffer>;
+
+    onCall?: (thp: TrezorThpSessionOptions, transport: TrezorByteTransport) => Promise<unknown>;
+
+    isThp = false;
+
+    private readonly initFactory: (
+      connectId: string,
+      thp: TrezorThpSessionOptions
+    ) => Promise<Record<string, unknown>>;
+
+    private readonly transportIds = new WeakMap<object, string>();
+
+    constructor(
+      initFactory: (
+        connectId: string,
+        thp: TrezorThpSessionOptions
+      ) => Promise<Record<string, unknown>>
+    ) {
+      super({
+        connectionType: 'ble',
+        deviceSessionFactory: ({ transport, thp }) =>
+          ({
+            isThp: this.isThp,
+            initialize: () => this.initFactory(this.transportIds.get(transport) ?? '', thp!),
+            call: () =>
+              this.onCall?.(thp!, transport) ??
+              Promise.resolve({ type: 'Features', message: trezorFeatures() }),
+          } as unknown as TrezorDeviceSession),
+      });
+      this.initFactory = initFactory;
+    }
+
+    protected async enumerateDevices(): Promise<ConnectorDevice[]> {
+      return [];
+    }
+
+    protected override resolveUnlistedDevice(deviceId: string): ConnectorDevice {
+      return { connectId: deviceId, deviceId: '', name: 'Trezor Safe 7', model: 'T3W1' };
+    }
+
+    protected async createByteTransport(device: ConnectorDevice, signal?: AbortSignal) {
+      await this.onCreateTransport?.(device.connectId, signal);
+      const closeTag = `${device.connectId}#${this.closes.length + 1}`;
+      const byteTransport = {
+        write: async () => undefined,
+        read: async (readSignal?: AbortSignal) => this.onRead?.(readSignal) ?? Buffer.alloc(0),
+        close: async () => {
+          this.closes.push(closeTag);
+          await this.onClose?.(closeTag);
+        },
+        onDisconnect: (handler: () => void) => {
+          const list = this.disconnectCallbacks.get(device.connectId) ?? [];
+          list.push(handler);
+          this.disconnectCallbacks.set(device.connectId, list);
+          return () => {
+            const idx = list.indexOf(handler);
+            if (idx >= 0) list.splice(idx, 1);
+          };
+        },
+      };
+      this.transportIds.set(byteTransport, device.connectId);
+      return byteTransport;
+    }
+
+    fireDisconnect(connectId: string): void {
+      for (const cb of [...(this.disconnectCallbacks.get(connectId) ?? [])]) cb();
+    }
+  }
+
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  test('init-phase onDisconnect cancels only its own prompt and surfaces DeviceDisconnected', async () => {
+    const connector = new BleLifecycleConnector(async (connectId, thp) => {
+      if (connectId === 'ble-1') {
+        try {
+          await thp.onPairingRequest!({ availableMethods: [4], selectedMethod: 4 });
+        } catch (cause) {
+          // Mirror hwk-trezor-core wrapping onPairingRequest rejection with cause.
+          throw Object.assign(new Error('pairing failed'), { code: 'ThpPairingFailed', cause });
+        }
+      } else {
+        await thp.onPinMatrixRequest!({ type: 'PinMatrixRequestType_Current' });
+      }
+      return trezorFeatures({ device_id: connectId });
+    });
+
+    const first = connector.connect('ble-1');
+    const second = connector.connect('ble-2');
+    await tick();
+
+    connector.fireDisconnect('ble-1');
+    await expect(first).rejects.toMatchObject({ code: HardwareErrorCode.DeviceDisconnected });
+
+    // Operation-scoped cancel leaves ble-2's PIN prompt open to resolve cleanly.
+    connector.uiResponse({ type: UI_RESPONSE.RECEIVE_PIN, payload: '1234' });
+    await expect(second).resolves.toMatchObject({ sessionId: 'ble-2' });
+  });
+
+  test('ownsLink spares a live link on aborted connect, unsubscribes replaced session, and guards stale disconnect', async () => {
+    let allowSecondInit!: () => void;
+    let initCount = 0;
+    const connector = new BleLifecycleConnector(async connectId => {
+      initCount += 1;
+      if (initCount === 2) {
+        await new Promise<void>(resolve => {
+          allowSecondInit = resolve;
+        });
+      }
+      return trezorFeatures({ device_id: connectId });
+    });
+    const disconnects: string[] = [];
+    connector.on('device-disconnect', e => disconnects.push(e.connectId));
+
+    // 1. Live session established.
+    await connector.connect('ble-1');
+    expect(connector.disconnectCallbacks.get('ble-1')).toHaveLength(1);
+
+    // 2. Connect aborted during createByteTransport (before claiming link) spares the live link.
+    const ac = new AbortController();
+    connector.onCreateTransport = () => {
+      ac.abort(new Error('user-cancel'));
+    };
+    await expect(connector.connect('ble-1', { signal: ac.signal })).rejects.toThrow('user-cancel');
+    connector.onCreateTransport = undefined;
+    expect(connector.closes).toEqual([]);
+
+    // 3. Replacement connect unsubscribes the previous session's disconnect listener.
+    const replacing = connector.connect('ble-1');
+    await tick();
+    allowSecondInit();
+    await replacing;
+    expect(connector.disconnectCallbacks.get('ble-1')).toHaveLength(1);
+
+    // 4. Stale disconnect while a replacement connect commits must not emit device-disconnect.
+    connector.onClose = async () => {
+      connector.onClose = undefined;
+      await connector.connect('ble-1');
+    };
+    await connector.disconnect('ble-1');
+    expect(disconnects).toEqual([]);
+
+    // 5. reset() clears pendingBleConnects and disconnect listeners cleanly.
+    connector.reset();
+    expect(connector.disconnectCallbacks.get('ble-1')).toEqual([]);
+  });
+
+  test('cancel() aborts a pending post-init V1 wire read, retires and closes transport, and allows immediate reconnect (#2)', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const disconnects: string[] = [];
+    const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.on('device-disconnect', e => disconnects.push(e.connectId));
+    connector.onRead = sig => {
+      signals.push(sig);
+      return new Promise((_, reject) => {
+        sig?.addEventListener('abort', () => reject(sig.reason), { once: true });
+      });
+    };
+    connector.onCall = async (_thp, t) => {
+      await t.read();
+      return { type: 'Features', message: trezorFeatures() };
+    };
+    await connector.connect('ble-1');
+    const pending = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    await connector.cancel('ble-1');
+    await expect(pending).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.UserAborted },
+    });
+    expect(signals[0]?.aborted).toBe(true);
+    expect(disconnects).toEqual(['ble-1']);
+    expect(connector.closes).toEqual(['ble-1#1']);
+
+    await connector.connect('ble-1');
+    connector.onRead = async sig => {
+      signals.push(sig);
+      return Buffer.alloc(0);
+    };
+    await expect(connector.call('ble-1', 'getFeatures', { refresh: true })).resolves.toMatchObject({
+      success: true,
+    });
+    expect(signals[1]?.aborted).toBe(false);
+  });
+
+  test('replacement BLE connect aborts the previous session read before running init (#4)', async () => {
+    const events: string[] = [];
+    const connector = new BleLifecycleConnector(async id => {
+      events.push('init');
+      return trezorFeatures({ device_id: id });
+    });
+    connector.onRead = sig =>
+      new Promise((_, reject) => {
+        sig?.addEventListener(
+          'abort',
+          () => {
+            events.push('old-read-aborted');
+            reject(sig.reason);
+          },
+          { once: true }
+        );
+      });
+    connector.onCall = async (_thp, t) => {
+      await t.read();
+      return { type: 'Features', message: trezorFeatures() };
+    };
+    await connector.connect('ble-1');
+    const oldCall = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    await connector.connect('ble-1');
+    await expect(oldCall).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceDisconnected },
+    });
+    expect(events).toEqual(['init', 'old-read-aborted', 'init']);
+  });
+
+  test('maps ThpAckTimeout to transport OperationTimeout and evicts the dead BLE session (#5)', async () => {
+    const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.onCall = async () => {
+      throw Object.assign(new TrezorProtocolError('ThpAckTimeout', 'RetriesExceeded'), {
+        origin: 'transport',
+      });
+    };
+    await connector.connect('ble-1');
+    await expect(connector.call('ble-1', 'getFeatures', { refresh: true })).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.OperationTimeout, params: { origin: 'transport' } },
+    });
+    expect(connector.closes).toEqual(['ble-1#1']);
+  });
+
+  test('physical BLE disconnect during a host passphrase prompt surfaces DeviceDisconnected (#7)', async () => {
+    const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.onCall = async thp => {
+      await thp.onPassphraseRequest?.({});
+      return { type: 'Features', message: trezorFeatures() };
+    };
+    await connector.connect('ble-1');
+    const pending = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    connector.fireDisconnect('ble-1');
+    await expect(pending).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.DeviceDisconnected },
+    });
+  });
+
+  test('mid-exchange THP cancel retires the channel, emits disconnect, and serializes reconnect while pre-I/O cancel preserves it', async () => {
+    const connector = new BleLifecycleConnector(async id => trezorFeatures({ device_id: id }));
+    connector.isThp = true;
+    const disconnects: string[] = [];
+    connector.on('device-disconnect', e => disconnects.push(e.connectId));
+    await connector.connect('ble-1');
+
+    // 1. Pre-I/O cancel during host passphrase prompt keeps the THP session intact.
+    connector.onCall = async thp => {
+      await thp.onPassphraseRequest?.({});
+      return { type: 'Features', message: trezorFeatures() };
+    };
+    const promptCall = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    await connector.cancel('ble-1');
+    await expect(promptCall).resolves.toMatchObject({ success: false });
+    expect(disconnects).toEqual([]);
+    expect(connector.closes).toEqual([]);
+
+    // 2. Mid-exchange cancel after THP wire I/O retires synchronously, emits disconnect, and delays reconnect until close finishes.
+    const order: string[] = [];
+    let finishClose!: () => void;
+    connector.onClose = () =>
+      new Promise<void>(resolve => {
+        order.push('close-start');
+        finishClose = () => {
+          order.push('close-end');
+          resolve();
+        };
+      });
+    connector.onCreateTransport = () => {
+      order.push('reconnect-transport');
+    };
+    connector.onRead = sig =>
+      new Promise((_, reject) => {
+        sig?.addEventListener('abort', () => reject(sig.reason), { once: true });
+      });
+    connector.onCall = async (_thp, t) => {
+      await t.write(Buffer.of(1));
+      await t.read();
+      return { type: 'Features', message: trezorFeatures() };
+    };
+
+    const inFlight = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    const cancelling = connector.cancel('ble-1');
+    expect(disconnects).toEqual(['ble-1']);
+    await expect(inFlight).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.UserAborted },
+    });
+
+    const reconnecting = connector.connect('ble-1');
+    await tick();
+    expect(order).toEqual(['close-start']);
+    finishClose();
+    await Promise.all([cancelling, reconnecting]);
+    expect(order).toEqual(['close-start', 'close-end', 'reconnect-transport']);
+
+    // 3. A throwing device-disconnect listener still closes the transport.
+    connector.onClose = undefined;
+    connector.on('device-disconnect', () => {
+      throw new Error('listener boom');
+    });
+    const inFlight2 = connector.call('ble-1', 'getFeatures', { refresh: true });
+    await tick();
+    await expect(connector.cancel('ble-1')).rejects.toThrow('listener boom');
+    await expect(inFlight2).resolves.toMatchObject({ success: false });
+    expect(connector.closes).toEqual(['ble-1#1', 'ble-1#2']);
   });
 });

@@ -1,3 +1,4 @@
+import { DeviceNotRecognizedError } from '@ledgerhq/device-management-kit';
 import { LedgerConnectorBase } from '@onekeyfe/hwk-ledger-adapter';
 
 import type { LedgerDeviceManager } from '@onekeyfe/hwk-ledger-adapter';
@@ -16,10 +17,31 @@ type WebHidTransportDiscoveredDevice = {
   name?: string;
 };
 
+type WebHidGetDevicesResult<TDevice> = {
+  caseOf: (handlers: {
+    Left: (error: unknown) => void;
+    Right: (devices: TDevice[]) => void;
+  }) => void;
+};
+
+type WebHidTransportLogger = {
+  error: (message: string, options?: { data?: Record<string, unknown> }) => void;
+};
+
 type WebHidTransportWithMapper = {
   mapHIDDeviceToTransportDiscoveredDevice?: (
     device: WebHidRawDevice
   ) => WebHidTransportDiscoveredDevice;
+};
+
+type WebHidTransportWithDiscovery = WebHidTransportWithMapper & {
+  getDevices?: () => PromiseLike<WebHidGetDevicesResult<WebHidRawDevice>>;
+  updateTransportDiscoveredDevices?: () => Promise<void>;
+  _connectionListenersAbortController?: AbortController;
+  _transportDiscoveredDevices?: {
+    next: (devices: WebHidTransportDiscoveredDevice[]) => void;
+  };
+  _logger?: WebHidTransportLogger;
 };
 
 type WebHidMetadata = {
@@ -31,9 +53,18 @@ type WebHidMetadata = {
 
 const webHidMetadataByPath = new Map<string, WebHidMetadata>();
 
-function patchLedgerWebHidTransportMetadata(transport: unknown): unknown {
-  const target = transport as WebHidTransportWithMapper;
-  const original = target.mapHIDDeviceToTransportDiscoveredDevice;
+function isDeviceNotRecognizedError(error: unknown): boolean {
+  return (
+    error instanceof DeviceNotRecognizedError ||
+    (typeof error === 'object' &&
+      error !== null &&
+      (error as { _tag?: unknown })._tag === 'DeviceNotRecognizedError')
+  );
+}
+
+export function patchLedgerWebHidTransportMetadata<T>(transport: T): T {
+  const target = transport as unknown as WebHidTransportWithMapper;
+  const original = target?.mapHIDDeviceToTransportDiscoveredDevice;
   if (typeof original !== 'function') {
     return transport;
   }
@@ -52,6 +83,61 @@ function patchLedgerWebHidTransportMetadata(transport: unknown): unknown {
       });
     }
     return mappedDevice;
+  };
+
+  return transport;
+}
+
+export function patchLedgerWebHidTransportDiscovery<T>(transport: T): T {
+  const target = transport as unknown as WebHidTransportWithDiscovery;
+  if (
+    !target ||
+    typeof target.getDevices !== 'function' ||
+    typeof target.mapHIDDeviceToTransportDiscoveredDevice !== 'function' ||
+    typeof target.updateTransportDiscoveredDevices !== 'function' ||
+    typeof target._transportDiscoveredDevices?.next !== 'function'
+  ) {
+    return transport;
+  }
+
+  let discoveryGeneration = 0;
+  let publishedGeneration = 0;
+
+  target.updateTransportDiscoveredDevices = async function patchedUpdateTransportDiscoveredDevices(
+    this: WebHidTransportWithDiscovery
+  ): Promise<void> {
+    const generation = ++discoveryGeneration;
+    (await this.getDevices!()).caseOf({
+      Left: error => {
+        this._logger?.error('Error while getting accessible device', {
+          data: { error },
+        });
+      },
+      Right: devices => {
+        // Only a newer successful snapshot supersedes this read.
+        if (
+          this._connectionListenersAbortController?.signal?.aborted ||
+          generation < publishedGeneration
+        ) {
+          return;
+        }
+
+        // Keep recognized devices available when an authorized HID has an unknown PID.
+        const discovered: WebHidTransportDiscoveredDevice[] = [];
+        for (const device of devices) {
+          try {
+            discovered.push(this.mapHIDDeviceToTransportDiscoveredDevice!(device));
+          } catch (error) {
+            if (!isDeviceNotRecognizedError(error)) {
+              throw error;
+            }
+          }
+        }
+
+        publishedGeneration = generation;
+        this._transportDiscoveredDevices!.next(discovered);
+      },
+    });
   };
 
   return transport;
@@ -77,7 +163,9 @@ export class LedgerWebHidConnector extends LedgerConnectorBase implements IConne
       async () => {
         const { webHidTransportFactory } = await import('@ledgerhq/device-transport-kit-web-hid');
         return ((args: Parameters<TransportFactory>[0]) =>
-          patchLedgerWebHidTransportMetadata(webHidTransportFactory(args))) as TransportFactory;
+          patchLedgerWebHidTransportDiscovery(
+            patchLedgerWebHidTransportMetadata(webHidTransportFactory(args))
+          )) as TransportFactory;
       },
       { connectionType: 'usb', dmk: options?.dmk }
     );

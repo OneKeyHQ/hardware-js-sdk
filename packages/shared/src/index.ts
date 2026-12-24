@@ -1,3 +1,4 @@
+export * from './bleConnectId';
 export * from './constants';
 export * from './deferred';
 export * from './HardwareError';

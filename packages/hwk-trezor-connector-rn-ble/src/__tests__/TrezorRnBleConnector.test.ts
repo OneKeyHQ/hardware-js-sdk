@@ -275,4 +275,110 @@ describe('TrezorRnBleConnector', () => {
       })
     );
   });
+
+  it('bounds init reads (10s first frame, 120s interactive) and keeps post-init THP reads unbounded (#15026)', async () => {
+    const readArgs: Array<[string, number | undefined, AbortSignal | undefined]> = [];
+    const transport: TrezorBleTransport = {
+      scan: jest.fn().mockResolvedValue([]),
+      connect: jest.fn().mockResolvedValue({ id: 'safe-7', name: 'Trezor Safe 7' }),
+      disconnect: jest.fn(),
+      write: jest.fn().mockResolvedValue(undefined),
+      read: jest.fn(async (connectId, timeoutMs, signal) => {
+        readArgs.push([connectId, timeoutMs, signal]);
+        return Uint8Array.of(1);
+      }),
+    };
+    let byteTransportRef!: { read: (signal?: AbortSignal) => Promise<Buffer> };
+    const connector = new TrezorRnBleConnector({
+      transportFactory: async () => transport,
+      deviceSessionFactory: ({ transport: bt }) => {
+        byteTransportRef = bt;
+        return {
+          initialize: async () => {
+            await bt.read();
+            await bt.read();
+            return { vendor: 'trezor.io', device_id: 'safe-7', model: 'T3W1' };
+          },
+          call: jest.fn(),
+        } as never;
+      },
+    });
+
+    await connector.connect('safe-7');
+    await byteTransportRef.read();
+
+    expect(readArgs).toEqual([
+      ['safe-7', 10_000, undefined],
+      ['safe-7', 120_000, undefined],
+      ['safe-7', 0, expect.any(AbortSignal)],
+    ]);
+  });
+
+  it('connects and aborts cleanly when AbortSignal lacks throwIfAborted (RN 0.73.7)', async () => {
+    const transport: TrezorBleTransport = {
+      scan: jest.fn().mockResolvedValue([]),
+      connect: jest.fn().mockResolvedValue({ id: 'safe-7', name: 'Trezor Safe 7' }),
+      disconnect: jest.fn(),
+    };
+    const connector = new TrezorRnBleConnector({
+      transportFactory: async () => transport,
+      deviceSessionFactory: () =>
+        ({
+          initialize: async () => ({ vendor: 'trezor.io', device_id: 'safe-7', model: 'T3W1' }),
+          call: jest.fn(),
+        } as never),
+    });
+
+    const live = new AbortController();
+    Object.defineProperty(live.signal, 'throwIfAborted', { value: undefined });
+    await expect(connector.connect('safe-7', { signal: live.signal })).resolves.toMatchObject({
+      sessionId: 'safe-7',
+    });
+
+    const aborted = new AbortController();
+    aborted.abort();
+    Object.defineProperty(aborted.signal, 'throwIfAborted', { value: undefined });
+    Object.defineProperty(aborted.signal, 'reason', { value: undefined });
+    await expect(connector.connect('safe-7', { signal: aborted.signal })).rejects.toMatchObject({
+      code: HardwareErrorCode.UserAborted,
+    });
+  });
+
+  it('forwards AbortSignal to transport.connect and memoizes concurrent _ensureTransport calls', async () => {
+    let resolveFactory!: (transport: TrezorBleTransport) => void;
+    const factory = jest.fn(
+      () =>
+        new Promise<TrezorBleTransport>(resolve => {
+          resolveFactory = resolve;
+        })
+    );
+    const transport: TrezorBleTransport = {
+      scan: jest.fn().mockResolvedValue([]),
+      connect: jest.fn().mockResolvedValue({ id: 'safe-7', name: 'Trezor Safe 7' }),
+      disconnect: jest.fn(),
+      reset: jest.fn(),
+    };
+    const connector = new TrezorRnBleConnector({
+      transportFactory: factory,
+      deviceSessionFactory: () =>
+        ({
+          initialize: async () => ({ vendor: 'trezor.io', device_id: 'safe-7', model: 'T3W1' }),
+          call: jest.fn(),
+        } as never),
+    });
+    expect(connector.connectSupportsAbortSignal).toBe(true);
+
+    const ac = new AbortController();
+    const scan1 = connector.searchDevices();
+    const scan2 = connector.searchDevices();
+    resolveFactory(transport);
+    await Promise.all([scan1, scan2]);
+    expect(factory).toHaveBeenCalledTimes(1);
+
+    await connector.connect('safe-7', { signal: ac.signal });
+    expect(transport.connect).toHaveBeenCalledWith('safe-7', ac.signal);
+
+    connector.reset();
+    expect(transport.reset).toHaveBeenCalledTimes(1);
+  });
 });

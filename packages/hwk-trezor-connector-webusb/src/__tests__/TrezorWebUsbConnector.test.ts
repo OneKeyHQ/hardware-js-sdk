@@ -1,5 +1,6 @@
 import { Buffer } from 'buffer';
-import { HardwareErrorCode } from '@onekeyfe/hwk-adapter-core';
+import { jest as timerJest } from '@jest/globals';
+import { HardwareErrorCode, createCombinedConnector } from '@onekeyfe/hwk-adapter-core';
 
 import { TrezorWebUsbConnector } from '../TrezorWebUsbConnector';
 import {
@@ -55,6 +56,9 @@ class FakeUSBDevice {
 
   close = jest.fn(async () => {
     this.opened = false;
+    this.configuration?.interfaces.forEach(iface => {
+      (iface as { claimed: boolean }).claimed = false;
+    });
   });
 
   selectConfiguration = jest.fn(async (configurationValue: number) => {
@@ -132,7 +136,201 @@ class FakeUSB {
   }
 }
 
+async function waitForIo(started: () => boolean): Promise<void> {
+  for (let turn = 0; turn < 60 && !started(); turn += 1) {
+    await Promise.resolve();
+  }
+  expect(started()).toBe(true);
+}
+
 describe('TrezorWebUsbConnector', () => {
+  describe('WebUSB initialization recovery', () => {
+    const thp = { hostName: 'test', appName: 'test' };
+
+    beforeEach(() => {
+      timerJest.useFakeTimers({ doNotFake: ['performance'] });
+    });
+    afterEach(() => {
+      timerJest.useRealTimers();
+    });
+
+    test('Safe 7 probes THP first and times out waiting for the first response', async () => {
+      const device = new FakeUSBDevice({ productName: 'Trezor Safe 7' });
+      const usb = new FakeUSB([device]);
+      device.transferIn.mockImplementationOnce(() => new Promise(() => {}));
+      const connector = new TrezorWebUsbConnector({
+        thp,
+        transportOptions: { usb: usb as unknown as USB },
+      });
+      const finished = expect(connector.connect()).rejects.toMatchObject({
+        code: HardwareErrorCode.OperationTimeout,
+        params: { reason: 'trezor-safe7-webusb-no-response' },
+      });
+      await waitForIo(() => device.transferIn.mock.calls.length === 1);
+      jest.advanceTimersByTime(5000);
+      await finished;
+
+      expect(device.transfersOut[0][0]).toBe(0x40);
+      expect(device.open).toHaveBeenCalledTimes(1);
+      expect(device.close).toHaveBeenCalledTimes(1);
+      expect(device.releaseInterface).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      [true, 'trezor-safe7-webusb-write-timeout-after-reconnect'],
+      [false, 'trezor-safe7-webusb-no-response'],
+    ])(
+      'reconnects once to the same Safe 7 (second write stalled: %s, reason: %s)',
+      async (stalledWrite, reason) => {
+        const device = new FakeUSBDevice({ productName: 'Trezor Safe 7' });
+        const other = new FakeUSBDevice({ productName: 'Trezor Safe 7', serialNumber: 'OTHER' });
+        const usb = new FakeUSB([device, other]);
+        usb.getDevices.mockImplementation(
+          async () =>
+            (device.open.mock.calls.length % 2 === 0
+              ? [device, other]
+              : [other, device]) as unknown as USBDevice[]
+        );
+        const connector = new TrezorWebUsbConnector({
+          thp,
+          transportOptions: { usb: usb as unknown as USB },
+        });
+        for (const completedRequests of [0, 1]) {
+          const completedAttempts = completedRequests * 2;
+          device.transferOut.mockImplementationOnce(() => new Promise(() => {}));
+          if (stalledWrite) {
+            device.transferOut.mockImplementationOnce(() => new Promise(() => {}));
+          } else {
+            device.transferIn.mockImplementationOnce(() => new Promise(() => {}));
+          }
+          const finished = expect(connector.connect()).rejects.toMatchObject({
+            code: HardwareErrorCode.OperationTimeout,
+            params: { reason },
+          });
+          await waitForIo(() => device.transferOut.mock.calls.length === completedAttempts + 1);
+          jest.advanceTimersByTime(5000);
+          await waitForIo(() =>
+            stalledWrite
+              ? device.transferOut.mock.calls.length === completedAttempts + 2
+              : device.transferIn.mock.calls.length === completedRequests + 1
+          );
+          expect(device.close).toHaveBeenCalledTimes(completedAttempts + 1);
+          expect(device.open).toHaveBeenCalledTimes(completedAttempts + 2);
+          jest.advanceTimersByTime(5000);
+          await finished;
+          expect(device.close).toHaveBeenCalledTimes(completedAttempts + 2);
+        }
+        expect(other.open).not.toHaveBeenCalled();
+        expect(device.releaseInterface).not.toHaveBeenCalled();
+      }
+    );
+
+    test('reports abortability only during initialization, including after a reconnect', async () => {
+      const device = new FakeUSBDevice({ productName: 'Trezor Safe 7' });
+      const usb = new FakeUSB([device]);
+      const connector = new TrezorWebUsbConnector({
+        thp,
+        transportOptions: { usb: usb as unknown as USB },
+      });
+      const controller = new AbortController();
+      const onAbortableConnect = jest.fn();
+      let releaseFirstSetup!: () => void;
+      const firstSetup = new Promise<void>(resolve => {
+        releaseFirstSetup = resolve;
+      });
+      const claim = device.claimInterface.getMockImplementation()!;
+      device.claimInterface.mockImplementationOnce(async index => {
+        await firstSetup;
+        await claim(index);
+      });
+      let releaseSecondSetup!: () => void;
+      const secondSetup = new Promise<void>(resolve => {
+        releaseSecondSetup = resolve;
+      });
+      let secondSetupStarted = false;
+      usb.getDevices.mockImplementation(async () => {
+        if (device.close.mock.calls.length > 0) {
+          secondSetupStarted = true;
+          await secondSetup;
+        }
+        return [device] as unknown as USBDevice[];
+      });
+      device.transferOut.mockImplementationOnce(() => new Promise(() => {}));
+      const result = expect(
+        connector.connect(device.serialNumber, {
+          signal: controller.signal,
+          onAbortableConnect,
+        })
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      try {
+        await waitForIo(() => device.claimInterface.mock.calls.length === 1);
+        expect(onAbortableConnect).not.toHaveBeenCalled();
+        releaseFirstSetup();
+        await waitForIo(() => device.transferOut.mock.calls.length === 1);
+        expect(onAbortableConnect).toHaveBeenCalledTimes(1);
+        const [isAbortable] = onAbortableConnect.mock.calls[0];
+        expect(isAbortable()).toBe(true);
+        jest.advanceTimersByTime(5000);
+        await waitForIo(() => secondSetupStarted);
+        expect(isAbortable()).toBe(false);
+      } finally {
+        controller.abort();
+        releaseFirstSetup();
+        releaseSecondSetup();
+        await result;
+      }
+      expect(device.opened).toBe(false);
+      expect(device.transferOut).toHaveBeenCalledTimes(1);
+    });
+
+    test('cancels the second write through the combined connector and closes the USB handle', async () => {
+      const device = new FakeUSBDevice({ productName: 'Trezor Safe 7' });
+      const usb = new FakeUSB([device]);
+      device.transferOut.mockImplementation(() => new Promise(() => {}));
+      const connector = createCombinedConnector([
+        new TrezorWebUsbConnector({ thp, transportOptions: { usb: usb as unknown as USB } }),
+      ]);
+      const controller = new AbortController();
+      const onAbortableConnect = jest.fn();
+      const finished = expect(
+        connector.connect(device.serialNumber, {
+          signal: controller.signal,
+          onAbortableConnect,
+        })
+      ).rejects.toMatchObject({ name: 'AbortError' });
+
+      await waitForIo(() => device.transferOut.mock.calls.length === 1);
+      jest.advanceTimersByTime(5000);
+      await waitForIo(() => device.transferOut.mock.calls.length === 2);
+      controller.abort();
+      await finished;
+
+      expect(device.open).toHaveBeenCalledTimes(2);
+      expect(device.close).toHaveBeenCalledTimes(2);
+      expect(onAbortableConnect).toHaveBeenCalledTimes(1);
+      expect(device.releaseInterface).not.toHaveBeenCalled();
+      expect(device.opened).toBe(false);
+    });
+  });
+
+  test('identifies a new attachment at the same serialless USB locator', async () => {
+    const device = new FakeUSBDevice({ serialNumber: '' });
+    const usb = new FakeUSB([device]);
+    const transport = new TrezorWebUsbTransport({ usb: usb as unknown as USB });
+    const connector = new TrezorWebUsbConnector({ transport });
+    const [first] = await connector.searchDevices();
+    const [same] = await connector.searchDevices();
+    expect(first.raw?.usbAttachmentId).toBeDefined();
+    expect(same.raw?.usbAttachmentId).toBe(first.raw?.usbAttachmentId);
+    usb.fireDisconnect(device);
+    usb.getDevices.mockResolvedValue([
+      new FakeUSBDevice({ serialNumber: '' }) as unknown as USBDevice,
+    ]);
+    const [replacement] = await connector.searchDevices();
+    expect(replacement.connectId).toBe(first.connectId);
+    expect(replacement.raw?.usbAttachmentId).not.toBe(first.raw?.usbAttachmentId);
+  });
+
   test('enumerateDevices maps Trezor descriptors to ConnectorDevice (uses serialNumber as connectId)', async () => {
     const device = new FakeUSBDevice({ serialNumber: 'SAFE5-AAA' });
     const usb = new FakeUSB([device]);
@@ -334,6 +532,29 @@ describe('TrezorWebUsbConnector', () => {
     expect(device.claimInterface).toHaveBeenCalledWith(0);
   });
 
+  test('closes exactly once even when releasing the interface fails', async () => {
+    const device = new FakeUSBDevice();
+    const transport = new TrezorWebUsbTransport({ usb: new FakeUSB([device]) as unknown as USB });
+    await transport.connect(device.serialNumber);
+    device.releaseInterface.mockRejectedValueOnce(new Error('release failed'));
+    await transport.disconnect(device.serialNumber);
+    await transport.disconnect(device.serialNumber);
+    expect(device.releaseInterface).toHaveBeenCalledTimes(1);
+    expect(device.close).toHaveBeenCalledTimes(1);
+  });
+
+  test('claims the USB interface again if a cached open handle lost its claim', async () => {
+    const device = new FakeUSBDevice({ serialNumber: 'LOST-CLAIM' });
+    const transport = new TrezorWebUsbTransport({ usb: new FakeUSB([device]) as unknown as USB });
+    await transport.connect('LOST-CLAIM');
+    await device.releaseInterface(0);
+
+    await expect(transport.connect('LOST-CLAIM')).resolves.toBe(device);
+
+    expect(device.claimInterface).toHaveBeenCalledTimes(2);
+    expect(device.open).toHaveBeenCalledTimes(1);
+  });
+
   test('write pads short chunks to 64-byte frames', async () => {
     const device = new FakeUSBDevice({ serialNumber: 'WRITE-ME' });
     const usb = new FakeUSB([device]);
@@ -517,6 +738,42 @@ describe('TrezorWebUsbConnector', () => {
     });
   });
 
+  test.each(['enumeration', 'missing', 'claim'] as const)(
+    'can close a previously owned handle after %s fails during reclaim',
+    async phase => {
+      const device = new FakeUSBDevice();
+      const usb = new FakeUSB([device]);
+      const transport = new TrezorWebUsbTransport({ usb: usb as unknown as USB });
+      await transport.connect(device.serialNumber);
+      (device.configuration!.interfaces[0] as { claimed: boolean }).claimed = false;
+      if (phase === 'enumeration')
+        usb.getDevices.mockRejectedValueOnce(new Error('enumeration failed'));
+      if (phase === 'missing') usb.getDevices.mockResolvedValueOnce([]);
+      if (phase === 'claim') device.claimInterface.mockRejectedValueOnce(new Error('claim failed'));
+
+      await expect(transport.connect(device.serialNumber)).rejects.toThrow();
+      await transport.disconnect(device.serialNumber);
+      expect(device.opened).toBe(false);
+      expect(device.close).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test('closes the formerly owned handle when a different USB object replaces it', async () => {
+    const original = new FakeUSBDevice();
+    const replacement = new FakeUSBDevice();
+    const usb = new FakeUSB([original]);
+    const transport = new TrezorWebUsbTransport({ usb: usb as unknown as USB });
+    await transport.connect(original.serialNumber);
+    (original.configuration!.interfaces[0] as { claimed: boolean }).claimed = false;
+    usb.getDevices.mockResolvedValueOnce([replacement] as unknown as USBDevice[]);
+
+    await expect(transport.connect(original.serialNumber)).resolves.toBe(replacement);
+    expect(original.close).toHaveBeenCalledTimes(1);
+    expect(replacement.close).not.toHaveBeenCalled();
+    await transport.disconnect(original.serialNumber);
+    expect(replacement.close).toHaveBeenCalledTimes(1);
+  });
+
   // A browser DOMException is an Error with a legacy numeric `code` (8, 18, even 0) that
   // must not pass as ours. Built by hand: Jest's DOMException is not an Error in its realm.
   test.each([
@@ -551,5 +808,39 @@ describe('TrezorWebUsbConnector', () => {
       code: HardwareErrorCode.DeviceMismatch,
       message: 'Selected device is not a supported Trezor device.',
     });
+  });
+
+  test('mid-exchange THP cancel closes WebUSB handle directly with abortTransfers=true', async () => {
+    const device = new FakeUSBDevice({ serialNumber: 'SAFE7-THP', productName: 'Trezor Safe 7' });
+    const usb = new FakeUSB([device]);
+    const connector = new TrezorWebUsbConnector({
+      transportOptions: { usb: usb as unknown as USB },
+      deviceSessionFactory: ({ transport }) =>
+        ({
+          isThp: true,
+          initialize: async () => ({ vendor: 'trezor.io', device_id: 'SAFE7-THP', model: 'T3W1' }),
+          call: async () => {
+            await transport.write(Buffer.alloc(64));
+            await transport.read();
+            return { type: 'Features', message: {} };
+          },
+        } as never),
+    });
+    const disconnects: string[] = [];
+    connector.on('device-disconnect', e => disconnects.push(e.connectId));
+    await connector.connect('SAFE7-THP');
+
+    device.transferIn.mockImplementationOnce(() => new Promise(() => undefined));
+    const pending = connector.call('SAFE7-THP', 'getFeatures', { refresh: true });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await connector.cancel('SAFE7-THP');
+
+    await expect(pending).resolves.toMatchObject({
+      success: false,
+      error: { code: HardwareErrorCode.UserAborted },
+    });
+    expect(disconnects).toEqual(['SAFE7-THP']);
+    expect(device.close).toHaveBeenCalledTimes(1);
+    expect(device.releaseInterface).not.toHaveBeenCalled();
   });
 });

@@ -215,6 +215,27 @@ describe('NobleBleHandler', () => {
     await handler.dispose();
   });
 
+  test('forwards OS Bluetooth state changes over IPC until the renderer is disposed', async () => {
+    const noble = new FakeNoble();
+    const send = jest.fn();
+    const support = initThirdPartyBleSupport(
+      { send },
+      {
+        ipcMain: new FakeIpcMain(),
+        nobleFactory: () => noble,
+      }
+    );
+
+    await support.handler.checkAvailability();
+    noble.emit('stateChange', 'poweredOff');
+    expect(send).toHaveBeenCalledWith(THIRD_PARTY_BLE_CHANNELS.availabilityChanged, 'poweredOff');
+
+    await support.dispose();
+    noble.emit('stateChange', 'poweredOn');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(noble.listenerCount('stateChange')).toBe(0);
+  });
+
   test('scan starts a continuous scan and returns the current snapshot', async () => {
     const peripheral = new FakePeripheral('id-1', { localName: 'Trezor Safe 7' });
     const noble = new FakeNoble([peripheral]);
@@ -1595,6 +1616,52 @@ describe('native link loss', () => {
       code: HardwareErrorCode.DeviceDisconnected,
       params: { phase: 'write' },
     });
+  });
+
+  test('overlapping same-ID connect abandons the older attempt and preserves notifications on the replacement', async () => {
+    const peripheral = new FakePeripheral('id-1', { localName: 'Trezor Safe 7' });
+    const handler = makeHandler(new FakeNoble([peripheral]));
+    const received: Array<{ id: string; hex: string }> = [];
+    const disconnected = jest.fn();
+    handler.setNotificationListener((id, hex) => received.push({ id, hex }));
+    handler.setDisconnectedListener(disconnected);
+
+    await handler.scan({ ...PADDED_VENDOR, durationMs: 0 });
+    await handler.connect('id-1', PADDED_PROFILE);
+    await handler.subscribe('id-1');
+    expect(peripheral.notifyChar.listenerCount('data')).toBe(1);
+    expect(peripheral.listenerCount('disconnect')).toBe(1);
+
+    let releaseFirstDiscovery!: () => void;
+    peripheral.discoverSomeServicesAndCharacteristicsAsync
+      .mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            releaseFirstDiscovery = () =>
+              resolve({ characteristics: [peripheral.writeChar, peripheral.notifyChar] });
+          })
+      )
+      .mockResolvedValueOnce({ characteristics: [peripheral.writeChar, peripheral.notifyChar] });
+
+    const first = handler.connect('id-1', PADDED_PROFILE);
+    // Let first connect reach service discovery before starting the replacement connect.
+    await new Promise(resolve => setTimeout(resolve, 350));
+    const second = handler.connect('id-1', PADDED_PROFILE);
+
+    await expect(first).rejects.toMatchObject({ code: HardwareErrorCode.DeviceDisconnected });
+    await expect(second).resolves.toEqual({ id: 'id-1', name: 'Trezor Safe 7' });
+    releaseFirstDiscovery();
+    await flush();
+
+    // Previous handlers were removed before replacing the entry; resubscribing yields 1 live listener.
+    expect(peripheral.notifyChar.listenerCount('data')).toBe(0);
+    expect(peripheral.listenerCount('disconnect')).toBe(1);
+    await handler.subscribe('id-1');
+    expect(peripheral.notifyChar.listenerCount('data')).toBe(1);
+    peripheral.notifyChar.emit('data', Buffer.from([0xaa, 0xbb]), true);
+    expect(received).toEqual([{ id: 'id-1', hex: 'aabb' }]);
+    expect(peripheral.disconnectAsync).not.toHaveBeenCalled();
+    expect(disconnected).not.toHaveBeenCalled();
   });
 });
 

@@ -18,6 +18,7 @@ import { DEVICE, FIRMWARE, createFirmwareMessage, createUiMessage } from '../eve
 import { getHDPath, toHardened } from './helpers/pathUtils';
 import { getBleFirmwareReleaseInfo, getFirmwareReleaseInfo } from './firmware/releaseHelper';
 import { LoggerNames, getLogger } from '../utils';
+import { getCoreConnectIdKey } from '../utils/bleConnectId';
 import { generateInstanceId } from '../utils/tracing';
 import { DeviceModelToTypes } from '../types';
 
@@ -155,7 +156,7 @@ export abstract class BaseMethod<Params = undefined> {
       passphraseState?: string;
     };
     return [
-      this.connectId ?? payload.connectId ?? '',
+      getCoreConnectIdKey(this.connectId ?? payload.connectId ?? ''),
       payload.passphraseState ?? '',
       this.name,
     ].join('|');

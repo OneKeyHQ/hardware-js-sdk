@@ -175,6 +175,17 @@ export class OperationRegistry {
     }
   }
 
+  endByTransport(
+    transport: ConnectionType,
+    beforeEnd: (operation: HardwareOperation) => void
+  ): void {
+    for (const operation of [...this._active.values()]) {
+      if (operation.connectionType !== transport) continue;
+      beforeEnd(operation);
+      this.end(operation.operationId, 'disconnect');
+    }
+  }
+
   endAll(reason: OperationEndReason, exceptOperationId?: string): void {
     for (const operationId of [...this._active.keys()]) {
       if (operationId === exceptOperationId) continue;

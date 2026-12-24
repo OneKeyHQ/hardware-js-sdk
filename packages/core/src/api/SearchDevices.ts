@@ -1,9 +1,14 @@
-import { EDeviceType, canonicalizePro2BleAdvertisementName } from '@onekeyfe/hd-shared';
+import {
+  EDeviceType,
+  canonicalizePro2BleAdvertisementName,
+  normalizeBleConnectId,
+} from '@onekeyfe/hd-shared';
 
 import { BaseMethod } from './BaseMethod';
 import TransportManager from '../data-manager/TransportManager';
 import { DataManager } from '../data-manager';
 import { LoggerNames, getDeviceTypeByBleName, getLogger } from '../utils';
+import { canonicalizeCoreBleConnectId, isCoreBleConnectIdFoldable } from '../utils/bleConnectId';
 import { DevicePool } from '../device/DevicePool';
 import { buildProtocolV1FeaturesPayload } from '../deviceProfile/buildDeviceFeatures';
 import { mapProtocolV2DeviceInfoToState } from '../device/DeviceStateMapper';
@@ -279,25 +284,60 @@ export default class SearchDevices extends BaseMethod {
      */
     if (DataManager.isBleConnect(env)) {
       const devices: SearchDevice[] = [];
-      const seenIds = new Set<string>();
+      const seenIndexByKey = new Map<string, number>();
+      const preferredCase = env === 'desktop-web-ble' ? 'lower' : 'upper';
 
       for (const device of devicesDescriptor) {
-        const lowerId = device.id?.toLowerCase();
-        if (!seenIds.has(lowerId)) {
-          seenIds.add(lowerId);
-          const rawBleName =
-            device.name ?? (device as unknown as { localName?: string }).localName ?? '';
-          const bleName = canonicalizePro2BleAdvertisementName(rawBleName);
-          devices.push({
-            ...device,
-            connectId: device.id,
-            serialNo: null,
-            // BLE discovery cannot provide a physical-device identity before initialization.
-            uuid: '',
-            deviceId: null,
-            name: bleName || device.name || '',
-            deviceType: getDeviceTypeByBleName(bleName),
-          });
+        const rawId = typeof device.id === 'string' ? device.id : '';
+        const matchOptions = { commType: device.commType };
+        const isFoldableBleId = isCoreBleConnectIdFoldable(rawId, matchOptions);
+        const commTypeNamespace = (device.commType ?? '').trim().toLowerCase();
+        const dedupId = isFoldableBleId
+          ? normalizeBleConnectId(rawId, 'lower', matchOptions)
+          : rawId;
+        const dedupKey = `${commTypeNamespace}\0${dedupId}`;
+        const resolvedId = isFoldableBleId
+          ? canonicalizeCoreBleConnectId(rawId, matchOptions)
+          : device.id;
+        const rawBleName =
+          device.name ?? (device as unknown as { localName?: string }).localName ?? '';
+        const bleName = canonicalizePro2BleAdvertisementName(rawBleName);
+        const nextDevice: SearchDevice = {
+          ...device,
+          ...(resolvedId !== device.id ? { id: resolvedId } : {}),
+          connectId: resolvedId,
+          serialNo: null,
+          // BLE discovery cannot provide a physical-device identity before initialization.
+          uuid: '',
+          deviceId: null,
+          name: bleName || device.name || '',
+          deviceType: getDeviceTypeByBleName(bleName),
+        };
+
+        const existingIndex = seenIndexByKey.get(dedupKey);
+        if (existingIndex === undefined) {
+          seenIndexByKey.set(dedupKey, devices.length);
+          devices.push(nextDevice);
+        } else if (isFoldableBleId) {
+          const existing = devices[existingIndex];
+          const preferredId = normalizeBleConnectId(rawId, preferredCase, matchOptions);
+          const incomingMatchesPreferred = rawId.trim() === preferredId;
+          const existingMatchesPreferred = (existing.connectId ?? '').trim() === preferredId;
+          if (incomingMatchesPreferred && !existingMatchesPreferred) {
+            devices[existingIndex] = {
+              ...existing,
+              ...nextDevice,
+              name: nextDevice.name || existing.name,
+              ...(existing.bleColorCode && !nextDevice.bleColorCode
+                ? { bleColorCode: existing.bleColorCode }
+                : {}),
+            };
+          } else if (nextDevice.bleColorCode && !existing.bleColorCode) {
+            devices[existingIndex] = {
+              ...existing,
+              bleColorCode: nextDevice.bleColorCode,
+            };
+          }
         }
       }
       return devices;

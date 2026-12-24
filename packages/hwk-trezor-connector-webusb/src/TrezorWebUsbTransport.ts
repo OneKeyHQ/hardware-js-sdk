@@ -24,6 +24,8 @@ export interface TrezorWebUsbDescriptor {
   /** Stable id used as connectId. Prefers serialNumber; falls back to a synthesized id. */
   connectId: string;
   serialNumber?: string;
+  /** Local attachment generation for a serialless locator, never a device identity. */
+  usbAttachmentId?: number;
   vendorId: number;
   productId: number;
   productName?: string;
@@ -141,6 +143,10 @@ export class TrezorWebUsbTransport {
 
   private readonly _disconnectHandlers = new Map<string, Set<() => void>>();
 
+  private readonly _attachments = new Map<string, { device: USBDevice; id: number }>();
+
+  private _nextAttachmentId = 0;
+
   private readonly _globalDisconnectListener: (event: USBConnectionEvent) => void;
 
   constructor(options: TrezorWebUsbTransportOptions = {}) {
@@ -214,12 +220,17 @@ export class TrezorWebUsbTransport {
         })),
       });
     }
-    return trezorDevices.map((device, index) => this._toDescriptor(device, index));
+    const descriptors = trezorDevices.map((device, index) => this._toDescriptor(device, index));
+    for (const id of this._attachments.keys()) {
+      if (!descriptors.some(descriptor => descriptor.connectId === id))
+        this._attachments.delete(id);
+    }
+    return descriptors;
   }
 
   async connect(connectId: string): Promise<USBDevice> {
     const existing = this._connected.get(connectId);
-    if (existing) {
+    if (existing?.opened && this._isInterfaceClaimed(existing, TREZOR_USB_INTERFACE_ID)) {
       return existing;
     }
 
@@ -273,11 +284,15 @@ export class TrezorWebUsbTransport {
       }
     }
 
+    const previous = this._connected.get(connectId);
     this._connected.set(connectId, device);
+    if (previous?.opened && previous !== device) {
+      await this._safeReleaseAndClose(connectId, previous);
+    }
     return device;
   }
 
-  async disconnect(connectId: string): Promise<void> {
+  async disconnect(connectId: string, { abortTransfers = false } = {}): Promise<void> {
     const device = this._connected.get(connectId);
     this._connected.delete(connectId);
     if (!device) return;
@@ -285,24 +300,9 @@ export class TrezorWebUsbTransport {
     // re-enumerates the device and orphans the handle, wedging a THP device
     // (Safe 7) so the next connect's first transferOut hangs. Suite resets here
     // but over node-usb (a clean libusb port reset). releaseInterface + close
-    // is the clean WebUSB teardown.
-    if (device.opened && this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)) {
-      try {
-        await device.releaseInterface(TREZOR_USB_INTERFACE_ID);
-      } catch (error) {
-        this._log('warn', 'webusb.disconnect.releaseInterface.error', {
-          connectId,
-          error: String(error),
-        });
-      }
-    }
-    try {
-      if (device.opened) {
-        await device.close();
-      }
-    } catch (error) {
-      this._log('warn', 'webusb.disconnect.close.error', { connectId, error: String(error) });
-    }
+    // is the normal teardown. For stalled initialization, close directly to
+    // cancel pending transfers and release all claims together.
+    await this._safeReleaseAndClose(connectId, device, 'webusb.disconnect', abortTransfers);
   }
 
   async write(connectId: string, data: Uint8Array, signal?: AbortSignal): Promise<void> {
@@ -376,6 +376,7 @@ export class TrezorWebUsbTransport {
     }
     this._connected.clear();
     this._disconnectHandlers.clear();
+    this._attachments.clear();
   }
 
   private _ensureConnected(connectId: string): USBDevice {
@@ -384,15 +385,23 @@ export class TrezorWebUsbTransport {
     return device;
   }
 
-  // Release+close a device we opened but never registered in `_connected`
-  // (e.g. connect() failing after open()), which disconnect() can't clean up.
-  private async _safeReleaseAndClose(connectId: string, device: USBDevice): Promise<void> {
+  // Release a handle that disconnect() no longer owns, such as a failed open or replaced handle.
+  private async _safeReleaseAndClose(
+    connectId: string,
+    device: USBDevice,
+    source = 'webusb.connect.cleanup',
+    abortTransfers = false
+  ): Promise<void> {
     try {
-      if (device.opened && this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)) {
+      if (
+        !abortTransfers &&
+        device.opened &&
+        this._isInterfaceClaimed(device, TREZOR_USB_INTERFACE_ID)
+      ) {
         await device.releaseInterface(TREZOR_USB_INTERFACE_ID);
       }
     } catch (error) {
-      this._log('warn', 'webusb.connect.cleanup.releaseInterface.error', {
+      this._log('warn', `${source}.releaseInterface.error`, {
         connectId,
         error: String(error),
       });
@@ -400,7 +409,7 @@ export class TrezorWebUsbTransport {
     try {
       if (device.opened) await device.close();
     } catch (error) {
-      this._log('warn', 'webusb.connect.cleanup.close.error', { connectId, error: String(error) });
+      this._log('warn', `${source}.close.error`, { connectId, error: String(error) });
     }
   }
 
@@ -413,8 +422,14 @@ export class TrezorWebUsbTransport {
       configurationName: config.configurationName,
       interfaceCount: config.interfaces?.length ?? 0,
     }));
+    const connectId = resolveConnectId(device, index);
+    if (!device.serialNumber) {
+      const id = this._attachments.get(connectId)?.id ?? ++this._nextAttachmentId;
+      this._attachments.set(connectId, { device, id });
+    }
     return {
-      connectId: resolveConnectId(device, index),
+      connectId,
+      usbAttachmentId: this._attachments.get(connectId)?.id,
       serialNumber: device.serialNumber || undefined,
       vendorId: device.vendorId,
       productId: device.productId,
@@ -518,6 +533,10 @@ export class TrezorWebUsbTransport {
   }
 
   private _handlePhysicalDisconnect(device: USBDevice): void {
+    // A failed identity probe already closed the session before the physical unplug.
+    for (const [id, attachment] of this._attachments) {
+      if (attachment.device === device) this._attachments.delete(id);
+    }
     // Find which connectId this corresponds to.
     for (const [connectId, connected] of this._connected) {
       if (connected === device) {

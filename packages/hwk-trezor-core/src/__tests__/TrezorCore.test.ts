@@ -7,7 +7,7 @@ import {
 } from '@onekeyfe/hwk-trezor-protocol';
 import { buildMessage, createChunks } from '@onekeyfe/hwk-trezor-transport/hwk';
 
-import { type TrezorByteTransport, TrezorCore } from '../index';
+import { type TrezorByteTransport, TrezorCore, TrezorProtocolError } from '../index';
 
 class MemoryByteTransport implements TrezorByteTransport {
   readonly writes: Buffer[] = [];
@@ -302,6 +302,33 @@ describe('TrezorCore', () => {
       jest.advanceTimersByTime(10_000);
       expect(await result).toBe(disconnected);
       expect(transport.read).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('normalizes THP ACK deadline expiration to ThpAckTimeout with origin transport (#5)', async () => {
+    jest.useFakeTimers({ doNotFake: ['performance', 'setImmediate'] });
+    try {
+      const thpState = new protocolThp.ThpState();
+      thpState.setChannel(Buffer.from('1234', 'hex'));
+      const transport = new MemoryByteTransport([]);
+      transport.read = jest.fn(
+        (sig?: AbortSignal) =>
+          new Promise((_, rej) =>
+            sig?.addEventListener('abort', () => rej(new Error('ack')), { once: true })
+          )
+      );
+      const pending = new TrezorCore({ transport, protocol: protocolV2 })
+        .call('ThpHandshakeInitRequest', { key: '00'.repeat(32) }, { thpState })
+        .catch((error: unknown) => error);
+      for (let i = 0; i < 4; i += 1) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        jest.advanceTimersByTime(10_000);
+      }
+      const err = await pending;
+      expect(err).toBeInstanceOf(TrezorProtocolError);
+      expect(err).toMatchObject({ code: 'ThpAckTimeout', origin: 'transport' });
     } finally {
       jest.useRealTimers();
     }
