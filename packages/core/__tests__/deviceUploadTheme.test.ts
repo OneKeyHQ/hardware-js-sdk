@@ -49,7 +49,8 @@ function createThemeDeviceMock(options?: {
   transportType?: string;
   failRefresh?: boolean;
 }) {
-  const supportedMessages = options?.supportedMessages ?? [60412, 60805];
+  const supportedMessages = options?.supportedMessages ?? [60411, 60412, 60805];
+  let activeGuid = options?.initialThemeGuid === undefined ? '' : options.initialThemeGuid;
   const writes: Array<{
     path: string;
     offset: number;
@@ -84,6 +85,9 @@ function createThemeDeviceMock(options?: {
     ) => {
       calls.push({ name, params });
 
+      if (name === 'DeviceSettingsGet') {
+        return { message: { theme_guid: activeGuid ?? undefined } };
+      }
       if (name === 'FilesystemFileWrite') {
         if (!params.file) {
           throw new Error('Missing file payload');
@@ -142,6 +146,7 @@ function createThemeDeviceMock(options?: {
       }
 
       if (name === 'DeviceSettingsSet') {
+        activeGuid = params.settings?.theme_guid as string;
         return { message: { message: 'ok' } };
       }
 
@@ -325,7 +330,22 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     const { device, calls } = createThemeDeviceMock({ initialThemeGuid: metadata.guid });
     method.device = device as any;
     await expect(method.run()).rejects.toThrow('Cannot overwrite the active theme');
-    expect(calls).toHaveLength(0);
+    expect(calls.map(call => call.name)).toEqual(['DeviceSettingsGet']);
+  });
+
+  test('blocks writes when fresh settings omit the active GUID despite a cached default', async () => {
+    const method = new DeviceUploadTheme({
+      id: 1,
+      payload: { method: 'deviceUploadTheme', ...metadata, portfolioGradient: false },
+    });
+    method.init();
+    const { device, writes } = createThemeDeviceMock({ initialThemeGuid: null });
+    device.state.settings.themeGuid = '';
+    method.device = device as any;
+    await expect(method.run()).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.DeviceNotSupportMethod,
+    });
+    expect(writes).toHaveLength(0);
   });
 
   test('includes a manifest for icon-only themes', async () => {
@@ -365,7 +385,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     method.postMessage = jest.fn();
     method.init();
 
-    const { device } = createThemeDeviceMock({
+    const { device, writes } = createThemeDeviceMock({
       initialThemeGuid: previousGuid,
       failRefresh: true,
     });
@@ -374,6 +394,10 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     const res = await method.run();
     expect(res.themeGuid).toBeNull();
     expect(res.path).toBe(packagePath);
+    const previousWrites = writes.length;
+    device.state.settings.themeGuid = null;
+    await expect(method.run()).rejects.toThrow('Cannot overwrite the active theme');
+    expect(writes).toHaveLength(previousWrites);
     expect(warn).toHaveBeenCalled();
   });
 
@@ -413,7 +437,9 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
     method.init();
 
     const { device, typedCall } = createThemeDeviceMock();
-    typedCall.mockRejectedValueOnce(new Error('write failure'));
+    typedCall
+      .mockResolvedValueOnce({ message: { theme_guid: '' } })
+      .mockRejectedValueOnce(new Error('write failure'));
     method.device = device as any;
 
     await expect(method.run()).rejects.toThrow('write failure');
@@ -518,6 +544,9 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
           _res?: string,
           params?: { file?: { path: string; offset: number; total_size: number; data: Uint8Array } }
         ) => {
+          if (name === 'DeviceSettingsGet') {
+            return Promise.resolve({ message: { theme_guid: previousGuid } });
+          }
           if (name === 'FilesystemFileWrite' && params?.file) {
             return Promise.resolve({
               message: {
@@ -551,7 +580,7 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
         updateState: updateSpy,
         ensureProtocolV2RuntimeContext: jest.fn(() =>
           Promise.resolve({
-            supported_messages: [60412, 60805],
+            supported_messages: [60411, 60412, 60805],
           })
         ),
         refreshProtocolV2SettingsAfterMutation: jest.fn(() => {
@@ -633,6 +662,9 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
         ) => {
           observedTimeouts.push({ name, timeoutMs: callOpts?.timeoutMs });
           now += 15;
+          if (name === 'DeviceSettingsGet') {
+            return Promise.resolve({ message: { theme_guid: '' } });
+          }
           if (name === 'FilesystemFileWrite' && params.file) {
             return Promise.resolve({
               message: {
@@ -675,7 +707,8 @@ describe('DeviceUploadTheme and DeviceResetTheme', () => {
 
       const writeCall = observedTimeouts.find(entry => entry.name === 'FilesystemFileWrite');
       const setCall = observedTimeouts.find(entry => entry.name === 'DeviceSettingsSet');
-      expect(writeCall?.timeoutMs).toBeLessThanOrEqual(200);
+      expect(observedTimeouts[0]).toEqual({ name: 'DeviceSettingsGet', timeoutMs: 200 });
+      expect(writeCall?.timeoutMs).toBeLessThan(200);
       expect(setCall?.timeoutMs).toBeLessThan(Number(writeCall?.timeoutMs));
       expect(res.themeGuid).toBeNull();
       expect(warn).toHaveBeenCalled();
@@ -1061,6 +1094,9 @@ describe('DeviceGetTheme', () => {
         ) => {
           if (name === 'DeviceStatusGet') {
             return { message: { unlocked: false } };
+          }
+          if (name === 'DeviceSettingsGet') {
+            return { message: { theme_guid: '' } };
           }
           if (name === 'FilesystemFileWrite' && opts?.fileWritePipeline && params.file) {
             pipelineCallCount += 1;

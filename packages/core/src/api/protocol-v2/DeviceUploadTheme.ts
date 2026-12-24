@@ -16,6 +16,7 @@ import {
   buildPro2ThemePackageFromEncodedIcons,
   encodePro2ThemeHeroIcon,
   getPro2ThemePackagePath,
+  isPro2ThemeGuid,
 } from '../../utils/pro2Theme';
 import { BaseMethod } from '../BaseMethod';
 import { decodeJpegBase64ToRgba } from '../helpers/base64Data';
@@ -50,6 +51,7 @@ export type DeviceUploadThemeResponse = {
   message?: string;
 };
 
+const DEVICE_SETTINGS_GET_MESSAGE_TYPE = 60411;
 const DEVICE_SETTINGS_SET_MESSAGE_TYPE = 60412;
 const FILESYSTEM_FILE_WRITE_MESSAGE_TYPE = 60805;
 const Log = getLogger(LoggerNames.Method);
@@ -141,11 +143,15 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
       protocolInfo,
       FILESYSTEM_FILE_WRITE_MESSAGE_TYPE
     );
+    const hasSettingsGet = supportsProtocolV2Message(
+      protocolInfo,
+      DEVICE_SETTINGS_GET_MESSAGE_TYPE
+    );
     const hasSettingsSet = supportsProtocolV2Message(
       protocolInfo,
       DEVICE_SETTINGS_SET_MESSAGE_TYPE
     );
-    if (!hasFileWrite || !hasSettingsSet) {
+    if (!hasFileWrite || !hasSettingsGet || !hasSettingsSet) {
       throw createDeviceNotSupportMethodError(this.name, this.device.getCurrentFirmwareType());
     }
   }
@@ -161,7 +167,25 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     this.throwIfAborted();
 
     const { guid } = builtTheme.manifest;
-    if (this.device.state?.settings.themeGuid === guid) {
+    // A failed post-apply readback can leave the cache empty. Only an explicit
+    // empty GUID from the device means that the built-in theme is active.
+    const { message: settings } = await runWithProtocolV2Deadline(
+      () =>
+        this.device.commands.typedCall(
+          'DeviceSettingsGet',
+          'DeviceSettings',
+          {},
+          deadlineAt !== undefined
+            ? { timeoutMs: getRemainingProtocolV2TimeoutMs(deadlineAt) }
+            : undefined
+        ),
+      deadlineAt
+    );
+    this.throwIfAborted();
+    if (settings.theme_guid !== '' && !isPro2ThemeGuid(settings.theme_guid)) {
+      throw createDeviceNotSupportMethodError(this.name, this.device.getCurrentFirmwareType());
+    }
+    if (settings.theme_guid === guid) {
       throw invalidParameter('Cannot overwrite the active theme. Use a new GUID.');
     }
     const path = getPro2ThemePackagePath(guid);
