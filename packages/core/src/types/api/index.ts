@@ -68,6 +68,8 @@ import type { evmGetAddress } from './evmGetAddress';
 import type { evmGetPublicKey } from './evmGetPublicKey';
 import type { evmPQCreateSession } from './evmPQCreateSession';
 import type { evmPQSignTransfer } from './evmPQSignTransfer';
+import type { pqGetPublicKey } from './pqGetPublicKey';
+import type { pqSignDigest } from './pqSignDigest';
 import type { evmSignMessage } from './evmSignMessage';
 import type { evmSignMessageEIP712 } from './evmSignMessageEIP712';
 import type { evmSignTransaction } from './evmSignTransaction';
@@ -291,6 +293,8 @@ export type CoreApi = {
   evmGetPublicKey: typeof evmGetPublicKey;
   evmPQCreateSession: typeof evmPQCreateSession;
   evmPQSignTransfer: typeof evmPQSignTransfer;
+  pqGetPublicKey: typeof pqGetPublicKey;
+  pqSignDigest: typeof pqSignDigest;
   evmSignMessage: typeof evmSignMessage;
   evmSignMessageEIP712: typeof evmSignMessageEIP712;
   evmSignTransaction: typeof evmSignTransaction;

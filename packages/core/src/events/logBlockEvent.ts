@@ -15,6 +15,8 @@ const LogPayloadBlockMethod: Set<string> = new Set([
   'btcSignMessage',
   'evmPQCreateSession',
   'evmPQSignTransfer',
+  'pqGetPublicKey',
+  'pqSignDigest',
   'deviceUploadNft',
   'deviceUploadWallpaper',
   'uploadPortfolio',

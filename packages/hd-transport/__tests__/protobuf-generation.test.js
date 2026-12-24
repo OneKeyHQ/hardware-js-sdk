@@ -47,6 +47,11 @@ test('latest additive V2 fields, settings values, and PQ demo messages survive r
     'MessageType_EthereumPQChunkOneKey',
     'MessageType_EthereumPQChunkAckOneKey',
     'MessageType_EthereumPQDoneOneKey',
+    'MessageType_PQGetPublicKeyOneKey',
+    'MessageType_PQSignDigestOneKey',
+    'MessageType_PQChunkOneKey',
+    'MessageType_PQChunkAckOneKey',
+    'MessageType_PQDoneOneKey',
   ])
     delete data.nested.MessageType.values[name];
   for (const name of [
@@ -55,6 +60,11 @@ test('latest additive V2 fields, settings values, and PQ demo messages survive r
     'EthereumPQChunkOneKey',
     'EthereumPQChunkAckOneKey',
     'EthereumPQDoneOneKey',
+    'PQGetPublicKeyOneKey',
+    'PQSignDigestOneKey',
+    'PQChunkOneKey',
+    'PQChunkAckOneKey',
+    'PQDoneOneKey',
   ])
     delete data.nested[name];
   expect(applyProtocolV2Additions(data)).toEqual(schema);

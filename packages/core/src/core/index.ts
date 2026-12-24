@@ -998,10 +998,10 @@ function initDeviceForBle(method: BaseMethod) {
  * Check if we can skip initialize for this method
  */
 function canSkipInitialize(method: BaseMethod, device: Device): boolean {
-  // PQ sign-transfer must reuse the active USB session created by evmPQCreateSession
-  // verbatim; sending DeviceInfoGet / ProtocolInfoRequest / DeviceStatusGet wipes firmware PQ state.
+  // PQ sign methods must reuse the active USB session created by evmPQCreateSession
+  // or pqGetPublicKey verbatim; sending DeviceInfoGet / ProtocolInfoRequest / DeviceStatusGet wipes firmware PQ state.
   if (
-    method.name === 'evmPQSignTransfer' &&
+    (method.name === 'evmPQSignTransfer' || method.name === 'pqSignDigest') &&
     device.keepSession &&
     device.hasDeviceAcquire() &&
     !device.isUnacquired()

@@ -137,7 +137,7 @@ export default class EVMPQSignTransfer extends BaseMethod<EthereumPQSignTransfer
 
       return {
         sessionId: result.sessionId,
-        owner: result.owner,
+        owner: result.owner as string,
         algorithm: result.algorithm,
         pqSignature: result.dataHex,
         unsignedHash: result.unsignedHash as string,

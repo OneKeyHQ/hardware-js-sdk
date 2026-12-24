@@ -5624,6 +5624,38 @@ export type EthereumPQDoneOneKey = {
   y_parity?: number;
 };
 
+// PQGetPublicKeyOneKey
+export type PQGetPublicKeyOneKey = {};
+
+// PQSignDigestOneKey
+export type PQSignDigestOneKey = {
+  session_id: string;
+  digest: string;
+};
+
+// PQChunkOneKey
+export type PQChunkOneKey = {
+  session_id: string;
+  kind: number;
+  total: number;
+  offset: number;
+  payload: string;
+};
+
+// PQChunkAckOneKey
+export type PQChunkAckOneKey = {
+  session_id: string;
+  kind: number;
+  next_offset: number;
+};
+
+// PQDoneOneKey
+export type PQDoneOneKey = {
+  session_id: string;
+  kind: number;
+  algorithm: string;
+};
+
 export enum ProtocolV2FailureType {
   Failure_InvalidMessage = 1,
   Failure_UndefinedError = 2,
@@ -6342,6 +6374,11 @@ export type MessageType = {
   EthereumPQChunkOneKey: EthereumPQChunkOneKey;
   EthereumPQChunkAckOneKey: EthereumPQChunkAckOneKey;
   EthereumPQDoneOneKey: EthereumPQDoneOneKey;
+  PQGetPublicKeyOneKey: PQGetPublicKeyOneKey;
+  PQSignDigestOneKey: PQSignDigestOneKey;
+  PQChunkOneKey: PQChunkOneKey;
+  PQChunkAckOneKey: PQChunkAckOneKey;
+  PQDoneOneKey: PQDoneOneKey;
 };
 
 export type MessageKey = keyof MessageType;

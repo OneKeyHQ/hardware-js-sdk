@@ -11678,7 +11678,12 @@
         "MessageType_EthereumPQSignTransferOneKey": 20131,
         "MessageType_EthereumPQChunkOneKey": 20132,
         "MessageType_EthereumPQChunkAckOneKey": 20133,
-        "MessageType_EthereumPQDoneOneKey": 20134
+        "MessageType_EthereumPQDoneOneKey": 20134,
+        "MessageType_PQGetPublicKeyOneKey": 20140,
+        "MessageType_PQSignDigestOneKey": 20141,
+        "MessageType_PQChunkOneKey": 20142,
+        "MessageType_PQChunkAckOneKey": 20143,
+        "MessageType_PQDoneOneKey": 20144
       },
       "reserved": [
         [90, 92],
@@ -14445,6 +14450,90 @@
         "y_parity": {
           "type": "uint32",
           "id": 8
+        }
+      }
+    },
+    "PQGetPublicKeyOneKey": {
+      "fields": {}
+    },
+    "PQSignDigestOneKey": {
+      "fields": {
+        "session_id": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
+        },
+        "digest": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 2
+        }
+      }
+    },
+    "PQChunkOneKey": {
+      "fields": {
+        "session_id": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
+        },
+        "kind": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        },
+        "total": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 3
+        },
+        "offset": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 4
+        },
+        "payload": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 5
+        }
+      }
+    },
+    "PQChunkAckOneKey": {
+      "fields": {
+        "session_id": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
+        },
+        "kind": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        },
+        "next_offset": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 3
+        }
+      }
+    },
+    "PQDoneOneKey": {
+      "fields": {
+        "session_id": {
+          "rule": "required",
+          "type": "bytes",
+          "id": 1
+        },
+        "kind": {
+          "rule": "required",
+          "type": "uint32",
+          "id": 2
+        },
+        "algorithm": {
+          "rule": "required",
+          "type": "string",
+          "id": 3
         }
       }
     }

@@ -35,6 +35,11 @@ enum MessageType {
   MessageType_EthereumPQChunkOneKey = 20132;
   MessageType_EthereumPQChunkAckOneKey = 20133;
   MessageType_EthereumPQDoneOneKey = 20134;
+  MessageType_PQGetPublicKeyOneKey = 20140;
+  MessageType_PQSignDigestOneKey = 20141;
+  MessageType_PQChunkOneKey = 20142;
+  MessageType_PQChunkAckOneKey = 20143;
+  MessageType_PQDoneOneKey = 20144;
 }
 
 enum StarknetPublicKeyType {
@@ -194,4 +199,31 @@ message EthereumPQDoneOneKey {
   optional bytes r = 6;
   optional bytes s = 7;
   optional uint32 y_parity = 8;
+}
+
+message PQGetPublicKeyOneKey {}
+
+message PQSignDigestOneKey {
+  required bytes session_id = 1;
+  required bytes digest = 2;
+}
+
+message PQChunkOneKey {
+  required bytes session_id = 1;
+  required uint32 kind = 2;
+  required uint32 total = 3;
+  required uint32 offset = 4;
+  required bytes payload = 5;
+}
+
+message PQChunkAckOneKey {
+  required bytes session_id = 1;
+  required uint32 kind = 2;
+  required uint32 next_offset = 3;
+}
+
+message PQDoneOneKey {
+  required bytes session_id = 1;
+  required uint32 kind = 2;
+  required string algorithm = 3;
 }

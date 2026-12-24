@@ -65,7 +65,7 @@ export default class EVMPQCreateSession extends BaseMethod<EthereumPQCreateSessi
       return {
         sessionId: result.sessionId,
         publicKey: result.dataHex,
-        owner: result.owner,
+        owner: result.owner as string,
         algorithm: result.algorithm,
       };
     } catch (error) {

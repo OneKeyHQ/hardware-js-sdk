@@ -81,6 +81,9 @@ export { default as evmSignTransaction } from './evm/EVMSignTransaction';
 export { default as evmSignTypedData } from './evm/EVMSignTypedData';
 export { default as evmVerifyMessage } from './evm/EVMVerifyMessage';
 
+export { default as pqGetPublicKey } from './pq/PQGetPublicKey';
+export { default as pqSignDigest } from './pq/PQSignDigest';
+
 export { default as starcoinGetAddress } from './starcoin/StarcoinGetAddress';
 export { default as starcoinGetPublicKey } from './starcoin/StarcoinGetPublicKey';
 export { default as starcoinSignMessage } from './starcoin/StarcoinSignMessage';

@@ -290,6 +290,11 @@ describe('transport log sanitization', () => {
     'EthereumPQChunkOneKey',
     'EthereumPQChunkAckOneKey',
     'EthereumPQDoneOneKey',
+    'PQGetPublicKeyOneKey',
+    'PQSignDigestOneKey',
+    'PQChunkOneKey',
+    'PQChunkAckOneKey',
+    'PQDoneOneKey',
   ])('redacts the complete %s request and response', name => {
     const payload = { session_id: '00'.repeat(16), payload: 'aa'.repeat(40) };
     expect(createTransportCallLog(name, 'V2', payload).request).toBe('[REDACTED]');

@@ -69,6 +69,8 @@ export type { EVMAddress, EVMGetAddressParams } from './evmGetAddress';
 export type { EVMPublicKey, EVMGetPublicKeyParams } from './evmGetPublicKey';
 export type { EVMPQCreateSessionParams, EVMPQSession } from './evmPQCreateSession';
 export type { EVMPQSignTransferParams, EVMPQSignedTransfer } from './evmPQSignTransfer';
+export type { PQGetPublicKeyParams, PQPublicKeyResult } from './pqGetPublicKey';
+export type { PQSignDigestParams, PQSignDigestResult } from './pqSignDigest';
 export type { EVMSignMessageParams } from './evmSignMessage';
 export type { EVMSignMessageEIP712Params } from './evmSignMessageEIP712';
 export type {

@@ -58,7 +58,10 @@ const isSensitiveLogKey = (key: string) => {
 };
 
 const isSigningMessage = (messageName?: string) =>
-  Boolean(messageName && /(?:sign|txack|transaction|pczt|calldata|^EthereumPQ)/i.test(messageName));
+  Boolean(
+    messageName &&
+      /(?:sign|txack|transaction|pczt|calldata|^EthereumPQ|^PQ.*OneKey)/i.test(messageName)
+  );
 
 // Key image and tx key exchanges carry per-output secrets under generic field names (iv, blob, salt).
 const isMoneroSecretMessage = (messageName?: string) =>

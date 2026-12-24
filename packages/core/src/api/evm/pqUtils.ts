@@ -11,6 +11,12 @@ import type {
   EthereumPQDoneOneKey,
   EthereumPQSignTransferOneKey,
   MessageResponse,
+  PQChunkAckOneKey,
+  PQChunkOneKey,
+  PQDoneOneKey,
+  PQGetPublicKeyOneKey,
+  PQSignDigestOneKey,
+  TransportCallOptions,
   TypedCall,
 } from '@onekeyfe/hd-transport';
 import type { Device } from '../../device/Device';
@@ -24,6 +30,7 @@ export const PQ_MAX_GAS_FEE = 2_000_000_000;
 export const PQ_MAX_PRIORITY_FEE = 100_000_000;
 export const PQ_ALGORITHM = 'leanSPHINCS:160-v1' as const;
 export const PQ_CHUNK_BYTES = 1024;
+export const PQ_DIGEST_TIMEOUT_MS = 150_000;
 export const PQ_KIND_PUBLIC_KEY = 1;
 export const PQ_KIND_SIGNATURE = 2;
 export const PQ_PUBLIC_KEY_BYTES = 40;
@@ -211,7 +218,7 @@ export function assertPQUsbTransport(device: Pick<Device, 'isProtocolV2'>): void
 
 export type PQChunkStreamResult = {
   sessionId: string;
-  owner: string;
+  owner?: string;
   algorithm: typeof PQ_ALGORITHM;
   dataHex: string;
   unsignedHash?: string;
@@ -238,20 +245,59 @@ type ReceivePQChunkedResultParams =
       expectedTotal: typeof PQ_SIGNATURE_BYTES;
       expectedOwner: string;
       expectedSessionId: string;
+    }
+  | {
+      typedCall: TypedCall;
+      initialType: 'PQGetPublicKeyOneKey';
+      initialMessage: PQGetPublicKeyOneKey;
+      expectedKind: typeof PQ_KIND_PUBLIC_KEY;
+      expectedTotal: typeof PQ_PUBLIC_KEY_BYTES;
+      expectedOwner?: undefined;
+      expectedSessionId?: undefined;
+      timeoutMs?: number;
+    }
+  | {
+      typedCall: TypedCall;
+      initialType: 'PQSignDigestOneKey';
+      initialMessage: PQSignDigestOneKey;
+      expectedKind: typeof PQ_KIND_SIGNATURE;
+      expectedTotal: typeof PQ_SIGNATURE_BYTES;
+      expectedOwner?: undefined;
+      expectedSessionId: string;
+      timeoutMs?: number;
     };
+
+type GenericPQChunkPayload = {
+  session_id: string;
+  kind: number;
+  total: number;
+  offset: number;
+  payload: string;
+};
+
+type GenericPQDonePayload = {
+  session_id: string;
+  kind: number;
+  algorithm: string;
+  owner?: string;
+  unsigned_hash?: string;
+  r?: string;
+  s?: string;
+  y_parity?: number;
+};
 
 export async function receivePQChunkedResult(
   params: ReceivePQChunkedResultParams
 ): Promise<PQChunkStreamResult> {
-  const {
-    typedCall,
-    initialType,
-    initialMessage,
-    expectedKind,
-    expectedTotal,
-    expectedOwner,
-    expectedSessionId,
-  } = params;
+  const { typedCall, initialType, expectedKind, expectedTotal, expectedOwner, expectedSessionId } =
+    params;
+
+  const isDigestProtocol =
+    initialType === 'PQGetPublicKeyOneKey' || initialType === 'PQSignDigestOneKey';
+  const chunkType = isDigestProtocol ? 'PQChunkOneKey' : 'EthereumPQChunkOneKey';
+  const doneType = isDigestProtocol ? 'PQDoneOneKey' : 'EthereumPQDoneOneKey';
+  const callOptions: TransportCallOptions | undefined =
+    isDigestProtocol && params.timeoutMs ? { timeoutMs: params.timeoutMs } : undefined;
 
   const chunks: string[] = [];
   let receivedBytes = 0;
@@ -263,17 +309,45 @@ export async function receivePQChunkedResult(
   };
 
   try {
-    let response: MessageResponse<'EthereumPQChunkOneKey' | 'EthereumPQDoneOneKey'> =
-      initialType === 'EthereumPQCreateSessionOneKey'
-        ? await typedCall(initialType, 'EthereumPQChunkOneKey', initialMessage)
-        : await typedCall(initialType, 'EthereumPQChunkOneKey', initialMessage);
+    let response: MessageResponse<
+      'EthereumPQChunkOneKey' | 'EthereumPQDoneOneKey' | 'PQChunkOneKey' | 'PQDoneOneKey'
+    >;
+    if (params.initialType === 'EthereumPQCreateSessionOneKey') {
+      response = await typedCall(
+        params.initialType,
+        'EthereumPQChunkOneKey',
+        params.initialMessage
+      );
+    } else if (params.initialType === 'EthereumPQSignTransferOneKey') {
+      response = await typedCall(
+        params.initialType,
+        'EthereumPQChunkOneKey',
+        params.initialMessage
+      );
+    } else if (params.initialType === 'PQGetPublicKeyOneKey') {
+      response = await typedCall(
+        params.initialType,
+        'PQChunkOneKey',
+        params.initialMessage,
+        callOptions
+      );
+    } else {
+      response = await typedCall(
+        params.initialType,
+        'PQChunkOneKey',
+        params.initialMessage,
+        callOptions
+      );
+    }
 
-    while (response.type === 'EthereumPQChunkOneKey') {
-      const chunk = response.message as EthereumPQChunkOneKey;
+    while (response.type === chunkType) {
+      const chunk = response.message as
+        | EthereumPQChunkOneKey
+        | PQChunkOneKey as GenericPQChunkPayload;
       const chunkSessionId = normalizeFixedHexBytes(
         chunk.session_id,
         PQ_SESSION_ID_BYTES,
-        'EthereumPQChunkOneKey.session_id',
+        `${chunkType}.session_id`,
         { errorCode: HardwareErrorCode.ResponseUnexpectTypeError }
       );
       if (sessionId === undefined) {
@@ -295,7 +369,7 @@ export async function receivePQChunkedResult(
         responseErr(`Unexpected PQ chunk offset: ${String(chunk.offset)} != ${receivedBytes}`);
       }
 
-      const payloadHex = normalizeEvenHexBytes(chunk.payload, 'EthereumPQChunkOneKey.payload');
+      const payloadHex = normalizeEvenHexBytes(chunk.payload, `${chunkType}.payload`);
       const payloadByteLength = payloadHex.length / 2;
       const expectedPayloadByteLength = Math.min(PQ_CHUNK_BYTES, expectedTotal - chunk.offset);
       if (payloadByteLength <= 0 || payloadByteLength !== expectedPayloadByteLength) {
@@ -307,17 +381,27 @@ export async function receivePQChunkedResult(
       chunks.push(payloadHex);
       receivedBytes += payloadByteLength;
 
-      const ackMessage: EthereumPQChunkAckOneKey = {
-        session_id: sessionId,
-        kind: expectedKind,
-        next_offset: receivedBytes,
-      };
-      const expectedNext =
-        receivedBytes < expectedTotal ? 'EthereumPQChunkOneKey' : 'EthereumPQDoneOneKey';
-      response = await typedCall('EthereumPQChunkAckOneKey', expectedNext, ackMessage);
+      if (isDigestProtocol) {
+        const ackMessage: PQChunkAckOneKey = {
+          session_id: sessionId,
+          kind: expectedKind,
+          next_offset: receivedBytes,
+        };
+        const expectedNext = receivedBytes < expectedTotal ? 'PQChunkOneKey' : 'PQDoneOneKey';
+        response = await typedCall('PQChunkAckOneKey', expectedNext, ackMessage, callOptions);
+      } else {
+        const ackMessage: EthereumPQChunkAckOneKey = {
+          session_id: sessionId,
+          kind: expectedKind,
+          next_offset: receivedBytes,
+        };
+        const expectedNext =
+          receivedBytes < expectedTotal ? 'EthereumPQChunkOneKey' : 'EthereumPQDoneOneKey';
+        response = await typedCall('EthereumPQChunkAckOneKey', expectedNext, ackMessage);
+      }
     }
 
-    if (response.type !== 'EthereumPQDoneOneKey') {
+    if (response.type !== doneType) {
       responseErr(`Unexpected PQ final response type: ${String(response.type)}`);
     }
 
@@ -325,11 +409,11 @@ export async function receivePQChunkedResult(
       responseErr(`Incomplete PQ payload: ${receivedBytes} != ${expectedTotal}`);
     }
 
-    const done = response.message as EthereumPQDoneOneKey;
+    const done = response.message as EthereumPQDoneOneKey | PQDoneOneKey as GenericPQDonePayload;
     const doneSessionId = normalizeFixedHexBytes(
       done.session_id,
       PQ_SESSION_ID_BYTES,
-      'EthereumPQDoneOneKey.session_id',
+      `${doneType}.session_id`,
       { errorCode: HardwareErrorCode.ResponseUnexpectTypeError }
     );
     if (doneSessionId !== sessionId) {
@@ -338,6 +422,23 @@ export async function receivePQChunkedResult(
     if (done.kind !== expectedKind) {
       responseErr(`Unexpected PQ done kind: ${String(done.kind)}`);
     }
+    if (done.algorithm !== PQ_ALGORITHM) {
+      responseErr(`Unexpected PQ algorithm: ${String(done.algorithm)}`);
+    }
+
+    const assembledHex = chunks.join('');
+    if (assembledHex.length !== expectedTotal * 2) {
+      responseErr(`PQ payload length mismatch: ${assembledHex.length / 2} != ${expectedTotal}`);
+    }
+
+    if (isDigestProtocol) {
+      return {
+        sessionId: `0x${sessionId}`,
+        algorithm: PQ_ALGORITHM,
+        dataHex: `0x${assembledHex}`,
+      };
+    }
+
     const doneOwner = normalizeFixedHexBytes(
       done.owner,
       PQ_ADDRESS_BYTES,
@@ -346,14 +447,6 @@ export async function receivePQChunkedResult(
     );
     if (doneOwner !== expectedOwner) {
       responseErr('PQ done owner does not match expectedAddress');
-    }
-    if (done.algorithm !== PQ_ALGORITHM) {
-      responseErr(`Unexpected PQ algorithm: ${String(done.algorithm)}`);
-    }
-
-    const assembledHex = chunks.join('');
-    if (assembledHex.length !== expectedTotal * 2) {
-      responseErr(`PQ payload length mismatch: ${assembledHex.length / 2} != ${expectedTotal}`);
     }
 
     if (expectedKind === PQ_KIND_PUBLIC_KEY) {
