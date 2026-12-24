@@ -1,8 +1,14 @@
-import { EDeviceType } from '@onekeyfe/hd-shared';
+import { EDeviceType, ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
+import transport, { Enum_Capability } from '@onekeyfe/hd-transport';
 
 import EVMSignTypedData from '../src/api/evm/EVMSignTypedData';
+import { DeviceCommands, isFirmwareTypedDataOverflowError } from '../src/device/DeviceCommands';
+import messagesJson from '../src/data/messages/messages.json';
 
 import type { EthereumSignTypedDataMessage, EthereumSignTypedDataTypes } from '../src/types';
+
+const { createMessageFromName, decodeProtobuf, encodeProtobuf, parseConfigure } = transport;
+const typedHashMessages = parseConfigure(messagesJson as never);
 
 // Mock the config module to avoid package.json resolution issues
 jest.mock('../src/data/config', () => ({
@@ -12,6 +18,7 @@ jest.mock('../src/data/config', () => ({
 
 jest.mock('../src/data-manager/TransportManager', () => ({
   getProtocolV1MessageSchema: jest.fn(() => 'v1CurrentSchema'),
+  getTransport: jest.fn(),
 }));
 
 jest.mock('../src/device/Device', () => ({
@@ -20,7 +27,11 @@ jest.mock('../src/device/Device', () => ({
 
 function createMethod(
   data: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>,
-  metamaskV4Compat = true
+  metamaskV4Compat = true,
+  hashes: { domainHash?: string; messageHash?: string } = {
+    domainHash: '0xabcd',
+    messageHash: '0x1234',
+  }
 ): EVMSignTypedData {
   const method = new EVMSignTypedData({
     id: 1,
@@ -29,8 +40,8 @@ function createMethod(
       path: "m/44'/60'/0'/0/0",
       metamaskV4Compat,
       data,
-      domainHash: '0xabcd',
-      messageHash: '0x1234',
+      ...(hashes.domainHash !== undefined ? { domainHash: hashes.domainHash } : {}),
+      ...(hashes.messageHash !== undefined ? { messageHash: hashes.messageHash } : {}),
     },
   });
   method.device = {
@@ -38,6 +49,49 @@ function createMethod(
   } as any;
   method.init();
   return method;
+}
+
+function createRunnableMethod({
+  data,
+  deviceType,
+  typedCall,
+  firmwareVersion = '4.4.0',
+  metamaskV4Compat = true,
+  hashes = {},
+}: {
+  data: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+  deviceType: EDeviceType;
+  typedCall: jest.Mock;
+  firmwareVersion?: string;
+  metamaskV4Compat?: boolean;
+  hashes?: { domainHash?: string; messageHash?: string };
+}): EVMSignTypedData {
+  const method = createMethod(data, metamaskV4Compat, hashes);
+  method.device = {
+    features: {},
+    commands: { typedCall },
+    getCurrentDeviceType: jest.fn(() => deviceType),
+    getCurrentFirmwareVersionString: jest.fn(() => firmwareVersion),
+    isProtocolV2: jest.fn(() => false),
+  } as any;
+  return method;
+}
+
+function buildSpotTermsData(
+  terms: string
+): EthereumSignTypedDataMessage<EthereumSignTypedDataTypes> {
+  return {
+    types: {
+      EIP712Domain: [
+        { name: 'name', type: 'string' },
+        { name: 'version', type: 'string' },
+      ],
+      SpotTerms: [{ name: 'terms', type: 'string' }],
+    },
+    primaryType: 'SpotTerms',
+    domain: { name: 'Extended', version: '1' },
+    message: { terms },
+  } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
 }
 
 function baseDomain(): { EIP712Domain: { name: string; type: string }[] } {
@@ -618,4 +672,295 @@ describe('EVMSignTypedData — Protocol V2 data size routing', () => {
       expect(method.hasBiggerData(data)).toBe(true);
     }
   );
+});
+
+describe('EVMSignTypedData — Touch/Pro/Pro2/Neo oversized EIP-712 typed-hash routing (OK-66706)', () => {
+  const DOMAIN_HASH = `0x${'11'.repeat(32)}`;
+  const MESSAGE_HASH = `0x${'22'.repeat(32)}`;
+  const STRIPPED_DOMAIN_HASH = '11'.repeat(32);
+  const STRIPPED_MESSAGE_HASH = '22'.repeat(32);
+  const HASHES = { domainHash: DOMAIN_HASH, messageHash: MESSAGE_HASH };
+  const sigResp = {
+    type: 'EthereumTypedDataSignatureOneKey',
+    message: { address: '0x1234567890abcdef1234567890abcdef12345678', signature: '0xsig' },
+  };
+
+  const makeMethod = (
+    data: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>,
+    opts: {
+      typedCall?: jest.Mock;
+      fw?: string;
+      hashes?: { domainHash?: string; messageHash?: string };
+      deviceType?: EDeviceType;
+    } = {}
+  ) =>
+    createRunnableMethod({
+      data,
+      deviceType: opts.deviceType ?? EDeviceType.Pro,
+      typedCall: opts.typedCall ?? jest.fn().mockResolvedValue(sigResp),
+      firmwareVersion: opts.fw ?? '4.4.0',
+      hashes: opts.hashes ?? HASHES,
+    });
+
+  test.each([EDeviceType.Pro, EDeviceType.Touch, EDeviceType.Pro2, EDeviceType.Neo])(
+    'pre-routes oversized UTF-8 string and nested bytes to signTypedHash for %s (protobuf-verified)',
+    async deviceType => {
+      const typedCall = jest.fn().mockResolvedValue(sigResp);
+      const fw =
+        deviceType === EDeviceType.Pro2 || deviceType === EDeviceType.Neo ? '1.0.0' : '4.4.0';
+      const result = await makeMethod(buildSpotTermsData('测'.repeat(600)), {
+        typedCall,
+        deviceType,
+        fw,
+      }).run();
+      expect(result).toEqual(sigResp.message);
+      expect(typedCall).toHaveBeenCalledTimes(1);
+      expect(typedCall.mock.calls[0][0]).toBe('EthereumSignTypedHashOneKey');
+
+      const { Message } = createMessageFromName(typedHashMessages, 'EthereumSignTypedHashOneKey');
+      const decoded = decodeProtobuf(
+        Message,
+        encodeProtobuf(Message, typedCall.mock.calls[0][2])
+      ) as {
+        domain_separator_hash: string;
+        message_hash: string;
+      };
+      expect(decoded.domain_separator_hash).toBe(STRIPPED_DOMAIN_HASH);
+      expect(decoded.message_hash).toBe(STRIPPED_MESSAGE_HASH);
+
+      const nested = {
+        types: {
+          EIP712Domain: [{ name: 'name', type: 'string' }],
+          Item: [{ name: 'payload', type: 'bytes' }],
+          Batch: [{ name: 'items', type: 'Item[]' }],
+        },
+        primaryType: 'Batch',
+        domain: { name: 'OneKey' },
+        message: { items: [{ payload: `0x${'ab'.repeat(1537)}` }] },
+      } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+      expect(makeMethod(nested, { deviceType, fw }).hasOversizedDynamicValue(nested)).toBe(true);
+      expect(
+        makeMethod(nested, { deviceType, fw }).hasOversizedDynamicValue({
+          ...nested,
+          message: { items: [{ payload: new Uint8Array(1537) }] },
+        } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>)
+      ).toBe(true);
+    }
+  );
+
+  it('respects firmware thresholds (1024 B < 4.4.0, 1536 B >= 4.4.0 / Pro2) and rejects Touch/Pro < 4.2.0', async () => {
+    const data1025 = buildSpotTermsData('a'.repeat(1025));
+    expect(makeMethod(data1025, { fw: '4.3.0' }).hasOversizedDynamicValue(data1025)).toBe(true);
+    expect(makeMethod(data1025, { fw: '4.4.0' }).hasOversizedDynamicValue(data1025)).toBe(false);
+    expect(
+      makeMethod(data1025, { deviceType: EDeviceType.Pro2, fw: '1.0.0' }).hasOversizedDynamicValue(
+        data1025
+      )
+    ).toBe(false);
+    await expect(makeMethod(data1025, { fw: '4.1.0' }).run()).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.CallMethodNeedUpgradeFirmware,
+    });
+
+    const typedCall = jest.fn().mockResolvedValue(sigResp);
+    await makeMethod(buildSpotTermsData('a'.repeat(1536)), { typedCall }).run();
+    expect(typedCall.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
+  });
+
+  it('preserves opt-out, domain-only digest (omits message_hash), and Classic/Mini 1536B structured signing', async () => {
+    const typedCall = jest.fn();
+    await expect(
+      makeMethod(buildSpotTermsData('a'.repeat(2000)), { typedCall, hashes: {} }).run()
+    ).rejects.toMatchObject({ errorCode: HardwareErrorCode.CallMethodInvalidParameter });
+    expect(typedCall).not.toHaveBeenCalled();
+
+    const domainOnlySmall = {
+      types: { EIP712Domain: [{ name: 'name', type: 'string' }] },
+      primaryType: 'EIP712Domain',
+      domain: { name: 'OneKey' },
+      message: { unused: 'x'.repeat(3000) },
+    } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+    expect(
+      makeMethod(domainOnlySmall, { hashes: { domainHash: DOMAIN_HASH } }).hasOversizedDynamicValue(
+        domainOnlySmall
+      )
+    ).toBe(false);
+
+    // Domain-only fallback still requires both domainHash and messageHash to opt in to blind
+    // signing; omitting messageHash must reject instead of silently falling back.
+    const domainOnlyBig = { ...domainOnlySmall, domain: { name: 'x'.repeat(2000) }, message: {} };
+    const domainOptOutCall = jest.fn();
+    await expect(
+      makeMethod(domainOnlyBig, {
+        typedCall: domainOptOutCall,
+        deviceType: EDeviceType.Pro,
+        fw: '4.4.0',
+        hashes: { domainHash: DOMAIN_HASH },
+      }).run()
+    ).rejects.toMatchObject({ errorCode: HardwareErrorCode.CallMethodInvalidParameter });
+    expect(domainOptOutCall).not.toHaveBeenCalled();
+
+    // Once authorized with both hashes, domain-only fallback must ALWAYS omit message_hash on
+    // the wire so the hardware signs keccak256("\x19\x01" || domainHash).
+    for (const deviceType of [EDeviceType.Pro, EDeviceType.Pro2]) {
+      const domainCall = jest.fn().mockResolvedValue(sigResp);
+      await makeMethod(domainOnlyBig, {
+        typedCall: domainCall,
+        deviceType,
+        fw: deviceType === EDeviceType.Pro2 ? '1.0.0' : '4.4.0',
+      }).run();
+      expect(domainCall.mock.calls[0][0]).toBe('EthereumSignTypedHashOneKey');
+      expect(domainCall.mock.calls[0][2]).toMatchObject({
+        domain_separator_hash: STRIPPED_DOMAIN_HASH,
+        message_hash: undefined,
+      });
+    }
+
+    // Classic/Mini with parsed EIP-712 capability must keep 1025-1536B fields on structured signing.
+    const classicCall = jest.fn().mockResolvedValue(sigResp);
+    const classicMethod = makeMethod(buildSpotTermsData('a'.repeat(1200)), {
+      typedCall: classicCall,
+      deviceType: EDeviceType.Classic,
+      fw: '3.14.0',
+      hashes: {},
+    });
+    classicMethod.device.features = {
+      capabilities: [Enum_Capability.Capability_EthereumTypedData],
+    } as any;
+    await classicMethod.run();
+    expect(classicCall.mock.calls[0][0]).toBe('EthereumSignTypedDataOneKey');
+
+    // Classic/Mini domain-only fallback (>= 2.2.0) must omit message_hash on the wire,
+    // and firmware < 2.2.0 (EthereumSignMessageEIP712) must reject domain-only fallback.
+    const classicDomainCall = jest.fn().mockResolvedValue(sigResp);
+    await makeMethod(domainOnlyBig, {
+      typedCall: classicDomainCall,
+      deviceType: EDeviceType.Classic,
+      fw: '3.14.0',
+    }).run();
+    expect(classicDomainCall.mock.calls[0][0]).toBe('EthereumSignTypedHashOneKey');
+    expect(classicDomainCall.mock.calls[0][2]).toMatchObject({
+      domain_separator_hash: STRIPPED_DOMAIN_HASH,
+      message_hash: undefined,
+    });
+
+    const oldClassicDomainCall = jest.fn();
+    await expect(
+      makeMethod(domainOnlyBig, {
+        typedCall: oldClassicDomainCall,
+        deviceType: EDeviceType.Mini,
+        fw: '2.1.9',
+      }).run()
+    ).rejects.toMatchObject({
+      errorCode: HardwareErrorCode.CallMethodNeedUpgradeFirmware,
+    });
+    expect(oldClassicDomainCall).not.toHaveBeenCalled();
+  });
+
+  it('retries once only on decoded terminal firmware overflow errors, never on host/bridge/opt-out/cancel errors', async () => {
+    const commands = new DeviceCommands({
+      clearCancelableAction: jest.fn(),
+      isProtocolV2: jest.fn(() => false),
+    } as any);
+    let firmwareOverflow: unknown;
+    try {
+      await (commands as any)._filterCommonTypes(
+        {
+          type: 'Failure',
+          message: { code: 'Failure_DataError', message: 'Invalid length, bigger than 1536' },
+        },
+        'EthereumTypedDataValueAckOneKey'
+      );
+    } catch (err) {
+      firmwareOverflow = err;
+    }
+    expect(isFirmwareTypedDataOverflowError(firmwareOverflow)).toBe(true);
+
+    for (const deviceType of [EDeviceType.Pro, EDeviceType.Pro2]) {
+      const retryCall = jest
+        .fn()
+        .mockRejectedValueOnce(firmwareOverflow)
+        .mockResolvedValueOnce(sigResp);
+      await makeMethod(buildSpotTermsData('short'), {
+        typedCall: retryCall,
+        deviceType,
+        fw: deviceType === EDeviceType.Pro2 ? '1.0.0' : '4.4.0',
+      }).run();
+      expect(retryCall.mock.calls.map(c => c[0])).toEqual([
+        'EthereumSignTypedDataOneKey',
+        'EthereumSignTypedHashOneKey',
+      ]);
+    }
+
+    // Host-side schema validation error mentioning MemoryError must NOT trigger hash-only signing.
+    const badSchema = {
+      types: {
+        EIP712Domain: [{ name: 'name', type: 'string' }],
+        Bad: [{ name: 'x', type: 'MemoryError' }],
+      },
+      primaryType: 'Bad',
+      domain: { name: 'OneKey' },
+      message: { x: 1 },
+    } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+    const schemaCall = jest.fn().mockResolvedValueOnce({
+      type: 'EthereumTypedDataStructRequestOneKey',
+      message: { name: 'Bad' },
+    });
+    await expect(makeMethod(badSchema, { typedCall: schemaCall }).run()).rejects.toThrow(
+      'No type definition specified: MemoryError'
+    );
+    expect(schemaCall).toHaveBeenCalledTimes(1);
+
+    // BridgeNetworkError or untagged RuntimeError must NOT trigger hash-only signing.
+    const bridgeErr = ERRORS.TypedError(
+      HardwareErrorCode.BridgeNetworkError,
+      'Invalid length, bigger than 1536'
+    );
+    const bridgeCall = jest.fn().mockRejectedValueOnce(bridgeErr);
+    await expect(
+      makeMethod(buildSpotTermsData('short'), { typedCall: bridgeCall }).run()
+    ).rejects.toBe(bridgeErr);
+    expect(bridgeCall).toHaveBeenCalledTimes(1);
+
+    // Opt-out (omitted hashes, including domain-only with only domainHash) and cancel must NOT trigger fallback.
+    const optOutCall = jest.fn().mockRejectedValueOnce(firmwareOverflow);
+    await expect(
+      makeMethod(buildSpotTermsData('short'), { typedCall: optOutCall, hashes: {} }).run()
+    ).rejects.toBe(firmwareOverflow);
+
+    const domainOnlyPayload = {
+      types: { EIP712Domain: [{ name: 'name', type: 'string' }] },
+      primaryType: 'EIP712Domain',
+      domain: { name: 'OneKey' },
+      message: {},
+    } as EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>;
+    const domainOnlyOptOutCall = jest.fn().mockRejectedValueOnce(firmwareOverflow);
+    await expect(
+      makeMethod(domainOnlyPayload, {
+        typedCall: domainOnlyOptOutCall,
+        hashes: { domainHash: DOMAIN_HASH },
+      }).run()
+    ).rejects.toBe(firmwareOverflow);
+    expect(domainOnlyOptOutCall).toHaveBeenCalledTimes(1);
+
+    // Authorized domain-only overflow retry omits message_hash on the wire.
+    const domainOnlyRetryCall = jest
+      .fn()
+      .mockRejectedValueOnce(firmwareOverflow)
+      .mockResolvedValueOnce(sigResp);
+    await makeMethod(domainOnlyPayload, { typedCall: domainOnlyRetryCall }).run();
+    expect(domainOnlyRetryCall.mock.calls.map(c => c[0])).toEqual([
+      'EthereumSignTypedDataOneKey',
+      'EthereumSignTypedHashOneKey',
+    ]);
+    expect(domainOnlyRetryCall.mock.calls[1][2]).toMatchObject({
+      domain_separator_hash: STRIPPED_DOMAIN_HASH,
+      message_hash: undefined,
+    });
+
+    const cancel = ERRORS.TypedError(HardwareErrorCode.ActionCancelled, 'Action cancelled');
+    const cancelCall = jest.fn().mockRejectedValueOnce(cancel);
+    await expect(
+      makeMethod(buildSpotTermsData('short'), { typedCall: cancelCall }).run()
+    ).rejects.toBe(cancel);
+  });
 });

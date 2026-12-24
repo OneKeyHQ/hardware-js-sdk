@@ -47,7 +47,7 @@ The new Session requests are not a rename of `PassphraseAck`:
 
 - `PassphraseAck` replies to firmware `PassphraseRequest` and only encodes three hidden-wallet entry paths: Host Passphrase, on-device Passphrase, or Attach PIN.
 - `DeviceSessionAskPassphrase` and `DeviceSessionAskPin` complete verification and wallet switch and return `Success`. The former uses required `on_device` to distinguish on-device vs Host input. Host input also carries a non-empty `passphrase`. On-device input carries no plaintext. Attach-to-PIN always uses `DeviceSessionAskPin(AttachToPin)`.
-- `DeviceSessionGet({ session_id, btc_test_address })` takes over Session-resume semantics from `Initialize(session_id, passphrase_state)`. V2 carries `seed_domains` only on AskPassphrase: opening a wallet uses `[Standard]`; Cardano uses `[Standard, Cardano]`. Get does not carry that field. Attach PIN plus Cardano sends an empty Host-passphrase AskPassphrase. That is not an original `PassphraseAck` capability.
+- `DeviceSessionGet({ session_id, btc_test_address })` takes over Session-resume semantics from `Initialize(session_id, passphrase_state)`. V2 carries `seed_domains` only on AskPassphrase: non-Cardano calls and `openWalletSession` without `deriveCardano: true` use `[Standard]`; Cardano calls and `openWalletSession` with `deriveCardano: true` use `[Standard, Cardano]`. Get does not carry that field. Attach PIN plus Cardano sends an empty Host-passphrase AskPassphrase. That is not an original `PassphraseAck` capability.
 - `ButtonRequest` / `ButtonAck` are not renamed. They are removed from the V2 firmware state machine. Device pages are opened by explicit Ask commands. Stage hints to the App are synthesized by the SDK.
 
 ```text

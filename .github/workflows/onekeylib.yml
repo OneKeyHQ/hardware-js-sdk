@@ -1,0 +1,481 @@
+name: onekeylib
+
+# Tests and builds the onekeylib Python package on pull requests that touch it.
+#
+# Releases follow the npm flow (package-publish.yml): run this workflow by hand
+# on the onekey branch (PyPI publishing refuses any other ref). Like npm
+# publishing, a manual run needs write access to the repository, and the
+# `pypi` environment carries no separate approval. The run reads the version
+# from pyproject.toml, checks it against onekeylib.__version__, tests, builds
+# deterministically, reserves the build manifest, and publishes. A stable
+# version published to PyPI then gets the tag `onekeylib-v<version>` and a
+# GitHub release with the distributions attached. A prerelease (for example
+# 0.2.0rc1) is published to PyPI without a tag or release; pip installs it only
+# with --pre. Choosing `testpypi` publishes to TestPyPI as a rehearsal.
+#
+# Publishing uses PyPI Trusted Publishing (OIDC): no API token is stored.
+on:
+  pull_request:
+    paths:
+      - 'packages/onekeylib/**'
+      - '.github/workflows/onekeylib.yml'
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Package index to publish to'
+        required: true
+        default: 'pypi'
+        type: choice
+        options:
+          - pypi
+          - testpypi
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: packages/onekeylib
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version-info.outputs.version }}
+      normalized_version: ${{ steps.version-info.outputs.normalized_version }}
+      is_prerelease: ${{ steps.version-info.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: '3.12'
+
+      - name: Install package and dev tools
+        run: python -m pip install -e '.[dev]' build twine
+
+      - name: Get version information
+        id: version-info
+        run: |
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          MODULE=$(python -c "import onekeylib; print(onekeylib.__version__)")
+          echo "📦 pyproject.toml: $VERSION, onekeylib.__version__: $MODULE"
+          if [ "$VERSION" != "$MODULE" ]; then
+            echo "❌ Set the same version in pyproject.toml and src/onekeylib/__init__.py"
+            exit 1
+          fi
+          # PEP 440 canonical version (equating e.g. 0.1 and 0.1.0 as PyPI does)
+          # and prerelease flag (a, b, rc, dev).
+          NORMALIZED_VERSION=$(python -c "import sys; from packaging.utils import canonicalize_version; print(canonicalize_version(sys.argv[1]))" "$VERSION")
+          IS_PRERELEASE=$(python -c "import sys; from packaging.version import Version; print(str(Version(sys.argv[1]).is_prerelease).lower())" "$VERSION")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "normalized_version=$NORMALIZED_VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "📦 Version $VERSION (canonical: $NORMALIZED_VERSION), prerelease: $IS_PRERELEASE"
+
+      # Production releases come from the reviewed release branch only, and a
+      # stable version's tag, if it already exists, must name this commit.
+      - name: Check the release branch and tag
+        if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi'
+        env:
+          VERSION: ${{ steps.version-info.outputs.version }}
+          IS_PRERELEASE: ${{ steps.version-info.outputs.is_prerelease }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/onekey" ]; then
+            echo "❌ Publish to PyPI from the onekey branch, not $GITHUB_REF"
+            exit 1
+          fi
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            TAG_NAME="onekeylib-v$VERSION"
+            TAGGED=$(git ls-remote origin "refs/tags/$TAG_NAME^{}" | cut -f1)
+            [ -n "$TAGGED" ] || TAGGED=$(git ls-remote origin "refs/tags/$TAG_NAME" | cut -f1)
+            if [ -n "$TAGGED" ] && [ "$TAGGED" != "$GITHUB_SHA" ]; then
+              echo "❌ $TAG_NAME already points to $TAGGED, not $GITHUB_SHA"
+              exit 1
+            fi
+          fi
+          echo "✅ Releasing $GITHUB_SHA from $GITHUB_REF"
+
+      - name: Lint
+        run: flake8 src tests --select=E9,F63,F7,F82
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      # Use the commit timestamp for reproducible wheel and sdist archives so a
+      # fresh run on the same commit can still reproduce a reserved manifest
+      # even after an earlier run's build artifact expires.
+      - name: Build sdist and wheel
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          python -m build
+          python - <<'PY'
+          import gzip, io, os, pathlib, tarfile
+
+          epoch = int(os.environ["SOURCE_DATE_EPOCH"])
+          for sdist in sorted(pathlib.Path("dist").glob("*.tar.gz")):
+              with tarfile.open(sdist, "r:gz") as src:
+                  entries = []
+                  for member in sorted(src.getmembers(), key=lambda m: m.name):
+                      data = src.extractfile(member).read() if member.isfile() else None
+                      entries.append((member, data))
+              buf = io.BytesIO()
+              with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=epoch) as gz:
+                  with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as dst:
+                      for member, data in entries:
+                          info = tarfile.TarInfo(name=member.name)
+                          info.type = member.type
+                          info.mode = member.mode
+                          info.mtime = epoch
+                          info.uid = 0
+                          info.gid = 0
+                          info.uname = ""
+                          info.gname = ""
+                          info.linkname = member.linkname
+                          if data is not None:
+                              info.size = len(data)
+                              dst.addfile(info, io.BytesIO(data))
+                          else:
+                              dst.addfile(info)
+              sdist.write_bytes(buf.getvalue())
+          PY
+          python -m twine check --strict dist/*
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        with:
+          name: onekeylib-dist
+          path: packages/onekeylib/dist/
+          if-no-files-found: error
+
+  # Kept separate from `publish` so repository write access (`contents: write`)
+  # is never granted to the job that invokes the third-party PyPI publish action.
+  reserve:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    name: 'Reserve onekeylib ${{ needs.test-and-build.outputs.version }} on ${{ inputs.repository }}'
+    permissions:
+      contents: write
+    concurrency:
+      group: onekeylib-publish-${{ inputs.repository }}
+      cancel-in-progress: false
+      queue: max
+    outputs:
+      manifest: ${{ steps.reserve-manifest.outputs.manifest }}
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: onekeylib-dist
+          path: dist/
+
+      # Record this build's wheel and sdist before uploading and atomically
+      # reserve a durable manifest ref per (index, canonical version) so a
+      # failed partial upload cannot be mixed with a different build even if
+      # the index JSON API is stale. Retries of the reserved build match and
+      # may proceed.
+      - name: Check index and reserve build manifest
+        id: reserve-manifest
+        env:
+          NORMALIZED_VERSION: ${{ needs.test-and-build.outputs.normalized_version }}
+          REPOSITORY: ${{ inputs.repository }}
+          INDEX: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org' || 'https://pypi.org' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys, urllib.error, urllib.parse, urllib.request
+
+          all_entries = sorted(p for p in pathlib.Path("dist").iterdir() if p.is_file())
+          unexpected = [p.name for p in all_entries if not p.name.endswith((".whl", ".tar.gz"))]
+          if unexpected:
+              sys.exit(f"❌ Unexpected files in dist/: {unexpected}")
+          files = all_entries
+          if not files:
+              sys.exit("❌ No wheel or sdist in dist/")
+          manifest = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+          canonical_manifest = json.dumps(manifest, sort_keys=True)
+          print(f"📦 This build: {sorted(manifest)}")
+
+          # 1. Fail early if the index already serves any file from another build.
+          index_url = f"{os.environ['INDEX']}/pypi/onekeylib/{urllib.parse.quote(os.environ['NORMALIZED_VERSION'], safe='')}/json"
+          try:
+              with urllib.request.urlopen(index_url, timeout=20) as response:
+                  remote = {f["filename"]: f["digests"]["sha256"] for f in json.load(response)["urls"]}
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  sys.exit(f"❌ Could not read {index_url}: {e}")
+              remote = {}
+          foreign = sorted(n for n, digest in remote.items() if manifest.get(n) != digest)
+          if foreign:
+              sys.exit(f"❌ The index already has other files for this version: {foreign}")
+          print(f"✅ Already on the index from this build: {sorted(remote) or 'none'}")
+
+          # 2. Atomically reserve (index, canonical_version) -> {filename: sha256}
+          #    in a hidden Git ref that persists across failed jobs.
+          api_base = os.environ["GITHUB_API_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          sha = os.environ["GITHUB_SHA"]
+          index_name = os.environ["REPOSITORY"]
+          norm_version = os.environ["NORMALIZED_VERSION"]
+          sub_ref = f"onekeylib-manifests/{index_name}/{norm_version}"
+          full_ref = f"refs/{sub_ref}"
+
+          def gh_request(method, path, payload=None):
+              body = None if payload is None else json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(
+                  f"{api_base}/repos/{repo}{path}",
+                  data=body,
+                  method=method,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="replace")
+                  return e.code, err_body
+
+          status, tag_obj = gh_request(
+              "POST",
+              "/git/tags",
+              {
+                  "tag": sub_ref,
+                  "message": canonical_manifest,
+                  "object": sha,
+                  "type": "commit",
+                  "tagger": {
+                      "name": "github-actions[bot]",
+                      "email": "41898282+github-actions[bot]@users.noreply.github.com",
+                  },
+              },
+          )
+          if status != 201 or not isinstance(tag_obj, dict) or not tag_obj.get("sha"):
+              sys.exit(f"❌ Could not create manifest tag object ({status}): {tag_obj}")
+
+          status, ref_resp = gh_request(
+              "POST",
+              "/git/refs",
+              {"ref": full_ref, "sha": tag_obj["sha"]},
+          )
+          if status == 201:
+              print(f"🔒 Atomically reserved {full_ref} for {sorted(manifest)}")
+          elif status == 422:
+              get_status, existing = gh_request(
+                  "GET",
+                  f"/git/ref/{urllib.parse.quote(sub_ref, safe='/')}",
+              )
+              if get_status != 200:
+                  sys.exit(f"❌ Failed to reserve {full_ref} ({status}: {ref_resp}) and could not read existing ref ({get_status})")
+              if isinstance(existing, list):
+                  matches = [item for item in existing if item.get("ref") == full_ref]
+                  if len(matches) != 1:
+                      sys.exit(f"❌ Expected exact ref {full_ref}, found {[m.get('ref') for m in matches]}")
+                  existing = matches[0]
+              elif not isinstance(existing, dict) or existing.get("ref") != full_ref:
+                  sys.exit(f"❌ Unexpected ref response for {full_ref}: {existing}")
+              obj = existing.get("object") or {}
+              if obj.get("type") != "tag" or not obj.get("sha"):
+                  sys.exit(f"❌ Reserved ref {full_ref} has unexpected object: {obj}")
+              tag_status, reserved_tag = gh_request(
+                  "GET",
+                  f"/git/tags/{urllib.parse.quote(obj['sha'], safe='')}",
+              )
+              if tag_status != 200 or not isinstance(reserved_tag, dict):
+                  sys.exit(f"❌ Could not read reserved manifest tag {obj['sha']} ({tag_status})")
+              try:
+                  reserved = json.loads(reserved_tag.get("message", ""))
+              except Exception as e:
+                  sys.exit(f"❌ Reserved manifest for {full_ref} is not valid JSON: {e}")
+              if not isinstance(reserved, dict) or reserved != manifest:
+                  sys.exit(
+                      f"❌ {index_name} {norm_version} is already reserved for a different build: "
+                      f"reserved={sorted(reserved.items()) if isinstance(reserved, dict) else reserved} "
+                      f"vs local={sorted(manifest.items())}"
+                  )
+              print(f"✅ Build matches existing atomic reservation {full_ref}")
+          else:
+              sys.exit(f"❌ Failed to reserve {full_ref} ({status}): {ref_resp}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"manifest={canonical_manifest}\n")
+          PY
+
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [test-and-build, reserve]
+    runs-on: ubuntu-latest
+    name: 'Publish onekeylib ${{ needs.test-and-build.outputs.version }} to ${{ inputs.repository }}'
+    environment:
+      name: ${{ inputs.repository }}
+      url: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org/project/onekeylib/' || 'https://pypi.org/project/onekeylib/' }}
+    permissions:
+      id-token: write
+    # One publish per index at a time, queuing additional runs (up to 100) so
+    # multiple queued releases to the same index do not cancel each other.
+    concurrency:
+      group: onekeylib-publish-${{ inputs.repository }}
+      cancel-in-progress: false
+      queue: max
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: onekeylib-dist
+          path: dist/
+
+      - name: Verify distributions match reserved manifest
+        env:
+          RESERVED_MANIFEST: ${{ needs.reserve.outputs.manifest }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys
+
+          expected = json.loads(os.environ["RESERVED_MANIFEST"])
+          all_entries = sorted(p for p in pathlib.Path("dist").iterdir() if p.is_file())
+          actual = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in all_entries}
+          if actual != expected:
+              sys.exit(f"❌ dist/ does not match reserved manifest: {sorted(actual.items())} != {sorted(expected.items())}")
+          pathlib.Path(os.environ["RUNNER_TEMP"], "dist-manifest.json").write_text(json.dumps(actual, sort_keys=True))
+          print(f"✅ Verified dist/ matches reserved manifest: {sorted(actual)}")
+          PY
+
+      # skip-existing lets "Re-run failed jobs" finish an upload that stopped
+      # part-way: files the index already has from this build are skipped.
+      - name: Publish to PyPI
+        if: inputs.repository == 'pypi'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+
+      - name: Publish to TestPyPI
+        if: inputs.repository == 'testpypi'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+          skip-existing: true
+
+      # The tag and GitHub release follow only once the index serves every
+      # file of this build with the same SHA-256.
+      - name: Verify the files on the index
+        env:
+          NORMALIZED_VERSION: ${{ needs.test-and-build.outputs.normalized_version }}
+          INDEX: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org' || 'https://pypi.org' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys, time, urllib.parse, urllib.request
+
+          url = f"{os.environ['INDEX']}/pypi/onekeylib/{urllib.parse.quote(os.environ['NORMALIZED_VERSION'], safe='')}/json"
+          # The wheel and sdist recorded before the upload, without attestations.
+          local = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "dist-manifest.json").read_text())
+          for attempt in range(18):
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as response:
+                      remote = {f["filename"]: f["digests"]["sha256"]
+                                for f in json.load(response)["urls"]}
+              except Exception as e:  # the JSON API can lag behind an upload
+                  remote, error = {}, e
+              else:
+                  error = None
+              mismatched = [n for n in local if n in remote and remote[n] != local[n]]
+              if mismatched:
+                  sys.exit(f"❌ The index has different files for {mismatched}")
+              missing = [n for n in local if n not in remote]
+              if not missing:
+                  print(f"✅ The index serves {sorted(local)} with matching SHA-256")
+                  break
+              print(f"Waiting for {missing} ({error or 'not listed yet'})")
+              time.sleep(10)
+          else:
+              sys.exit(f"❌ The index does not list {missing}")
+          PY
+
+  create-github-release:
+    if: inputs.repository == 'pypi' && needs.test-and-build.outputs.is_prerelease == 'false'
+    needs: [test-and-build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.test-and-build.outputs.version }}
+      TAG_NAME: onekeylib-v${{ needs.test-and-build.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+        with:
+          fetch-depth: 0
+
+      - name: Download distributions
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: onekeylib-dist
+          path: dist/
+
+      # Tag the commit this run built and published. An existing tag must name
+      # that commit, so the release's source archive matches the distributions.
+      - name: Create Git tag
+        run: |
+          if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+            TAGGED=$(git rev-parse "refs/tags/$TAG_NAME^{commit}")
+            if [ "$TAGGED" != "$GITHUB_SHA" ]; then
+              echo "❌ $TAG_NAME points to $TAGGED, not the published $GITHUB_SHA"
+              exit 1
+            fi
+            echo "⚠️ Tag $TAG_NAME already exists at $GITHUB_SHA"
+          else
+            git config --local user.email "${{ github.actor }}@users.noreply.github.com"
+            git config --local user.name "${{ github.actor }}"
+            git tag -a "$TAG_NAME" -m "onekeylib $VERSION" "$GITHUB_SHA"
+            git push origin "$TAG_NAME"
+            echo "✅ Tag $TAG_NAME created"
+          fi
+
+      - name: Generate release notes
+        run: |
+          # Previous stable onekeylib release; the SDK's own vX.Y.Z tags are ignored.
+          PREVIOUS=$(git tag -l 'onekeylib-v*' --sort=-v:refname | grep -vx "$TAG_NAME" | head -n 1 || true)
+          RANGE=${PREVIOUS:+$PREVIOUS..}$TAG_NAME
+          REPO="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo "onekeylib $VERSION on PyPI: https://pypi.org/project/onekeylib/$VERSION/"
+            echo
+            echo "## What's Changed"
+            echo
+            git log --reverse --no-merges --format="* %s ([%h]($REPO/commit/%H))" "$RANGE" -- packages/onekeylib
+            if [ -n "$PREVIOUS" ]; then
+              echo
+              echo "**Full Changelog**: $REPO/compare/$PREVIOUS...$TAG_NAME"
+            fi
+          } > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      # --latest=false keeps the SDK release marked as the repository's latest.
+      - name: Create GitHub release
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "⚠️ Release $TAG_NAME already exists; uploading the distributions"
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            gh release create "$TAG_NAME" dist/* --title "onekeylib $VERSION" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag --latest=false
+          fi
+          echo "🔗 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG_NAME"

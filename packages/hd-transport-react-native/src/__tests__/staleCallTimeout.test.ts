@@ -1,6 +1,6 @@
 import { HardwareErrorCode } from '@onekeyfe/hd-shared';
 
-import ReactNativeBleTransport from '../index';
+import ReactNativeBleTransport, { FORCE_RUN_CANCEL_RESPONSE_TIMEOUT_MS } from '../index';
 import protocolV1Schema from './protocolV1SchemaFixture';
 
 jest.mock(
@@ -235,5 +235,150 @@ describe('Protocol V1 stale call timeout', () => {
     expect(disconnectSpy).toHaveBeenCalledTimes(1);
     expect(errors).toHaveLength(1);
     expect(errors[0]?.errorCode).toBe(HardwareErrorCode.BleTimeoutError);
+  });
+
+  test('forceRun Initialize finishes writing its BLE packet before rejecting the superseded call', async () => {
+    const { t } = createHarness();
+    let resolveInitWrite!: () => void;
+    let writeCount = 0;
+    const writeWithResponse = jest.fn(() => {
+      writeCount += 1;
+      if (writeCount === 1) {
+        return Promise.resolve();
+      }
+      return new Promise<void>(resolve => {
+        resolveInitWrite = resolve;
+      });
+    });
+    (t as any).getCachedTransport = () => ({
+      writeCharacteristic: {
+        isWritableWithResponse: true,
+        writeWithResponse,
+        writeWithoutResponse: jest.fn(() => Promise.resolve()),
+      },
+      writeWithRetry: jest.fn(() => Promise.resolve()),
+    });
+
+    const firstErrors: Array<{ errorCode?: unknown }> = [];
+    const first = t.call(UUID, 'GetFeatures', {}, { timeoutMs: 25000 });
+    first.catch(e => firstErrors.push(e));
+    await flush();
+
+    const second = t.call(UUID, 'Initialize', {}, { timeoutMs: 25000 });
+    second.catch(() => undefined);
+    await flush();
+
+    // While Initialize is still writing over GATT, the superseded call must not
+    // reject yet (otherwise downstream release/cancel handling tears down the BLE
+    // link mid-write with BleError 201).
+    expect(writeWithResponse).toHaveBeenCalledTimes(2);
+    expect(firstErrors).toHaveLength(0);
+    expect(t.runPromise).not.toBeNull();
+
+    resolveInitWrite();
+    await flush();
+
+    expect(firstErrors).toHaveLength(1);
+    expect(firstErrors[0]?.errorCode).toBe(HardwareErrorCode.BleForceCleanRunPromise);
+    expect(t.runPromise).not.toBeNull();
+
+    t.runPromise?.reject(new Error('settle second call'));
+    await flush();
+  });
+
+  test('forceRun Initialize still settles the superseded call when its BLE write fails', async () => {
+    const { t } = createHarness();
+    let writeCount = 0;
+    const writeWithResponse = jest.fn(() => {
+      writeCount += 1;
+      if (writeCount === 1) {
+        return Promise.resolve();
+      }
+      return Promise.reject(
+        Object.assign(new Error('Device was disconnected'), { errorCode: 201 })
+      );
+    });
+    (t as any).getCachedTransport = () => ({
+      writeCharacteristic: {
+        isWritableWithResponse: true,
+        writeWithResponse,
+        writeWithoutResponse: jest.fn(() => Promise.resolve()),
+      },
+      writeWithRetry: jest.fn(() => Promise.resolve()),
+    });
+
+    const firstErrors: Array<{ errorCode?: unknown }> = [];
+    const first = t.call(UUID, 'GetFeatures', {}, { timeoutMs: 25000 });
+    first.catch(e => firstErrors.push(e));
+    await flush();
+
+    const secondErrors: Array<{ errorCode?: unknown }> = [];
+    const second = t.call(UUID, 'Initialize', {}, { timeoutMs: 25000 });
+    second.catch(e => secondErrors.push(e));
+    await flush();
+
+    expect(firstErrors).toHaveLength(1);
+    expect(firstErrors[0]?.errorCode).toBe(HardwareErrorCode.BleForceCleanRunPromise);
+    expect(secondErrors).toHaveLength(1);
+    expect(secondErrors[0]?.errorCode).toBe(HardwareErrorCode.BleDeviceNotBonded);
+    expect(t.runPromise).toBeNull();
+  });
+
+  test('forceRun Initialize starts its post-write response timeout only after a slow BLE write settles', async () => {
+    const { t, disconnectSpy } = createHarness();
+    let writeCount = 0;
+    const writeWithResponse = jest.fn(() => {
+      writeCount += 1;
+      if (writeCount === 1) {
+        return Promise.resolve();
+      }
+      // 6s write: longer than 5s response wait, but within the 10s write watchdog.
+      return new Promise<void>(resolve => {
+        setTimeout(resolve, 6000);
+      });
+    });
+    (t as any).getCachedTransport = () => ({
+      writeCharacteristic: {
+        isWritableWithResponse: true,
+        writeWithResponse,
+        writeWithoutResponse: jest.fn(() => Promise.resolve()),
+      },
+      writeWithRetry: jest.fn(() => Promise.resolve()),
+    });
+
+    const first = t.call(UUID, 'GetFeatures', {}, { timeoutMs: 25000 });
+    first.catch(() => undefined);
+    await flush();
+
+    // Caller omits timeoutMs (matching cancelDeviceWithInitialize / post('Cancel')).
+    const secondErrors: Array<{ errorCode?: unknown }> = [];
+    const second = t.call(UUID, 'Initialize', {});
+    second.catch(e => secondErrors.push(e));
+    await flush();
+
+    // At 5.5s, the slow write is still within its 10s watchdog: must NOT disconnect yet.
+    jest.advanceTimersByTime(5500);
+    await flush();
+    expect(disconnectSpy).not.toHaveBeenCalled();
+    expect(secondErrors).toHaveLength(0);
+
+    // At 6.0s the write completes and arms FORCE_RUN_CANCEL_RESPONSE_TIMEOUT_MS (5s).
+    jest.advanceTimersByTime(500);
+    await flush();
+    expect(disconnectSpy).not.toHaveBeenCalled();
+    expect(secondErrors).toHaveLength(0);
+
+    // 4.9s after write settlement: still waiting for device response.
+    jest.advanceTimersByTime(FORCE_RUN_CANCEL_RESPONSE_TIMEOUT_MS - 100);
+    await flush();
+    expect(disconnectSpy).not.toHaveBeenCalled();
+    expect(secondErrors).toHaveLength(0);
+
+    // 5.0s after write settlement: response timeout fires and tears down cleanly.
+    jest.advanceTimersByTime(100);
+    await flush();
+    expect(disconnectSpy).toHaveBeenCalledWith(UUID);
+    expect(secondErrors).toHaveLength(1);
+    expect(secondErrors[0]?.errorCode).toBe(HardwareErrorCode.BleTimeoutError);
   });
 });

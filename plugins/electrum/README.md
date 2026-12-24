@@ -6,7 +6,22 @@ Account paths follow the firmware-pro2 Bitcoin keychain, the paths the device ca
 
 The Python adapter owns USB claims, bounded framing/protobuf exchanges and device wallet sessions. Electrum owns Qt, keystore persistence, transaction conversion and local verification. No Node process, SDK runtime, HTTP server or host PIN/passphrase entry is used.
 
-## Build and install
+## Install
+
+Download the prebuilt plugin ZIP from the [OneKey Electrum Plugin Release](https://github.com/OneKeyHQ/hardware-js-sdk/releases/tag/electrum-plugin-v0.1.0):
+
+- Plugin ZIP: [`onekey-0.1.0.zip`](https://github.com/OneKeyHQ/hardware-js-sdk/releases/download/electrum-plugin-v0.1.0/onekey-0.1.0.zip)
+- SHA-256 checksum: [`onekey-0.1.0.zip.sha256`](https://github.com/OneKeyHQ/hardware-js-sdk/releases/download/electrum-plugin-v0.1.0/onekey-0.1.0.zip.sha256)
+
+1. Verify the download (optional):
+   ```sh
+   sha256sum -c onekey-0.1.0.zip.sha256
+   # or on macOS: shasum -a 256 -c onekey-0.1.0.zip.sha256
+   ```
+2. In Electrum Desktop (Qt ≥4.8.4), open **Tools → Plugins → Add** (or click **Add plugin** in the hardware wallet wizard).
+3. Select the downloaded `onekey-0.1.0.zip` (or paste its direct release URL) and authorize the plugin.
+
+## Build from source
 
 ```sh
 python3 plugins/electrum/build.py

@@ -6,9 +6,16 @@ import { Enum_Capability } from '@onekeyfe/hd-transport';
 import { UI_REQUEST } from '../../constants/ui-request';
 import { validatePath } from '../helpers/pathUtils';
 import { BaseMethod } from '../BaseMethod';
-import { validateParams } from '../helpers/paramsValidator';
-import { formatAnyHex, parseChainId, stripHexStartZeroes } from '../helpers/hexUtils';
+import { type SchemaParam, validateParams } from '../helpers/paramsValidator';
+import {
+  formatAnyHex,
+  parseChainId,
+  stripHexPrefix,
+  stripHexStartZeroes,
+} from '../helpers/hexUtils';
 import { existCapability } from '../../utils/capabilitieUtils';
+import { LoggerNames, getLogger } from '../../utils';
+import { isFirmwareTypedDataOverflowError } from '../../device/DeviceCommands';
 import {
   DeviceModelToTypes,
   type EthereumSignTypedDataMessage,
@@ -53,6 +60,27 @@ const MINI_MAX_NAME_LENGTH = 63;
 const MINI_MAX_DYNAMIC_VALUE_BYTES = 1536;
 const MINI_MAX_ARRAY_TYPE_FIELDS = 24;
 const MINI_MAX_ARRAY_ELEMENTS = 24;
+
+const Log = getLogger(LoggerNames.Method);
+
+function getDynamicValueByteLength(typeName: string, value: unknown): number {
+  if (typeName === 'string') {
+    return typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : 0;
+  }
+  if (typeName === 'bytes') {
+    if (typeof value === 'string') {
+      const stripped = stripHexPrefix(value);
+      return Math.ceil(stripped.length / 2);
+    }
+    if (value instanceof ArrayBuffer) {
+      return value.byteLength;
+    }
+    if (ArrayBuffer.isView(value)) {
+      return value.byteLength;
+    }
+  }
+  return 0;
+}
 
 export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams> {
   getSupportedProtocols() {
@@ -347,12 +375,7 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
     };
   }
 
-  hasBiggerData(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>) {
-    const data = (item.message as Record<string, unknown> | undefined)?.data as string | undefined;
-    if (!data) return false;
-
-    let biggerLimit = 1024; // 1k
-
+  private getBiggerDataLimit(): number {
     const currentVersion = this.device.getCurrentFirmwareVersionString() ?? '0.0.0';
     const currentDeviceType = this.device.getCurrentDeviceType();
     const supportBiggerDataVersion = '4.4.0';
@@ -361,14 +384,134 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       DeviceModelToTypes.model_classic1s.includes(currentDeviceType) ||
       DeviceModelToTypes.model_pro2.includes(currentDeviceType) ||
       (DeviceModelToTypes.model_touch.includes(currentDeviceType) &&
+        semver.valid(currentVersion) !== null &&
         semver.gte(currentVersion, supportBiggerDataVersion));
 
-    if (supportBiggerData) {
-      biggerLimit = 1536; // 1.5k
-    }
+    return supportBiggerData ? 1536 : 1024;
+  }
 
+  private isDomainOnlyPayload(): boolean {
+    return this.params.data?.primaryType === 'EIP712Domain';
+  }
+
+  private hasSuppliedTypedHashes(): boolean {
+    return Boolean(this.params.domainHash && this.params.messageHash);
+  }
+
+  hasBiggerData(item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>) {
+    const data = (item.message as Record<string, unknown> | undefined)?.data as string | undefined;
+    if (!data) return false;
+
+    const biggerLimit = this.getBiggerDataLimit();
     const startIndex = data.startsWith('0x') ? 2 : 0;
     return (data.length - startIndex) / 2 > biggerLimit;
+  }
+
+  /**
+   * Touch, Pro, Pro2, and Neo firmware reject any dynamic EIP-712 value
+   * (`string` / `bytes`) exceeding `MAX_VALUE_BYTE_SIZE` (1536 bytes on Pro2,
+   * Neo, and Touch/Pro >= 4.4.0; 1024 bytes on older Touch/Pro firmware; Pro2
+   * nanopb also caps `EthereumTypedDataValueAckOneKey.value` at 1536 bytes).
+   * Inspect encoded payload fields so oversized values take the caller-supplied
+   * typed-hash route instead of failing mid-signing.
+   */
+  hasOversizedDynamicValue(
+    item: EthereumSignTypedDataMessage<EthereumSignTypedDataTypes>
+  ): boolean {
+    if (!item?.types || !item.primaryType) return false;
+
+    const biggerLimit = this.getBiggerDataLimit();
+    const isArrayType = (typeName: string) => /\[[0-9]*\]$/.test(typeName);
+    const hasStructType = (typeName: string) =>
+      Object.prototype.hasOwnProperty.call(item.types, typeName) &&
+      Array.isArray(item.types[typeName]);
+    const visiting = new Set<object>();
+
+    const walkValue = (typeName: string, value: unknown): boolean => {
+      if (value == null) return false;
+
+      if (isArrayType(typeName)) {
+        if (!Array.isArray(value)) return false;
+        if (visiting.has(value)) return false;
+        visiting.add(value);
+        try {
+          const { entryTypeName } = parseArrayType(typeName);
+          return value.some(entry => walkValue(entryTypeName, entry));
+        } finally {
+          visiting.delete(value);
+        }
+      }
+
+      if (typeName === 'string' || typeName === 'bytes') {
+        return getDynamicValueByteLength(typeName, value) > biggerLimit;
+      }
+
+      if (typeof value === 'object' && hasStructType(typeName)) {
+        if (visiting.has(value)) return false;
+        visiting.add(value);
+        try {
+          return item.types[typeName].some(({ name, type }) =>
+            walkValue(type, (value as Record<string, unknown>)[name])
+          );
+        } finally {
+          visiting.delete(value);
+        }
+      }
+
+      return false;
+    };
+
+    const primaryType = item.primaryType as string;
+    if (primaryType === 'EIP712Domain') {
+      return walkValue('EIP712Domain', item.domain);
+    }
+
+    return walkValue('EIP712Domain', item.domain) || walkValue(primaryType, item.message);
+  }
+
+  private async signTypedHashWithSuppliedParams() {
+    const requiredFields: SchemaParam[] = [
+      { name: 'domainHash', type: 'hexString', required: true },
+      { name: 'messageHash', type: 'hexString', required: true },
+    ];
+    validateParams(this.params, requiredFields);
+
+    const { addressN, chainId, domainHash, messageHash } = this.params;
+    if (!domainHash) throw ERRORS.TypedError('Runtime', 'domainHash is required');
+
+    const isDomainOnly = this.isDomainOnlyPayload();
+    const response = await this.signTypedHash({
+      typedCall: this.device.commands.typedCall.bind(this.device.commands),
+      addressN,
+      domainHash,
+      messageHash: isDomainOnly ? undefined : messageHash,
+      chainId,
+    });
+
+    return response.message;
+  }
+
+  /**
+   * Retry once via caller-supplied typed hashes only when firmware returns a
+   * confirmed terminal length/memory overflow failure during structured signing.
+   * Host-side validation errors, transport/bridge errors, and callers that omit
+   * either hash are rethrown unchanged.
+   */
+  private async signTypedDataWithTypedHashFallback() {
+    try {
+      return await this.signTypedData();
+    } catch (error) {
+      if (!isFirmwareTypedDataOverflowError(error) || !this.hasSuppliedTypedHashes()) {
+        throw error;
+      }
+
+      Log.error(
+        'EIP-712 structured signing was rejected by firmware; retrying with caller-supplied typed hash',
+        error
+      );
+
+      return this.signTypedHashWithSuppliedParams();
+    }
   }
 
   hasNestedArrays(item: any): boolean {
@@ -532,6 +675,10 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       return false;
     };
 
+    if (item.primaryType === 'EIP712Domain') {
+      return walkValue('EIP712Domain', item.domain);
+    }
+
     return (
       walkValue('EIP712Domain', item.domain) || walkValue(item.primaryType as string, item.message)
     );
@@ -581,6 +728,7 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       ]);
 
       const { domainHash, messageHash } = this.params;
+      const isDomainOnly = this.isDomainOnlyPayload();
 
       let response;
       if (this.supportSignTyped()) {
@@ -588,10 +736,18 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
           typedCall: this.device.commands.typedCall.bind(this.device.commands),
           addressN,
           domainHash,
-          messageHash,
+          messageHash: isDomainOnly ? undefined : messageHash,
           chainId,
         });
       } else {
+        if (isDomainOnly) {
+          const currentVersion = this.device.getCurrentFirmwareVersionString() ?? '0.0.0';
+          throw ERRORS.TypedError(
+            HardwareErrorCode.CallMethodNeedUpgradeFirmware,
+            'Device firmware version is too low to sign domain-only EIP-712 typed hash, please update to 2.2.0',
+            { current: currentVersion, require: '2.2.0' }
+          );
+        }
         response = await this.device.commands.typedCall(
           'EthereumSignMessageEIP712',
           'EthereumMessageSignature',
@@ -606,29 +762,26 @@ export default class EVMSignTypedData extends BaseMethod<EVMSignTypedDataParams>
       return Promise.resolve(response.message);
     }
 
-    // Touch Pro Sign NestedArrays
-    if (this.hasNestedArrays(this.params.data) || this.hasBiggerData(this.params.data)) {
-      validateParams(this.params, [
-        { name: 'domainHash', type: 'hexString', required: true },
-        { name: 'messageHash', type: 'hexString', required: true },
-      ]);
+    const supportsDynamicOversizeFallback =
+      DeviceModelToTypes.model_touch.includes(deviceType) ||
+      DeviceModelToTypes.model_pro2.includes(deviceType);
 
-      const { domainHash, messageHash } = this.params;
-
-      if (!domainHash) throw ERRORS.TypedError('Runtime', 'domainHash is required');
-
-      const response = await this.signTypedHash({
-        typedCall: this.device.commands.typedCall.bind(this.device.commands),
-        addressN,
-        domainHash,
-        messageHash,
-        chainId,
-      });
-
-      return Promise.resolve(response.message);
+    // Touch / Pro / Pro2 / Neo: route nested arrays, oversized message.data, or
+    // any oversized dynamic value through caller-supplied typed-hash signing.
+    if (
+      (supportsDynamicOversizeFallback && this.hasOversizedDynamicValue(this.params.data)) ||
+      this.hasNestedArrays(this.params.data) ||
+      this.hasBiggerData(this.params.data)
+    ) {
+      return this.signTypedHashWithSuppliedParams();
     }
 
-    // For Touch、Pro we use EthereumSignTypedData
+    // Retry once via caller-supplied typed hashes on unexpected firmware
+    // overflow or memory failures during structured signing for Touch/Pro/Pro2/Neo.
+    if (supportsDynamicOversizeFallback) {
+      return this.signTypedDataWithTypedHashFallback();
+    }
+
     return this.signTypedData();
   }
 }
