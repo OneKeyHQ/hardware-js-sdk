@@ -666,7 +666,12 @@ export class DeviceCommands {
           );
         const isLegacyProtocolV2LockedFailure =
           this.device.isProtocolV2() && /^device (?:is )?locked$/i.test(normalizedMessage);
-        if (DEVICE_TOTP_CALLS.has(callType)) {
+        // Shared V2 failures reuse TOTP subcodes (locked/busy = 9, PIN cancelled/capacity = 1).
+        if (
+          DEVICE_TOTP_CALLS.has(callType) &&
+          !isProtocolV2PinCancelledBusyFailure &&
+          !isProtocolV2FirmwareUpdateBusyFailure
+        ) {
           const lowerTotpMessage = normalizedMessage.toLowerCase();
           if (lowerTotpMessage === 'totp import not supported') {
             error = ERRORS.TypedError(HardwareErrorCode.DeviceNotSupportMethod, message, {
@@ -695,12 +700,6 @@ export class DeviceCommands {
               subcode,
               firmwareMessage: message,
             });
-          } else if (subcode === TOTP_ERROR_SUBCODE.Busy || lowerTotpMessage === 'device busy') {
-            error = ERRORS.TypedError(HardwareErrorCode.DeviceBusy, message, {
-              failureCode: code,
-              subcode: subcode ?? TOTP_ERROR_SUBCODE.Busy,
-              firmwareMessage: message,
-            });
           } else if (
             subcode === TOTP_ERROR_SUBCODE.DeviceLocked ||
             isLegacyProtocolV2LockedFailure
@@ -708,6 +707,12 @@ export class DeviceCommands {
             error = ERRORS.TypedError(HardwareErrorCode.DeviceLocked, message, {
               failureCode: code,
               subcode: subcode ?? TOTP_ERROR_SUBCODE.DeviceLocked,
+              firmwareMessage: message,
+            });
+          } else if (subcode === TOTP_ERROR_SUBCODE.Busy || lowerTotpMessage === 'device busy') {
+            error = ERRORS.TypedError(HardwareErrorCode.DeviceBusy, message, {
+              failureCode: code,
+              subcode: subcode ?? TOTP_ERROR_SUBCODE.Busy,
               firmwareMessage: message,
             });
           } else if (

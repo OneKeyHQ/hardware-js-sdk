@@ -2,6 +2,7 @@ import { ERRORS, HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
 
 import { UI_REQUEST } from '../../constants/ui-request';
+import DataManager from '../../data-manager/DataManager';
 import { createUiMessage } from '../../events';
 import { BaseMethod } from '../BaseMethod';
 import {
@@ -30,6 +31,12 @@ export default class DeviceTotpExport extends BaseMethod<DeviceTotpExportParams>
   }
 
   init() {
+    if (DataManager.getSettings('isFrame') === true) {
+      throw ERRORS.TypedError(
+        HardwareErrorCode.DeviceNotSupportMethod,
+        `Method [${this.name}] is not supported over the hosted iframe SDK.`
+      );
+    }
     this.unlockPolicy = 'unlock-before-run';
     this.useDevicePassphraseState = false;
     this.skipForceUpdateCheck = true;

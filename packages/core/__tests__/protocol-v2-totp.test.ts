@@ -96,6 +96,28 @@ function createMockPro2Device(options?: {
 
 describe('Protocol V2 Authenticator (TOTP) & Time Sync SDK APIs', () => {
   describe('public API registration & sensitive log redaction', () => {
+    it('rejects hosted iframe imports and exports before processing accounts or prompting for a PIN', () => {
+      const previous = DataManager.settings;
+      DataManager.settings = { ...previous, isFrame: true };
+      try {
+        const importMethod = new DeviceTotpImport({
+          id: 1,
+          payload: { method: 'deviceTotpImport' },
+        });
+        const exportMethod = new DeviceTotpExport({
+          id: 2,
+          payload: { method: 'deviceTotpExport' },
+        });
+        for (const method of [importMethod, exportMethod]) {
+          expect(() => method.init()).toThrow(
+            expect.objectContaining({ errorCode: HardwareErrorCode.DeviceNotSupportMethod })
+          );
+        }
+      } finally {
+        DataManager.settings = previous;
+      }
+    });
+
     it('exposes all TOTP and time sync methods on inject()', () => {
       const call = jest.fn();
       const api = inject({

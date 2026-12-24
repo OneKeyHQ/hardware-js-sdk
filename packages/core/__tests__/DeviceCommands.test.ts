@@ -1478,6 +1478,34 @@ describe('DeviceCommands Protocol V2 DeviceTimeSync / DeviceTimeGet failures', (
 
 describe('DeviceCommands Protocol V2 TOTP failures (aligned with firmware-pro2 totp_host_flow.c)', () => {
   it.each([
+    ['Device locked', DeviceErrorCode.DeviceError_DeviceLocked, HardwareErrorCode.DeviceLocked],
+    ['Device busy', 9, HardwareErrorCode.DeviceBusy],
+    [
+      'PIN cancelled',
+      DeviceSessionErrorCode.DeviceSessionError_UserCancelled,
+      HardwareErrorCode.DeviceBusy,
+    ],
+    [
+      'Requested command not allowed while a firmware update is in progress',
+      undefined,
+      HardwareErrorCode.DeviceBusy,
+    ],
+  ])(
+    'distinguishes shared failures from TOTP subcodes for "%s"',
+    async (message, subcode, errorCode) => {
+      await expect(
+        createCommands()._filterCommonTypes(
+          {
+            type: 'Failure',
+            message: { code: 'Failure_ProcessError', message, subcode },
+          } as any,
+          'TotpExport'
+        )
+      ).rejects.toMatchObject({ errorCode, params: { subcode } });
+    }
+  );
+
+  it.each([
     ['TotpImport', 'Failure_DataError', 'Not enough TOTP slots', HardwareErrorCode.RuntimeError, 2],
     [
       'TotpImport',
