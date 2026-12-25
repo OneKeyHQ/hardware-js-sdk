@@ -1,0 +1,91 @@
+# npm 发包
+
+本文是 Hardware JS SDK 发布 npm 包的规则。具体步骤见
+[hardware-release](../../.skillshare/skills/hardware-release/SKILL.md)，验证见
+[verify](../../.skillshare/skills/verify/SKILL.md)。
+
+## 版本和标签
+
+所有公开包同一个版本，从 `packages/core/package.json` 读取。用 `yarn update-version <version>`
+改版本，`yarn check-versions` 检查一致。
+
+| 版本 | 标签 | 从哪个分支发 | 审批 |
+| --- | --- | --- | --- |
+| 正式版 `X.Y.Z` | `latest` | 只能 `onekey` | environment `npm-publish` 里另一个人批准 |
+| 热修复 `X.Y.Z-hotfix[.N]` | 只能 `hotfix` | 只能 `hotfix/*` | 不需要 |
+| 其他测试版 `X.Y.Z-<字母开头>` | 输入项 `prerelease_dist_tag`，默认 `next` | 任意分支 | 不需要 |
+
+测试版必须是合法的 SemVer，例如 `1.2.12-alpha.10`。测试标签以字母开头，只含字母、数字、
+`.`、`_`、`-`，不能是 `latest`、不能是版本范围，`hotfix` 只配热修复版本。常用功能名当标签，
+例如 `ok68220`、`v2-compat`。
+
+测试标签可以往回走：并行的测试线和旧版本的热修复会让标签指向更低的版本，发布脚本放行，并在
+运行摘要里写一行说明。`latest` 不能往回走。
+
+公开包是根 `package.json` workspaces 里非 `private` 的包，清单由
+[`config.mjs`](../../scripts/npm-publish/config.mjs) 计算。8 个 `hwk-trezor-*` 镜像包是
+`private`，打进 SDK 包里，不单独发布。示例应用 `hardware-example` 也是 `private`，不再发布。
+
+## 怎么发
+
+在 GitHub Actions 里对要发的分支点 **Run workflow**，workflow 是 `publish-npm-packages`
+（文件 `package-publish.yml`），按需要填 `prerelease_dist_tag`。另外两个输入项只给测试发布流程
+用：`relay_ref` 在合并前测试发包改动时填 PR 分支，`source_run_id` 由 relay 填，留空。
+
+1. `build` job 读版本、按上表检查分支和标签、跑发包脚本的单元测试、安装依赖、`yarn bootstrap`，
+   再用 [`build-npm-tarballs.mjs`](../../scripts/build-npm-tarballs.mjs) 跑 `lerna run build`，
+   逐包把源码 commit 写进 `gitHead` 后 `npm pack`，上传 tarball。它只有 `contents: read`，不用缓存。
+2. 不在 `onekey` 上时，`relay` job 在 `onekey` 上触发同一个 workflow，传入本次运行编号和标签，
+   等它结束，把结果写进这次运行的摘要。发布失败，这次运行也失败。
+3. 在 `onekey` 上发 `latest` 时，`approve` job 等 environment `npm-publish` 的审批。
+4. `onekey` 上的 `publish` job（environment `npm`）取回 tarball，检查、发布、回查。整个仓库的
+   发布 job 排成一队，一次只跑一个。
+5. 只有 `latest` 发布成功后，`create-github-release` job 调用 `github-release.yml` 创建 tag 和
+   GitHub Release。只有这个 job 有 `contents: write`。
+
+发布使用 npm Trusted Publishing，仓库里没有 npm token。npm 上每个包只信任一个身份：本仓库、
+`package-publish.yml`、environment `npm`，只允许 `npm publish`。environment `npm` 只放行
+`onekey`，不设审批人；审批只在 `npm-publish` 上做，它要求另一个人批准，禁止自批，管理员
+不能跳过。CI 不能改 dist-tag，`latest` 指错了由 npm 所有者用 2FA 手动改。
+
+## 发布脚本拒绝什么
+
+[`publish.mjs`](../../scripts/npm-publish/publish.mjs) 用发布它的那个 npm 读取 tarball，任何
+一条不通过就一个包都不发，并写明包和规则：
+
+1. tarball 来自别的运行，标签却是 `latest`；
+2. 版本不是合法 SemVer，或和标签对不上（见上表）；
+3. 那次运行不是本仓库里手动触发的；
+4. `package.json` 想控制 npm：顶层 `tag`、`private`，或 `publishConfig` 里除 `access: public`
+   和 `registry: https://registry.npmjs.org/` 以外的内容；
+5. `repository.url` 不是本仓库，或包名不在 `@onekeyfe/` 下；
+6. npm 上已有同版本但内容不同（内容相同则跳过，失败后可以重跑）；
+7. `latest` 会往回走，或现在的 `latest` 的 `gitHead` 比这次的 commit 新；测试标签往回走时只
+   放行 npm 上还没有的版本；
+8. 有包还没配好 Trusted Publishing，或拿不到 GitHub OIDC token（只有 `--dry-run` 可以跳过）；
+9. `gitHead` 不是构建它的那个 commit。
+
+发布后每 15 秒回查一次，最多 10 分钟：版本存在、内容一致、发布者是 Trusted Publishing、有
+provenance、标签正确；测试版不能占 `latest`。
+
+## 失败了怎么办
+
+用 **Re-run failed jobs**，已经发上去、内容相同的版本会跳过。转发的测试版，重跑分支那次运行的
+失败 job，不要重跑 `onekey` 上的那次。
+
+## 新包
+
+npm 要求包先存在才能建 Trusted Publishing 配置，创建包要 2FA：
+
+1. PR 检查发现 npm 上没有的包名会失败，只写包名和发布它的 workflow。
+2. npm 所有者对照 PR 的改动核对包名，在最新的 `onekey` 上运行 `trust.mjs create`（用法见
+   [`trust.mjs`](../../scripts/npm-publish/trust.mjs) 开头的说明）。不要从 PR 的日志、评论或
+   分支里复制命令，也不要在 PR 分支上运行 `trust.mjs`。它发布占位版本 `0.0.0` 并建好配置。
+3. 研发 2 天内从 PR 分支发一次测试版，配置随之激活。
+
+## 检查
+
+`npm-publish-check` 每天运行 [`check.mjs`](../../scripts/npm-publish/check.mjs)：workflow 和
+包文件、每个包在 npm 上存在、environment `npm` 和 `npm-publish` 的设置、`onekey` 的审批规则，
+以及每个包从第一个 Trusted Publishing 版本起，最近 7 天的版本都由它发布。每个 PR 在 `lint`
+workflow 里跑单元测试和 `check.mjs --files-only`。

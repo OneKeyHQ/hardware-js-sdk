@@ -31,6 +31,7 @@
 | `hardware-security-review`    | Session、PIN/Passphrase、签名和安全审查 | 仅显式   |
 | `hardware-create-pr`          | 校验、提交、推送和创建 PR               | 仅显式   |
 | `hardware-release`            | 版本、构建、发布和 release PR           | 仅显式   |
+| `verify`                      | 按改动类型验证，含 npm 发包检查         | 仅显式   |
 
 会移动子模块、产生外部状态、修改物理设备、发布包或执行安全审计的 Skill 必须保持
 `allow_implicit_invocation: false`。

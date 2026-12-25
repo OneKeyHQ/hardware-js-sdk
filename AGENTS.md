@@ -91,6 +91,9 @@ See [wallet session and security](./docs/device/wallet-session-and-security.md).
   selection, and package entry points as compatibility surfaces.
 - Prefer additive changes. Document and test intentional breaking changes.
 - Keep all published package versions aligned and run `yarn check-versions` for release work.
+- When a change touches a public package, a `package.json` or the npm publishing flow, follow
+  [verify](./.skillshare/skills/verify/SKILL.md) before handing off. See
+  [npm releases](./docs/maintenance/npm-release.md).
 - Do not modify generated build output or `dist/`.
 
 ## Debugging And Logging

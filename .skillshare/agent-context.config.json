@@ -7,7 +7,8 @@
     "AGENTS.md",
     "CLAUDE.md",
     "docs/README.md",
-    "docs/maintenance/agent-workflow.md"
+    "docs/maintenance/agent-workflow.md",
+    "docs/maintenance/npm-release.md"
   ],
   "budgets": {
     "maxDiscoverableSkills": 12,

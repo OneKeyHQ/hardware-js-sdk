@@ -14,6 +14,9 @@ description: Prepare an explicitly authorized Hardware JS SDK version, package b
    and release notes.
 6. Show the exact publication plan and affected packages before any irreversible external action.
 7. Publish, push tags, create releases, or enable auto-merge only when explicitly authorized.
+   npm packages publish only through the `package-publish.yml` workflow with Trusted Publishing,
+   never from a local machine; follow [npm releases](../../../docs/maintenance/npm-release.md)
+   and verify with [verify](../verify/SKILL.md).
 
 Do not combine unrelated dependency upgrades, firmware submodule movement, or generated build
 artifacts with a release.
