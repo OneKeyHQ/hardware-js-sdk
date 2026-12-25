@@ -4,7 +4,7 @@ import {
   DeviceRebootType,
   DeviceSessionPinType,
   Enum_Capability,
-  isProtocolV2LinkError,
+  isFatalProtocolV2LinkError,
 } from '@onekeyfe/hd-transport';
 import {
   EDeviceType,
@@ -1717,7 +1717,7 @@ export class Device extends EventEmitter {
         if (
           this.isProtocolV2() &&
           !isBleEnv &&
-          (isProtocolV2LinkError(e) ||
+          (isFatalProtocolV2LinkError(e) ||
             (e instanceof HardwareError && e.errorCode === HardwareErrorCode.BleTimeoutError))
         ) {
           if (this.commands && !this.commands.disposed) {

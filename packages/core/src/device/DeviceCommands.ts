@@ -8,6 +8,7 @@ import {
   type TransportCallOptions,
   getSafeTransportLogPayload,
   isProtocolV2LinkDisabledFailure,
+  isProtocolV2LinkError,
 } from '@onekeyfe/hd-transport';
 
 import { TOTP_ERROR_SUBCODE } from '../api/protocol-v2/totpHelpers';
@@ -407,6 +408,14 @@ export class DeviceCommands {
             error: responseData ?? '',
           },
         } as any;
+      }
+      if (isProtocolV2LinkError(error)) {
+        if (error.code === 'aborted') {
+          throw ERRORS.TypedError(HardwareErrorCode.CallQueueActionCancelled, error.message);
+        }
+        if (error.code === 'busy') {
+          throw ERRORS.TypedError(HardwareErrorCode.DeviceBusy, error.message);
+        }
       }
       throw error;
     } finally {

@@ -771,4 +771,33 @@ describe('writeProtocolV2File', () => {
       logSpy.mockRestore();
     }
   });
+
+  test('forwards signal to all chunks and dropWhenBusy only to the first chunk', async () => {
+    const controller = new AbortController();
+    const typedCall = jest.fn().mockResolvedValue({ message: {} });
+
+    await writeProtocolV2File({
+      commands: { typedCall } as any,
+      path: 'vol1:/portfolio/portfolio.okpkg.pending',
+      data: new Uint8Array(4096),
+      chunkSize: 2048,
+      overwrite: true,
+      signal: controller.signal,
+      dropWhenBusy: true,
+    });
+
+    expect(typedCall).toHaveBeenCalledTimes(2);
+    expect(typedCall.mock.calls[0][3]).toEqual(
+      expect.objectContaining({
+        signal: controller.signal,
+        dropWhenBusy: true,
+      })
+    );
+    expect(typedCall.mock.calls[1][3]).toEqual(
+      expect.objectContaining({
+        signal: controller.signal,
+      })
+    );
+    expect(typedCall.mock.calls[1][3]).not.toHaveProperty('dropWhenBusy');
+  });
 });
