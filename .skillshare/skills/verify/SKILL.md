@@ -84,13 +84,18 @@ It prints a PASS / FAIL / NOT RUN table, saves it with every log under
 
 ## 3. Publish a real test release (changes npm; ask first)
 
-Set a test version that npm does not have yet (check with `npm view @onekeyfe/hd-core
-dist-tags`) on a throwaway branch based on the branch under test, with `yarn update-version
+Use `<current latest>-verify.N` with the dist-tag `verify`, for example `1.2.11-verify.1`
+(read `latest` and earlier `verify` versions with `npm view @onekeyfe/hd-core dist-tags
+versions --json`, and take the next N). Do not take the next `alpha`: the developer who
+publishes that number next is refused. Do not take `<next release>-verify.N` either: SemVer
+ranks `1.2.12-verify.1` above every `1.2.12-alpha.N`, so `^1.2.12-alpha.1` would install it.
+
+Set the version on a throwaway branch based on the branch under test, with `yarn update-version
 <version> --yes`, and commit it. Trigger the workflow as a developer would, with `relay_ref` set
 to the branch under test until it merges:
 
 ```sh
-gh workflow run package-publish.yml --ref <throwaway branch> -f prerelease_dist_tag=<feature tag> -f relay_ref=<branch under test>
+gh workflow run package-publish.yml --ref <throwaway branch> -f prerelease_dist_tag=verify -f relay_ref=<branch under test>
 ```
 
 Watch both runs: the branch run and the run it starts. Then check npm for every public package:

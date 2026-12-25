@@ -55,13 +55,16 @@
 
 1. tarball 来自别的运行，标签却是 `latest`；
 2. 版本不是合法 SemVer，或和标签对不上（见上表）；
-3. 那次运行不是本仓库里手动触发的；
+3. 那次运行不是本仓库里手动触发的；发 `latest` 的运行由 `github-actions[bot]` 发起（`GITHUB_ACTOR`
+   或 `GITHUB_TRIGGERING_ACTOR`）。GitHub 只禁止发起人自批，用 `GITHUB_TOKEN` 触发的运行发起人
+   是 bot，同一个人就能既触发又批准；
 4. `package.json` 想控制 npm：顶层 `tag`、`private`，或 `publishConfig` 里除 `access: public`
    和 `registry: https://registry.npmjs.org/` 以外的内容；
 5. `repository.url` 不是本仓库，或包名不在 `@onekeyfe/` 下；
 6. npm 上已有同版本但内容不同（内容相同则跳过，失败后可以重跑）；
 7. `latest` 会往回走，或现在的 `latest` 的 `gitHead` 比这次的 commit 新；测试标签往回走时只
-   放行 npm 上还没有的版本；
+   放行 npm 上还没有的版本。现在的 `latest` 不是 Trusted Publishing 发的就不比较 commit，日志和
+   运行摘要写明没查、原因和包数：切换前的正式版有一半从 release 分支发出，不在 `onekey` 的历史里；
 8. 有包还没配好 Trusted Publishing，或拿不到 GitHub OIDC token（只有 `--dry-run` 可以跳过）；
 9. `gitHead` 不是构建它的那个 commit。
 
@@ -72,6 +75,32 @@ provenance、标签正确；测试版不能占 `latest`。
 
 用 **Re-run failed jobs**，已经发上去、内容相同的版本会跳过。转发的测试版，重跑分支那次运行的
 失败 job，不要重跑 `onekey` 上的那次。
+
+`latest` 发上去了，GitHub Release 没建出来（`create-github-release` 失败或被跳过）：在 `onekey`
+上手动运行 `github-release`，`version` 填刚发的 `X.Y.Z`（不带 `v`），`prerelease` 和 `draft`
+不勾。它在检出的 commit 上建 tag `vX.Y.Z`，tag 已存在就沿用。`onekey` 在发版后又有了新提交、
+而 tag 还不存在时，先在发版 commit 上建 tag（`npm view @onekeyfe/hd-core@X.Y.Z gitHead`），
+否则 tag、release notes 和 Electrum 插件包都会来自更新的代码。
+
+## 旧版本线的热修复
+
+从切换前的 tag（例如 `v1.2.11`）切出的 `hotfix/*` 分支带的是旧 workflow，token 停用后发不了包。
+cherry-pick 发包改动会在 `github-release.yml`、`package-publish.yml` 和 electron-example 的
+`package.json` 冲突，改用下面的步骤，从 `onekey` 取发包文件，再补三个 `package.json`：
+
+```bash
+git fetch origin
+git checkout -b hotfix/1.2.11-<名字> v1.2.11
+git checkout origin/onekey -- .github/workflows/package-publish.yml .github/workflows/npm-publish.yml \
+  .github/workflows/github-release.yml scripts/build-npm-tarballs.mjs scripts/npm-publish
+npm pkg set private=true --json -w packages/connect-examples/electron-example
+npm pkg set repository.type=git repository.url=git+https://github.com/OneKeyHQ/hardware-js-sdk.git \
+  -w packages/hd-transport -w packages/hd-web-sdk
+yarn update-version 1.2.11-hotfix.1 --yes
+```
+
+提交后照常对这个分支运行 `publish-npm-packages`，标签固定是 `hotfix`。其他从切换后的 `onekey`
+切出的分支不用这样做；切换前切出的旧分支合并一次 `onekey` 就行。
 
 ## 新包
 
