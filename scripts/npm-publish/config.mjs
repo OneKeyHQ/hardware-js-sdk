@@ -70,8 +70,9 @@ export default {
   defaultBranch: "onekey",
   // The only GitHub environment npm trusts.
   environment: "npm",
-  // Rule 7: latest also waits for a reviewer in this environment.
-  approvalEnvironment: "npm-publish",
+  // Rule 10: these tags wait for someone other than the person who started the
+  // run to approve it in this environment. hotfix reaches app hot updates.
+  approval: { environment: "npm-publish", tags: ["latest", "hotfix"] },
   registry: "https://registry.npmjs.org/",
   // Rule 5: every published package name matches this in full. Names end up in
   // commands that the npm owner copies, so they may hold no shell syntax.

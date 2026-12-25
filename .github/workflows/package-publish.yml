@@ -2,11 +2,12 @@ name: publish-npm-packages
 
 # Builds and packs every public package, then publishes through npm-publish.yml
 # with npm Trusted Publishing. Stable versions (X.Y.Z) publish to latest from the
-# default branch after an approval in environment npm-publish; hotfix versions
-# (X.Y.Z-hotfix[.N]) publish to hotfix from hotfix/* branches; other test
-# versions publish to the prerelease_dist_tag input from any branch. Test
-# releases need no approval. A run on another branch relays its tarballs to the
-# default branch, which publishes them. See docs/maintenance/npm-release.md.
+# default branch and hotfix versions (X.Y.Z-hotfix[.N]) to hotfix from hotfix/*
+# branches, both after someone other than the person who started the run
+# approves in environment npm-publish; other test versions publish to the
+# prerelease_dist_tag input from any branch without approval. A run on another
+# branch relays its tarballs to the default branch, which publishes them. See
+# docs/maintenance/npm-release.md.
 on:
   workflow_dispatch:
     inputs:
@@ -131,6 +132,7 @@ jobs:
       source_run_id: ${{ inputs.source_run_id || '' }}
       relay_ref: ${{ inputs.relay_ref || '' }}
       approval_environment: npm-publish
+      approval_tags: latest hotfix
       dist_tag_input: prerelease_dist_tag
 
   # Only a latest release built and published by this run gets a GitHub release.

@@ -58,12 +58,16 @@ const thisRun = {
   event: "workflow_dispatch",
   headRepository: "OneKeyHQ/hardware-js-sdk",
   headSha: thisSha,
+  actor: "developer",
+  triggeringActor: "developer",
 };
 const devRun = { ...thisRun, id: "100", otherRun: true, headSha: devSha };
 // The version and tag rules under test are this repository's, from config.mjs.
 const settings = config;
 // Rule 7 compares commits only with a latest that Trusted Publishing published.
 const trustedLatest = { gitHead: devSha, _npmUser: { name: "GitHub Actions", trustedPublisher: { id: "github" } } };
+// Rule 10: latest and hotfix need an approval in npm-publish by someone else.
+const approvedBy = (login) => [{ state: "approved", environments: [{ name: "npm-publish" }], user: { login } }];
 const json = (manifest) => JSON.stringify({ name, repository, gitHead: thisSha, ...manifest });
 
 async function check({
@@ -74,7 +78,7 @@ async function check({
   // The current latest was built from devSha, an ancestor of thisSha.
   packument = { "dist-tags": { latest: "1.2.11", next: "1.2.12-alpha.10" }, versions: { "1.2.11": trustedLatest } },
   ancestry = new Map([[devSha, "ahead"]]),
-  settings: repositorySettings = settings,
+  approvals = approvedBy("reviewer"),
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
   directories.push(directory);
@@ -87,8 +91,9 @@ async function check({
     run,
     packuments: new Map([[name, packument]]),
     ancestry,
+    approvals,
     semver: npm.semver,
-    settings: repositorySettings,
+    settings,
   });
 }
 
@@ -107,13 +112,6 @@ test("publishes a release built in this run and test releases relayed from devel
   assert.deepEqual(beforeSwitch.notes, [
     "older-code check (rule 7) not run for 1 package(s): their latest was not published with Trusted Publishing, so its gitHead may come from any branch",
   ]);
-  // Without an approval environment (app-modules), merging a PR may start latest.
-  const { approvalEnvironment, ...noApproval } = settings;
-  const byBot = await check({
-    run: { ...thisRun, actor: "github-actions[bot]", triggeringActor: "github-actions[bot]" },
-    settings: noApproval,
-  });
-  assert.deepEqual(byBot.errors, []);
   const alpha = await check({
     manifest: { version: "1.2.12-alpha.11", gitHead: devSha },
     tag: "ok68220",
@@ -122,11 +120,13 @@ test("publishes a release built in this run and test releases relayed from devel
   assert.deepEqual(alpha.errors, []);
   assert.deepEqual(alpha.plan.map(({ action }) => action), ["publish"]);
   assert.deepEqual(alpha.notes, []);
-  // A hotfix of an older release line moves the hotfix tag back, with a note.
+  // A hotfix of an older release line, approved by someone other than the
+  // developer, moves the hotfix tag back, with a note.
   const hotfix = await check({
     manifest: { version: "1.2.11-hotfix.1", gitHead: devSha },
     tag: "hotfix",
     run: devRun,
+    approvals: approvedBy("reviewer"),
     packument: { "dist-tags": { latest: "1.2.12", hotfix: "1.2.12-hotfix.2" }, versions: {} },
   });
   assert.deepEqual(hotfix.errors, []);
@@ -159,11 +159,6 @@ test("rejects every release that breaks the publishing rules", async () => {
       "3: relayed run from a push",
       { tag: "next", manifest: alpha, run: { ...devRun, event: "push", ref: "refs/heads/onekey" } },
       /rule 3: run 100 was not started manually/,
-    ],
-    [
-      "3: latest started by github-actions[bot]",
-      { run: { ...thisRun, actor: "github-actions[bot]", triggeringActor: "github-actions[bot]" } },
-      /all packages: rule 3: latest waits for approval in npm-publish, so a person must start the run, not github-actions\[bot\]/,
     ],
     // npm lets a top-level tag override --tag, so an alpha would take latest.
     ["4: top-level tag", { tag: "next", run: devRun, manifest: { ...alpha, tag: "latest" } }, /rule 4: package.json sets tag/],
@@ -217,6 +212,21 @@ test("rejects every release that breaks the publishing rules", async () => {
       /rule 7: latest 1.2.11 was built from b{40}; this commit is not newer \(behind\)/,
     ],
     ["9: gitHead of another commit", { manifest: { version: "1.2.12", gitHead: devSha } }, /rule 9: gitHead b{40}; the run that built it checked out a{40}/],
+    [
+      "10: latest started by github-actions[bot]",
+      { run: { ...thisRun, actor: "github-actions[bot]", triggeringActor: "github-actions[bot]" } },
+      /all packages: rule 10: latest needs a run started by a person; run 200 was started by github-actions\[bot\]/,
+    ],
+    [
+      "10: hotfix nobody approved",
+      { ...relayed("hotfix", "1.2.11-hotfix.1"), approvals: [] },
+      /rule 10: hotfix needs approval in environment npm-publish by someone other than developer, who started run 100; approved by nobody/,
+    ],
+    [
+      "10: hotfix approved only by the developer who started it",
+      { ...relayed("hotfix", "1.2.11-hotfix.1"), approvals: approvedBy("developer") },
+      /rule 10: hotfix needs approval .* by someone other than developer, who started run 100; approved by developer/,
+    ],
   ];
   for (const [rule, input, expected] of cases) {
     const { errors, plan } = await check(input);

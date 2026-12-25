@@ -265,6 +265,8 @@ async function dryRuns(semver) {
   const base = {
     ...env, GITHUB_REPOSITORY: config.repository, GITHUB_RUN_ID: "1", GITHUB_EVENT_NAME: "workflow_dispatch",
     GITHUB_REF: `refs/heads/${config.defaultBranch}`, GITHUB_SHA: head,
+    // Rule 10: a person starts latest and hotfix.
+    GITHUB_ACTOR: "rehearsal", GITHUB_TRIGGERING_ACTOR: "rehearsal",
   };
   const dryRun = ["--workflow", WORKFLOW, "--dry-run"];
   // A real (not dry) run without credentials or OIDC: rule 8 must stop it first.

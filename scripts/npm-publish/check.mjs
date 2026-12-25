@@ -120,28 +120,28 @@ export function checkWorkflows(workflows, settings = config) {
   }
   results.push(["Publishing workflows build only the run's commit and keep inputs out of run (rule 5)", rule5]);
 
-  // Rule 7, where configured: latest waits for a reviewer in approvalEnvironment.
-  const gate = settings.approvalEnvironment;
-  if (gate) {
-    const approval = [];
-    const jobs = workflows["npm-publish.yml"]?.jobs ?? {};
-    if (environmentName(jobs.approve) !== "${{ inputs.approval_environment }}") {
-      approval.push("npm-publish.yml job approve must use environment ${{ inputs.approval_environment }}");
-    }
-    const gated = "(needs.approve.result == 'skipped' && !(inputs.approval_environment && inputs.dist_tag == 'latest'))";
-    if (![jobs.publish?.needs].flat().includes("approve") || !textOf(jobs.publish?.if).includes(gated)) {
-      approval.push("npm-publish.yml job publish must need job approve and run without it only when latest needs no approval");
-    }
+  // Rule 10, where configured: callers pass the approval environment and tags
+  // of config.mjs. publish.mjs checks the approval itself, so a mistake in the
+  // jobs refuses a release instead of letting it through.
+  const approval = settings.approval;
+  if (approval) {
+    const problems = [];
+    const tags = (value) => [...new Set(textOf(value).split(/\s+/).filter(Boolean))].sort().join(" ");
     for (const file of Object.keys(settings.workflows)) {
       const callers = Object.entries(workflows[file]?.jobs ?? {}).filter(
         ([, job]) => textOf(job.uses) === "./.github/workflows/npm-publish.yml"
       );
-      if (!callers.length) approval.push(`${file} does not call npm-publish.yml`);
+      if (!callers.length) problems.push(`${file} does not call npm-publish.yml`);
       for (const [id, job] of callers) {
-        if (job.with?.approval_environment !== gate) approval.push(`${file} job ${id} must pass approval_environment: ${gate}`);
+        if (job.with?.approval_environment !== approval.environment) {
+          problems.push(`${file} job ${id} must pass approval_environment: ${approval.environment}`);
+        }
+        if (tags(job.with?.approval_tags) !== tags(approval.tags.join(" "))) {
+          problems.push(`${file} job ${id} must pass approval_tags: ${approval.tags.join(" ")}`);
+        }
       }
     }
-    results.push([`latest waits for approval in environment ${gate} (rule 7)`, approval]);
+    results.push([`${approval.tags.join(" and ")} wait for approval in environment ${approval.environment} (rule 10)`, problems]);
   }
   return results;
 }
@@ -175,9 +175,9 @@ export function checkEnvironment(environment, policies, settings = config) {
   return problems;
 }
 
-// Rule 7: someone other than the person who started the run approves latest.
+// Rule 10: someone other than the person who started the run approves.
 export function checkApprovalEnvironment(environment, settings = config) {
-  const name = settings.approvalEnvironment;
+  const name = settings.approval?.environment;
   if (!environment) return [`environment ${name} does not exist`];
   const problems = [];
   const reviewers = (environment.protection_rules ?? []).find(({ type }) => type === "required_reviewers");
@@ -291,7 +291,7 @@ async function main() {
 
   if (values["files-only"]) {
     const remote = ["GitHub environment npm", "Default branch approval rule", "npm publish history"];
-    if (config.approvalEnvironment) remote.splice(1, 0, `GitHub environment ${config.approvalEnvironment}`);
+    if (config.approval) remote.splice(1, 0, `GitHub environment ${config.approval.environment}`);
     for (const name of remote) {
       results.push([name, null]);
     }
@@ -302,10 +302,10 @@ async function main() {
       ? await githubApi(`repos/${repo}/environments/${config.environment}/deployment-branch-policies`)
       : undefined;
     results.push(["GitHub environment npm allows only the default branch, without reviewers", checkEnvironment(environment, policies)]);
-    if (config.approvalEnvironment) {
+    if (config.approval) {
       results.push([
-        `GitHub environment ${config.approvalEnvironment} requires a reviewer other than the runner, with no administrator bypass`,
-        checkApprovalEnvironment(await githubApi(`repos/${repo}/environments/${config.approvalEnvironment}`)),
+        `GitHub environment ${config.approval.environment} requires a reviewer other than the runner, with no administrator bypass`,
+        checkApprovalEnvironment(await githubApi(`repos/${repo}/environments/${config.approval.environment}`)),
       ]);
     }
     results.push([

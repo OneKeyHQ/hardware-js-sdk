@@ -36,7 +36,7 @@ mkdir -p .tmp/verify && node scripts/npm-publish/check.mjs > .tmp/verify/step1-c
 It checks the workflow files (only `npm-publish.yml` job `publish` uses environment `npm`; that
 job runs only the publish script with pinned GitHub actions; publishing workflows build the
 run's own commit and keep inputs out of `run`; `package-publish.yml` passes
-`approval_environment: npm-publish` and `publish` waits for `approve` on `latest`), no npm token
+`approval_environment: npm-publish` and `approval_tags: latest hotfix`), no npm token
 or `whoami` in tracked files, the package manifests (rules 4 and 5), that every package exists on
 npm, GitHub environment `npm` (only `onekey`, no reviewers), environment `npm-publish`
 (reviewers, no self-review, no administrator bypass), the `onekey` approval rule (approval of
@@ -75,7 +75,8 @@ One command, about 10 minutes. In a temporary worktree of `HEAD` it:
   run; `next`, `hotfix` and an older test line that moves `next` back, all relayed from a recent
   development-branch run read from GitHub; one refusal for each of these; and a real publish
   without a GitHub OIDC token, which rule 8 must refuse before anything is published. Without
-  `GITHUB_TOKEN` the dry runs skip the older-code check of rule 7;
+  `GITHUB_TOKEN` the dry runs skip the older-code check of rule 7, and a dry run never reads
+  approvals (rule 10), so `latest` and `hotfix` say the approval was not checked;
 - runs the unit tests with one bad example per refusal rule.
 
 It prints a PASS / FAIL / NOT RUN table, saves it with every log under
@@ -111,6 +112,13 @@ npm view "<package>@<version>" _npmUser.trustedPublisher.id gitHead dist.attesta
 A field missing from the output is missing on npm. Install `@onekeyfe/hd-core@<version>` in an
 empty directory with `npm install --ignore-scripts`. Never merge the throwaway branch; delete it
 afterwards. Record the run URLs and the `npm view` output.
+
+Then the approval path (rule 10), once: follow "旧版本线的热修复" in
+`docs/maintenance/npm-release.md` from `v1.2.11` and publish `1.2.11-hotfix.0` without code
+changes. The run on `onekey` must stop at `preflight` and `approve`, with the review summary.
+Approved only by the developer who started the branch run, `publish` must refuse it under rule
+10 and publish nothing. Re-run the failed jobs of the branch run and have someone else approve:
+it must publish. Record both run URLs.
 
 ## 4. Simulate a stolen account (pushes a branch; ask first)
 

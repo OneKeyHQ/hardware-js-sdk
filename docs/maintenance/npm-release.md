@@ -11,8 +11,8 @@
 
 | 版本 | 标签 | 从哪个分支发 | 审批 |
 | --- | --- | --- | --- |
-| 正式版 `X.Y.Z` | `latest` | 只能 `onekey` | environment `npm-publish` 里另一个人批准 |
-| 热修复 `X.Y.Z-hotfix[.N]` | 只能 `hotfix` | 只能 `hotfix/*` | 不需要 |
+| 正式版 `X.Y.Z` | `latest` | 只能 `onekey` | environment `npm-publish` 里发起人以外的人批准 |
+| 热修复 `X.Y.Z-hotfix[.N]` | 只能 `hotfix` | 只能 `hotfix/*` | 同 `latest`：会进 App 的热更新和 patch 版本 |
 | 其他测试版 `X.Y.Z-<字母开头>` | 输入项 `prerelease_dist_tag`，默认 `next` | 任意分支 | 不需要 |
 
 测试版必须是合法的 SemVer，例如 `1.2.12-alpha.10`。测试标签以字母开头，只含字母、数字、
@@ -37,9 +37,13 @@
    逐包把源码 commit 写进 `gitHead` 后 `npm pack`，上传 tarball。它只有 `contents: read`，不用缓存。
 2. 不在 `onekey` 上时，`relay` job 在 `onekey` 上触发同一个 workflow，传入本次运行编号和标签，
    等它结束，把结果写进这次运行的摘要。发布失败，这次运行也失败。
-3. 在 `onekey` 上发 `latest` 时，`approve` job 等 environment `npm-publish` 的审批。
-4. `onekey` 上的 `publish` job（environment `npm`）取回 tarball，检查、发布、回查。整个仓库的
-   发布 job 排成一队，一次只跑一个。
+3. 发 `latest` 或 `hotfix` 时，`onekey` 上先跑 `preflight` job：取回 tarball，用 `--dry-run`
+   跑一遍全部检查，不合规的直接拒绝，不用白等审批。通过后在运行摘要里写明标签和版本、来源运行
+   和分支、发起人、源码 commit、和现在 `latest` 的代码对比链接、需要谁以外的人批准。然后
+   `approve` job 等 environment `npm-publish` 的审批。审批人批准前先看这份摘要里的代码对比。
+   转发的运行在研发那次运行的摘要里写一次“等审批”和链接，最多等 350 分钟。
+4. `onekey` 上的 `publish` job（environment `npm`）取回 tarball，检查（包括谁批准的）、发布、
+   回查。整个仓库的发布 job 排成一队，一次只跑一个。
 5. 只有 `latest` 发布成功后，`create-github-release` job 调用 `github-release.yml` 创建 tag 和
    GitHub Release。只有这个 job 有 `contents: write`。
 
@@ -55,9 +59,7 @@
 
 1. tarball 来自别的运行，标签却是 `latest`；
 2. 版本不是合法 SemVer，或和标签对不上（见上表）；
-3. 那次运行不是本仓库里手动触发的；发 `latest` 的运行由 `github-actions[bot]` 发起（`GITHUB_ACTOR`
-   或 `GITHUB_TRIGGERING_ACTOR`）。GitHub 只禁止发起人自批，用 `GITHUB_TOKEN` 触发的运行发起人
-   是 bot，同一个人就能既触发又批准；
+3. 那次运行不是本仓库里手动触发的；
 4. `package.json` 想控制 npm：顶层 `tag`、`private`，或 `publishConfig` 里除 `access: public`
    和 `registry: https://registry.npmjs.org/` 以外的内容；
 5. `repository.url` 不是本仓库，或包名不在 `@onekeyfe/` 下；
@@ -66,7 +68,11 @@
    放行 npm 上还没有的版本。现在的 `latest` 不是 Trusted Publishing 发的就不比较 commit，日志和
    运行摘要写明没查、原因和包数：切换前的正式版有一半从 release 分支发出，不在 `onekey` 的历史里；
 8. 有包还没配好 Trusted Publishing，或拿不到 GitHub OIDC token（只有 `--dry-run` 可以跳过）；
-9. `gitHead` 不是构建它的那个 commit。
+9. `gitHead` 不是构建它的那个 commit；
+10. `latest`、`hotfix`：构建 tarball 的那次运行（转发时是研发那次运行）的发起人或重跑人是 bot；
+    或者本次运行的审批记录里，没有发起人以外的人在 `npm-publish` 里批准。GitHub 只禁止发起人
+    自批，而转发到 `onekey` 的运行发起人是 `github-actions[bot]`，研发自己就能批准自己的
+    hotfix，所以由脚本读审批记录核对。`--dry-run` 只查发起人，并写明审批没查。
 
 发布后每 15 秒回查一次，最多 10 分钟：版本存在、内容一致、发布者是 Trusted Publishing、有
 provenance、标签正确；测试版不能占 `latest`。
@@ -75,6 +81,10 @@ provenance、标签正确；测试版不能占 `latest`。
 
 用 **Re-run failed jobs**，已经发上去、内容相同的版本会跳过。转发的测试版，重跑分支那次运行的
 失败 job，不要重跑 `onekey` 上的那次。
+
+被规则 10 拒绝：bot 发起的，用 **Run workflow** 重新发起（重跑不会改变发起人）。没有别人批准的，
+`hotfix` 重跑 `hotfix/*` 分支那次运行的失败 job，`latest` 在 `onekey` 上重新发起，都会重新请求
+审批，请另一个审批人批准。
 
 `latest` 发上去了，GitHub Release 没建出来（`create-github-release` 失败或被跳过）：在 `onekey`
 上手动运行 `github-release`，`version` 填刚发的 `X.Y.Z`（不带 `v`），`prerelease` 和 `draft`
@@ -99,7 +109,7 @@ npm pkg set repository.type=git repository.url=git+https://github.com/OneKeyHQ/h
 yarn update-version 1.2.11-hotfix.1 --yes
 ```
 
-提交后照常对这个分支运行 `publish-npm-packages`，标签固定是 `hotfix`。其他从切换后的 `onekey`
+提交后照常对这个分支运行 `publish-npm-packages`，标签固定是 `hotfix`，要发起人以外的人批准。其他从切换后的 `onekey`
 切出的分支不用这样做；切换前切出的旧分支合并一次 `onekey` 就行。
 
 ## 新包
@@ -115,6 +125,8 @@ npm 要求包先存在才能建 Trusted Publishing 配置，创建包要 2FA：
 ## 检查
 
 `npm-publish-check` 每天运行 [`check.mjs`](../../scripts/npm-publish/check.mjs)：workflow 和
-包文件、每个包在 npm 上存在、environment `npm` 和 `npm-publish` 的设置、`onekey` 的审批规则，
+包文件（包括调用方传的 `approval_environment`、`approval_tags` 和配置一致）、每个包在 npm 上
+存在、environment `npm` 和 `npm-publish` 的设置（有审批人、禁止自批、管理员不能跳过）、`onekey`
+的审批规则，
 以及每个包从第一个 Trusted Publishing 版本起，最近 7 天的版本都由它发布。每个 PR 在 `lint`
 workflow 里跑单元测试和 `check.mjs --files-only`。
