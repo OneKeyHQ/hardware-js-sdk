@@ -228,6 +228,11 @@ test("rejects every release that breaks the publishing rules", async () => {
       { ...relayed("hotfix", "1.2.11-hotfix.1"), approvals: approvedBy("developer") },
       /rule 10: hotfix needs approval .* by someone other than developer, who started run 100; approved by developer/,
     ],
+    [
+      "10: hotfix approved only by a bot",
+      { ...relayed("hotfix", "1.2.11-hotfix.1"), approvals: approvedBy("github-actions[bot]") },
+      /rule 10: hotfix needs approval .*; approved by github-actions\[bot\]\. .*ask the person who started it to re-run it/,
+    ],
   ];
   for (const [rule, input, expected] of cases) {
     const { errors, plan } = await check(input);

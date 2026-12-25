@@ -61,7 +61,8 @@ function testTagProblem(tag, version, semver) {
   if (!/^[a-zA-Z][a-zA-Z0-9._-]*$/.test(tag) || semver.validRange(tag) !== null) {
     return `dist-tag ${tag} must start with a letter, use only letters, digits, ".", "_" and "-", and not be a version range`;
   }
-  const reserved = { latest: "release", hotfix: "hotfix" }[tag.toLowerCase()];
+  // A Map: an object literal would also match names such as constructor.
+  const reserved = new Map([["latest", "release"], ["hotfix", "hotfix"]]).get(tag.toLowerCase());
   if (reserved) return `dist-tag ${tag} is reserved for ${reserved} versions`;
 }
 

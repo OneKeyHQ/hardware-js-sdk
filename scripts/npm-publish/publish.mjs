@@ -145,14 +145,16 @@ export function runProblem(run, settings = config) {
 // an approval in settings.approval.environment by someone else. GitHub only
 // stops the person who started a run from approving it, and the run that
 // publishes a relayed release, like one started with GITHUB_TOKEN, is started
-// by github-actions[bot]. run is the run that built the tarballs. Adds errors;
-// returns a note when approvals were not read (a dry run).
+// by github-actions[bot]. run is the run that built the tarballs; whoever
+// re-ran it counts as a starter too. Approvals by bots do not count. Adds
+// errors; returns a note when approvals were not read (a dry run).
 export function approvalProblem({ tag, run, approvals, workflow, settings = config, errors }) {
   const approval = settings.approval;
   if (!approval?.tags.includes(tag)) return;
+  const person = (login) => typeof login === "string" && login !== "" && !login.endsWith("[bot]");
   const starters = [...new Set([run.actor, run.triggeringActor])];
-  const by = starters.map((login) => login ?? "unknown").join(" and ");
-  if (starters.some((login) => !login || login.endsWith("[bot]"))) {
+  const by = starters.map((login) => login || "unknown").join(" and ");
+  if (!starters.every(person)) {
     errors.push(
       `all packages: rule 10: ${tag} needs a run started by a person; run ${run.id} was started by ${by}. ` +
         `Start ${workflow} again with Run workflow; a re-run keeps who started it.`
@@ -163,13 +165,14 @@ export function approvalProblem({ tag, run, approvals, workflow, settings = conf
   const approvers = approvals
     .filter(({ state, environments }) => state === "approved" && environments?.some(({ name }) => name === approval.environment))
     .map(({ user }) => user?.login);
-  if (!approvers.some((login) => login && !starters.includes(login))) {
+  if (!approvers.some((login) => person(login) && !starters.includes(login))) {
     const next = run.otherRun
       ? `Re-run the failed jobs of run ${run.id}, which asks for a new approval,`
       : `Start ${workflow} again`;
     errors.push(
       `all packages: rule 10: ${tag} needs approval in environment ${approval.environment} by someone other than ${by}, ` +
-        `who started run ${run.id}; approved by ${approvers.join(", ") || "nobody"}. ${next} and ask another reviewer to approve it.`
+        `who started run ${run.id}; approved by ${approvers.join(", ") || "nobody"}. ${next} and ask another reviewer to approve it. ` +
+        "Whoever re-runs a run also counts as its starter, so ask the person who started it to re-run it."
     );
   }
 }

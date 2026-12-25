@@ -72,9 +72,10 @@
 8. 有包还没配好 Trusted Publishing，或拿不到 GitHub OIDC token（只有 `--dry-run` 可以跳过）；
 9. `gitHead` 不是构建它的那个 commit；
 10. `latest`、`hotfix`：构建 tarball 的那次运行（转发时是研发那次运行）的发起人或重跑人是 bot；
-    或者本次运行的审批记录里，没有发起人以外的人在 `npm-publish` 里批准。GitHub 只禁止发起人
-    自批，而转发到 `onekey` 的运行发起人是 `github-actions[bot]`，研发自己就能批准自己的
-    hotfix，所以由脚本读审批记录核对。`--dry-run` 只查发起人，并写明审批没查。
+    或者本次运行的审批记录里，没有发起人和重跑人以外的人在 `npm-publish` 里批准（bot 的批准
+    不算）。GitHub 只禁止发起人自批，而转发到 `onekey` 的运行发起人是 `github-actions[bot]`，
+    研发自己就能批准自己的 hotfix，所以由脚本读审批记录核对。`--dry-run` 只查发起人，并写明
+    审批没查。
 
 发布后每 15 秒回查一次，最多 10 分钟：版本存在、内容一致、发布者是 Trusted Publishing、有
 provenance、标签正确；测试版不能占 `latest`。
@@ -87,7 +88,8 @@ provenance、标签正确；测试版不能占 `latest`。
 
 被规则 10 拒绝：bot 发起的，用 **Run workflow** 重新发起（重跑不会改变发起人）。没有别人批准的，
 `hotfix` 重跑 `hotfix/*` 分支那次运行的失败 job，`latest` 在 `onekey` 上重新发起，都会重新请求
-审批，请另一个审批人批准。
+审批，请另一个审批人批准。审批人不要自己点重跑，请发起人点：重跑的人也算发起人，他的批准
+就不算了。
 
 `latest` 发上去了，GitHub Release 没建出来（`create-github-release` 失败或被跳过）：在 `onekey`
 上手动运行 `github-release`，`version` 填刚发的 `X.Y.Z`（不带 `v`），`prerelease` 和 `draft`
