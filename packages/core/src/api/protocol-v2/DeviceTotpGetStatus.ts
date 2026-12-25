@@ -43,7 +43,7 @@ export default class DeviceTotpGetStatus extends BaseMethod<DeviceTotpGetStatusP
       'TotpCountGet',
       'TotpCount',
       {},
-      { timeoutMs: this.params.timeoutMs }
+      { timeoutMs: this.params.timeoutMs, signal: this.abortSignal }
     );
 
     const maxCount = normalizeTotpMaxCount(message.capacity);

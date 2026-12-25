@@ -6,7 +6,9 @@ export type ProtocolV2LinkErrorCode =
   | 'packet-source'
   | 'ack-sequence'
   | 'response-sequence'
-  | 'frame';
+  | 'frame'
+  | 'aborted'
+  | 'busy';
 
 export class ProtocolV2LinkError extends Error {
   readonly code: ProtocolV2LinkErrorCode;
