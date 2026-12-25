@@ -1,3 +1,4 @@
+import MoneroGetTxKey from '../src/api/monero/MoneroGetTxKey';
 import MoneroGetWatchKey from '../src/api/monero/MoneroGetWatchKey';
 import MoneroKeyImageSync from '../src/api/monero/MoneroKeyImageSync';
 import ZcashGetFullViewingKey from '../src/api/zcash/ZcashGetFullViewingKey';
@@ -24,6 +25,22 @@ test.each<[string, () => BaseMethod]>([
       new ZcashGetFullViewingKey({
         id: 1,
         payload: { method: 'zcashGetFullViewingKey', path: "m/32'/133'/0'" },
+      }),
+  ],
+  [
+    'moneroGetTxKey',
+    () =>
+      new MoneroGetTxKey({
+        id: 1,
+        payload: {
+          method: 'moneroGetTxKey',
+          path: "m/44'/128'/0'",
+          networkType: 0,
+          salt: key(1),
+          randMult: key(2),
+          txEncKeys: 'ab'.repeat(76),
+          txPrefixHash: key(3),
+        },
       }),
   ],
   [
