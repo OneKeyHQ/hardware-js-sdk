@@ -62,6 +62,8 @@ const thisRun = {
 const devRun = { ...thisRun, id: "100", otherRun: true, headSha: devSha };
 // The version and tag rules under test are this repository's, from config.mjs.
 const settings = config;
+// Rule 7 compares commits only with a latest that Trusted Publishing published.
+const trustedLatest = { gitHead: devSha, _npmUser: { name: "GitHub Actions", trustedPublisher: { id: "github" } } };
 const json = (manifest) => JSON.stringify({ name, repository, gitHead: thisSha, ...manifest });
 
 async function check({
@@ -70,8 +72,9 @@ async function check({
   tag = "latest",
   run = thisRun,
   // The current latest was built from devSha, an ancestor of thisSha.
-  packument = { "dist-tags": { latest: "1.2.11", next: "1.2.12-alpha.10" }, versions: { "1.2.11": { gitHead: devSha } } },
+  packument = { "dist-tags": { latest: "1.2.11", next: "1.2.12-alpha.10" }, versions: { "1.2.11": trustedLatest } },
   ancestry = new Map([[devSha, "ahead"]]),
+  settings: repositorySettings = settings,
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
   directories.push(directory);
@@ -85,7 +88,7 @@ async function check({
     packuments: new Map([[name, packument]]),
     ancestry,
     semver: npm.semver,
-    settings,
+    settings: repositorySettings,
   });
 }
 
@@ -93,6 +96,24 @@ test("publishes a release built in this run and test releases relayed from devel
   const latest = await check();
   assert.deepEqual(latest.errors, []);
   assert.deepEqual(latest.plan.map(({ action }) => action), ["publish"]);
+  assert.deepEqual(latest.notes, []);
+  // A latest from before the switch may come from any branch: not compared, with a note.
+  const beforeSwitch = await check({
+    packument: { "dist-tags": { latest: "1.2.11" }, versions: { "1.2.11": { gitHead: devSha, _npmUser: { name: "1keyfe" } } } },
+    ancestry: new Map([[devSha, "diverged"]]),
+  });
+  assert.deepEqual(beforeSwitch.errors, []);
+  assert.deepEqual(beforeSwitch.plan.map(({ action }) => action), ["publish"]);
+  assert.deepEqual(beforeSwitch.notes, [
+    "older-code check (rule 7) not run for 1 package(s): their latest was not published with Trusted Publishing, so its gitHead may come from any branch",
+  ]);
+  // Without an approval environment (app-modules), merging a PR may start latest.
+  const { approvalEnvironment, ...noApproval } = settings;
+  const byBot = await check({
+    run: { ...thisRun, actor: "github-actions[bot]", triggeringActor: "github-actions[bot]" },
+    settings: noApproval,
+  });
+  assert.deepEqual(byBot.errors, []);
   const alpha = await check({
     manifest: { version: "1.2.12-alpha.11", gitHead: devSha },
     tag: "ok68220",
@@ -138,6 +159,11 @@ test("rejects every release that breaks the publishing rules", async () => {
       "3: relayed run from a push",
       { tag: "next", manifest: alpha, run: { ...devRun, event: "push", ref: "refs/heads/onekey" } },
       /rule 3: run 100 was not started manually/,
+    ],
+    [
+      "3: latest started by github-actions[bot]",
+      { run: { ...thisRun, actor: "github-actions[bot]", triggeringActor: "github-actions[bot]" } },
+      /all packages: rule 3: latest waits for approval in npm-publish, so a person must start the run, not github-actions\[bot\]/,
     ],
     // npm lets a top-level tag override --tag, so an alpha would take latest.
     ["4: top-level tag", { tag: "next", run: devRun, manifest: { ...alpha, tag: "latest" } }, /rule 4: package.json sets tag/],
@@ -185,7 +211,11 @@ test("rejects every release that breaks the publishing rules", async () => {
       { ...relayed("next", "1.2.12-alpha.9"), packument: { "dist-tags": { next: "1.2.12-alpha.10" }, versions: { "1.2.12-alpha.9": {} } } },
       /rule 7: next points at 1.2.12-alpha.10/,
     ],
-    ["7: latest replaced by older code", { ancestry: new Map([[devSha, "behind"]]) }, /rule 7: latest 1.2.11 was built from b{40}; this commit is not newer \(behind\)/],
+    [
+      "7: latest replaced by older code",
+      { packument: { "dist-tags": { latest: "1.2.11" }, versions: { "1.2.11": trustedLatest } }, ancestry: new Map([[devSha, "behind"]]) },
+      /rule 7: latest 1.2.11 was built from b{40}; this commit is not newer \(behind\)/,
+    ],
     ["9: gitHead of another commit", { manifest: { version: "1.2.12", gitHead: devSha } }, /rule 9: gitHead b{40}; the run that built it checked out a{40}/],
   ];
   for (const [rule, input, expected] of cases) {

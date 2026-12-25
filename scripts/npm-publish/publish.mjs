@@ -139,7 +139,8 @@ export function runProblem(run, settings = config) {
 }
 
 // Rules 1 to 7 and 9. Returns every failure and, without failures, the plan.
-// notes describe test tags that this release moves back, where allowed.
+// notes describe test tags that this release moves back, where allowed, and
+// latest versions whose commit was not compared.
 // ancestry maps the commits of the current latest versions to the GitHub
 // comparison status of this run's commit; null when it was not read.
 export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestry, semver, settings = config }) {
@@ -152,6 +153,15 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
   if (tarballs.length === 0) errors.push("no tarballs to publish");
   const problem = runProblem(run, settings);
   if (problem) errors.push(`all packages: ${problem}`);
+  // Rule 3: GitHub only stops the person who started a run from approving it.
+  // A run started with GITHUB_TOKEN names github-actions[bot] instead, so
+  // anyone could start latest that way and approve it themselves.
+  const bot = [run.actor, run.triggeringActor].find((actor) => actor === "github-actions[bot]");
+  if (settings.approvalEnvironment && tag === "latest" && bot) {
+    errors.push(
+      `all packages: rule 3: latest waits for approval in ${settings.approvalEnvironment}, so a person must start the run, not ${bot}`
+    );
+  }
   if (run.otherRun && tag === "latest") {
     errors.push(
       `all packages: rule 1: the tarballs come from run ${run.id}; latest only takes tarballs built in the same run`
@@ -159,6 +169,7 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
   }
   const names = new Set();
   const movesBack = new Map();
+  let unchecked = 0;
   for (const tarball of tarballs) {
     const { manifest, version } = tarball;
     const label = manifest ? `${tarball.name}@${version}` : tarball.file;
@@ -201,10 +212,13 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
         fail(`rule 7: ${tag} points at ${current}, which is higher`);
       }
     }
-    const head = tag === "latest" && document?.versions?.[current]?.gitHead;
-    const status = head && head !== run.headSha && ancestry?.get(head);
-    if (status && status !== "ahead" && status !== "identical") {
-      fail(`rule 7: latest ${current} was built from ${head}; this commit is not newer (${status})`);
+    if (tag === "latest") {
+      const { head, untrusted } = latestCommit(document);
+      if (untrusted) unchecked += 1;
+      const status = head && head !== run.headSha && ancestry?.get(head);
+      if (status && status !== "ahead" && status !== "identical") {
+        fail(`rule 7: latest ${current} was built from ${head}; this commit is not newer (${status})`);
+      }
     }
     if (!/^[0-9a-f]{40}$/.test(run.headSha ?? "") || tarball.gitHead !== run.headSha) {
       fail(`rule 9: gitHead ${tarball.gitHead ?? "is missing"}; the run that built it checked out ${run.headSha ?? "an unknown commit"}`);
@@ -214,6 +228,11 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
   const notes = [...movesBack].map(
     ([move, count]) => `dist-tag ${tag} moves back ${move} for ${count} package(s); test tags may move back`
   );
+  if (unchecked) {
+    notes.push(
+      `older-code check (rule 7) not run for ${unchecked} package(s): their latest was not published with Trusted Publishing, so its gitHead may come from any branch`
+    );
+  }
   // Any failure stops the whole release.
   return { errors, plan: errors.length ? [] : dependencyOrder(plan), notes };
 }
@@ -322,12 +341,23 @@ export async function githubApi(path) {
   }
 }
 
+// Rule 7: the commit of the current latest that this commit must not be older
+// than. None without a gitHead. None either when that latest was not published
+// with Trusted Publishing (untrusted): before the switch any branch could
+// publish, and the new workflow only exists in commits after the switch.
+export function latestCommit(document) {
+  const published = document?.versions?.[document?.["dist-tags"]?.latest];
+  if (!published?.gitHead) return {};
+  if (published._npmUser?.trustedPublisher?.id !== "github") return { untrusted: true };
+  return { head: published.gitHead };
+}
+
 // Rule 7 for latest: how this commit compares with the commit of each current
 // latest version. Only "ahead" and "identical" mean it is not older code.
 export async function latestAncestry(packuments, headSha, repository = config.repository) {
   const heads = new Set();
   for (const document of packuments.values()) {
-    const head = document?.versions?.[document["dist-tags"]?.latest]?.gitHead;
+    const { head } = latestCommit(document);
     if (head && head !== headSha) heads.add(head);
   }
   const ancestry = new Map();
@@ -351,6 +381,8 @@ async function describeRun(sourceRun, env) {
       event: run.event,
       headRepository: run.head_repository?.full_name,
       headSha: run.head_sha,
+      actor: run.actor?.login,
+      triggeringActor: run.triggering_actor?.login,
     };
   }
   const run = {
@@ -360,6 +392,8 @@ async function describeRun(sourceRun, env) {
     event: env.GITHUB_EVENT_NAME,
     ref: env.GITHUB_REF,
     headSha: env.GITHUB_SHA,
+    actor: env.GITHUB_ACTOR,
+    triggeringActor: env.GITHUB_TRIGGERING_ACTOR,
   };
   if (run.event === "workflow_dispatch") run.headRepository = repository;
   return run;

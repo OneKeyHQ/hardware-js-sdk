@@ -136,7 +136,7 @@ jobs:
   # Only a latest release built and published by this run gets a GitHub release.
   create-github-release:
     needs: [build, publish]
-    if: ${{ needs.build.outputs.dist_tag == 'latest' && needs.publish.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.dist_tag == 'latest' && needs.publish.result == 'success' }}
     permissions:
       contents: write
     uses: ./.github/workflows/github-release.yml

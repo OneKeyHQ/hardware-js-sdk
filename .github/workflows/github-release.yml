@@ -203,24 +203,23 @@ jobs:
           # Wait a moment for the tag to be available (if just created)
           sleep 3
 
-          # Build release command
-          RELEASE_CMD="gh release create \"$TAG_NAME\" --title \"Release $TAG_NAME\" --notes-file \"$RUNNER_TEMP/release-notes.md\" --verify-tag"
+          # Build release arguments
+          RELEASE_ARGS=("$TAG_NAME" --title "Release $TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag)
 
           if [ "$IS_PRERELEASE" = "true" ]; then
-            RELEASE_CMD="$RELEASE_CMD --prerelease"
+            RELEASE_ARGS+=(--prerelease)
             echo "📦 Creating prerelease..."
           else
-            RELEASE_CMD="$RELEASE_CMD --latest"
+            RELEASE_ARGS+=(--latest)
             echo "📦 Creating stable release..."
           fi
 
           if [ "$IS_DRAFT" = "true" ]; then
-            RELEASE_CMD="$RELEASE_CMD --draft"
+            RELEASE_ARGS+=(--draft)
             echo "📝 Creating as draft..."
           fi
 
-          # Execute the command
-          eval $RELEASE_CMD
+          gh release create "${RELEASE_ARGS[@]}"
 
           echo "✅ GitHub release created successfully"
           echo "🔗 Release URL: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG_NAME"
