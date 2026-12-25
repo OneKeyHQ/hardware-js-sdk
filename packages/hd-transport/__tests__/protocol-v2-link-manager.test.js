@@ -823,4 +823,23 @@ describe('ProtocolV2LinkManager', () => {
     await expect(third).resolves.toMatchObject({ type: 'Success' });
     expect(sentSeqs).toEqual([1, 2]);
   });
+
+  test('classifies aborted and busy ProtocolV2LinkError as non-fatal', () => {
+    expect(
+      protocolV2.isFatalProtocolV2LinkError(
+        new protocolV2.ProtocolV2LinkError('aborted', 'aborted')
+      )
+    ).toBe(false);
+    expect(
+      protocolV2.isFatalProtocolV2LinkError(new protocolV2.ProtocolV2LinkError('busy', 'busy'))
+    ).toBe(false);
+    expect(
+      protocolV2.isFatalProtocolV2LinkError(
+        new protocolV2.ProtocolV2LinkError('response-timeout', 'timeout')
+      )
+    ).toBe(true);
+    expect(
+      protocolV2.isFatalProtocolV2LinkError(new protocolV2.ProtocolV2LinkError('io', 'io'))
+    ).toBe(true);
+  });
 });

@@ -58,6 +58,8 @@ export type ProtocolV2FileWriteOptions = {
   /** Reacquire and verify the device before restarting an overwriting asset upload. */
   recoverConnection?: () => Promise<ProtocolV2FileWriteOptions['commands']>;
   paceMs?: number;
+  signal?: AbortSignal;
+  dropWhenBusy?: boolean;
   throwIfAborted?: () => void;
   getUiPercentage?: (context: ProtocolV2FileWriteChunkContext) => number | undefined;
   onProgress?: (progress: ProtocolV2FileWriteProgress) => void;
@@ -474,6 +476,8 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
         {
           timeoutMs: resolveCallTimeout(ASSET_FILE_WRITE_RESPONSE_TIMEOUT),
           ...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.dropWhenBusy && attemptRetryCount === 0 ? { dropWhenBusy: true } : {}),
           writeWithResponse: false,
           fileWritePipeline: {
             next: () => {
@@ -547,6 +551,10 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
                   timeoutMs: resolveCallTimeout(
                     canRecoverPipeline ? ASSET_FILE_WRITE_RESPONSE_TIMEOUT : undefined
                   ),
+                  ...(options.signal ? { signal: options.signal } : {}),
+                  ...(options.dropWhenBusy && written === 0 && chunkRetryCount === 0
+                    ? { dropWhenBusy: true }
+                    : {}),
                   onWriteCompleted: ({ elapsedMs }: { elapsedMs: number }) => {
                     currentHostWriteElapsedMs = elapsedMs;
                     responseWaitStartedAt = Date.now();
@@ -555,6 +563,10 @@ export async function writeProtocolV2File(options: ProtocolV2FileWriteOptions) {
               : {
                   ...(options.timeoutMs !== undefined || options.deadlineAt !== undefined
                     ? { timeoutMs: resolveCallTimeout() }
+                    : {}),
+                  ...(options.signal ? { signal: options.signal } : {}),
+                  ...(options.dropWhenBusy && written === 0 && chunkRetryCount === 0
+                    ? { dropWhenBusy: true }
                     : {}),
                   writeWithResponse: options.writeWithResponse,
                   onWriteCompleted: ({ elapsedMs }: { elapsedMs: number }) => {

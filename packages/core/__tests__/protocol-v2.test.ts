@@ -488,6 +488,7 @@ describe('UploadPortfolio', () => {
       expect.any(Object),
       expect.objectContaining({
         timeoutMs: undefined,
+        dropWhenBusy: true,
         onWriteCompleted: expect.any(Function),
       })
     );
@@ -543,6 +544,7 @@ describe('UploadPortfolio', () => {
       },
       expect.objectContaining({
         timeoutMs: undefined,
+        dropWhenBusy: true,
         onWriteCompleted: expect.any(Function),
       })
     );
