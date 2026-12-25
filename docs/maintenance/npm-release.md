@@ -114,9 +114,10 @@ npm pkg set repository.type=git repository.url=git+https://github.com/OneKeyHQ/h
 yarn update-version 1.2.11-hotfix.1 --yes
 ```
 
-提交前照常跑 `yarn agent:check --profile commit`。提交后对这个分支运行 `publish-npm-packages`，
-标签固定是 `hotfix`，要发起人以外的人批准。从切换后的 `onekey` 切出的分支不用这样做；切换前
-切出的旧分支合并一次 `onekey` 就行。
+提交前照常跑 `yarn agent:check --profile commit`；它会跑改动过的包的测试，所以先
+`yarn bootstrap && yarn build`。提交后对这个分支运行 `publish-npm-packages`，标签固定是
+`hotfix`，要发起人以外的人批准。从切换后的 `onekey` 切出的分支不用这样做；切换前切出的旧分支
+合并一次 `onekey` 就行。
 
 ## 新包
 
