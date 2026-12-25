@@ -22,6 +22,9 @@
 测试标签可以往回走：并行的测试线和旧版本的热修复会让标签指向更低的版本，发布脚本放行，并在
 运行摘要里写一行说明。`latest` 不能往回走。
 
+App 的正式版、热更新和 patch 版只用 `latest` 或 `hotfix` 的 SDK，因为测试版不经过审批。这是约定，
+流程不拦截。
+
 公开包是根 `package.json` workspaces 里非 `private` 的包，清单由
 [`config.mjs`](../../scripts/npm-publish/config.mjs) 计算。8 个 `hwk-trezor-*` 镜像包是
 `private`，打进 SDK 包里，不单独发布。示例应用 `hardware-example` 也是 `private`，不再发布。
