@@ -3,6 +3,7 @@
   "productName": "HardwareExample",
   "executableName": "onekey-hardware-example",
   "version": "1.2.12-alpha.10",
+  "private": true,
   "author": "OneKey",
   "description": "OneKey Hardware SDK Electron BLE example",
   "main": "dist/index.js",

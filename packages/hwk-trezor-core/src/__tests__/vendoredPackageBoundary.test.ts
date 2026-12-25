@@ -78,6 +78,10 @@ describe('vendored Trezor package boundary', () => {
     // bundle the required vendored source through tsup aliases instead of
     // publishing these upstream mirrors as standalone packages.
     const eslintIgnore = readFileSync(resolve(repoRoot, '.eslintignore'), 'utf8');
+    const npmPublishConfig = readFileSync(
+      resolve(repoRoot, 'scripts/npm-publish/config.mjs'),
+      'utf8'
+    );
     const rootPackage = readJson<{ scripts?: Record<string, string> }>(
       resolve(repoRoot, 'package.json')
     );
@@ -85,9 +89,7 @@ describe('vendored Trezor package boundary', () => {
     for (const packageName of vendoredPackages) {
       expect(eslintIgnore).toContain(`packages/${packageName}/`);
       expect(rootPackage.scripts?.test).toContain(`--ignore @onekeyfe/${packageName}`);
-      expect(rootPackage.scripts?.['publish-packages']).toContain(
-        `--ignore @onekeyfe/${packageName}`
-      );
+      expect(npmPublishConfig).toContain(`"@onekeyfe/${packageName}"`);
     }
   });
 

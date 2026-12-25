@@ -1,0 +1,31 @@
+name: npm-publish-check
+
+# Daily: compare the workflows, package manifests, GitHub settings and npm
+# history with the publishing rules. PRs run the file checks in lint.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.21.0
+          package-manager-cache: false
+      # check.mjs needs yaml; no package script runs.
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile --ignore-scripts
+      - name: Check publishing rules, GitHub settings and npm
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/npm-publish/check.mjs

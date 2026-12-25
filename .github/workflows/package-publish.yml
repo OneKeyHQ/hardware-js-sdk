@@ -1,5 +1,12 @@
 name: publish-npm-packages
 
+# Builds and packs every public package, then publishes through npm-publish.yml
+# with npm Trusted Publishing. Stable versions (X.Y.Z) publish to latest from the
+# default branch after an approval in environment npm-publish; hotfix versions
+# (X.Y.Z-hotfix[.N]) publish to hotfix from hotfix/* branches; other test
+# versions publish to the prerelease_dist_tag input from any branch. Test
+# releases need no approval. A run on another branch relays its tarballs to the
+# default branch, which publishes them. See docs/maintenance/npm-release.md.
 on:
   workflow_dispatch:
     inputs:
@@ -8,23 +15,39 @@ on:
         required: true
         default: 'next'
         type: string
+      relay_ref:
+        description: 'Branch whose workflow publishes a test release. Leave empty for onekey; set only to test publishing changes before merge.'
+        required: false
+        default: ''
+        type: string
+      source_run_id:
+        description: 'Set by the relay job. Leave empty.'
+        required: false
+        default: ''
+        type: string
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 jobs:
-  get-version:
-    runs-on: ubuntu-latest
+  build:
+    if: ${{ !inputs.source_run_id }}
+    runs-on: ubuntu-24.04
+    name: 'Build and pack from ${{ github.ref_name }}'
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.version-info.outputs.version }}
-      is_prerelease: ${{ steps.version-info.outputs.is_prerelease }}
       dist_tag: ${{ steps.release-check.outputs.dist_tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          fetch-depth: 0
+          persist-credentials: false
+
+      # No caches: release tarballs come from a clean install.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
 
       - name: Get version information
         id: version-info
@@ -39,27 +62,18 @@ jobs:
           echo "📦 Package version: $VERSION"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
-          # Check if this is a prerelease version (contains -)
-          if [[ "$VERSION" =~ - ]]; then
-            echo "is_prerelease=true" >> $GITHUB_OUTPUT
-            echo "📦 Detected prerelease version: $VERSION"
-          else
-            echo "is_prerelease=false" >> $GITHUB_OUTPUT
-            echo "📦 Detected stable version: $VERSION"
-          fi
-
       # Stable versions publish to latest from the default branch, hotfix
       # versions (X.Y.Z-hotfix[.N]) to hotfix from hotfix/* branches, and other
       # prereleases to the prerelease_dist_tag input from any branch.
+      # scripts/npm-publish/publish.mjs checks the same rules again.
       - name: Check release branch and dist-tag
         id: release-check
         env:
           VERSION: ${{ steps.version-info.outputs.version }}
-          IS_PRERELEASE: ${{ steps.version-info.outputs.is_prerelease }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PRERELEASE_DIST_TAG: ${{ inputs.prerelease_dist_tag }}
         run: |
-          if [ "$IS_PRERELEASE" = "false" ]; then
+          if [[ ! "$VERSION" =~ - ]]; then
             if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
               echo "❌ Publish stable versions from the $DEFAULT_BRANCH branch, not $GITHUB_REF"
               exit 1
@@ -73,7 +87,7 @@ jobs:
             echo "ℹ️ Hotfix versions always use the hotfix dist-tag; the prerelease_dist_tag input is ignored"
             DIST_TAG=hotfix
           else
-            # This job skips the workspace install, so fetch semver for the range check
+            # This step runs before the workspace install, so fetch semver for the range check
             npm install --prefix "$RUNNER_TEMP/semver" --no-save --ignore-scripts --no-audit --no-fund semver@7.7.3
             if ! NODE_PATH="$RUNNER_TEMP/semver/node_modules" node -e 'const semver = require("semver"); const tag = process.argv[1]; const valid = /^[a-zA-Z][a-zA-Z0-9._-]*$/.test(tag) && tag.toLowerCase() !== "latest" && tag.toLowerCase() !== "hotfix" && semver.validRange(tag) === null; process.exit(valid ? 0 : 1);' "$PRERELEASE_DIST_TAG"; then
               printf '❌ Invalid prerelease npm dist-tag: %q\n' "$PRERELEASE_DIST_TAG"
@@ -83,71 +97,49 @@ jobs:
           fi
           echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
           echo "✅ v$VERSION will be published with dist-tag $DIST_TAG from $GITHUB_REF"
+          echo "Publishing v$VERSION with the $DIST_TAG tag from $GITHUB_REF" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
-  publish-and-release:
-    needs: get-version
-    runs-on: ubuntu-latest
-    name: 'Publish v${{ needs.get-version.outputs.version }} (${{ needs.get-version.outputs.dist_tag }}) from ${{ github.ref_name }}'
-    environment: npm-publish
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+      - name: Test the publishing scripts
+        run: node --test scripts/npm-publish/*.test.mjs
 
       - name: Install dependencies
         run: |
-          echo "📦 Installing dependencies..."
           yarn install --frozen-lockfile
           yarn bootstrap
+          yarn check-versions
 
-      - name: Build packages
-        run: |
-          echo "🔨 Building packages..."
-          yarn build
+      - name: Build and pack packages
+        run: node scripts/build-npm-tarballs.mjs "$RUNNER_TEMP/npm-tarballs"
 
-      - name: Publish to NPM
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VERSION: ${{ needs.get-version.outputs.version }}
-          DIST_TAG: ${{ needs.get-version.outputs.dist_tag }}
-        run: |
-          echo "📦 Publishing packages to NPM (v$VERSION) with dist-tag: $DIST_TAG"
-          yarn publish-packages -y --no-verify-access --dist-tag "$DIST_TAG"
-          echo "✅ Packages published successfully"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs/*.tgz
+          if-no-files-found: error
 
-      - name: Publication Summary
-        env:
-          VERSION: ${{ needs.get-version.outputs.version }}
-          IS_PRERELEASE: ${{ needs.get-version.outputs.is_prerelease }}
-          DIST_TAG: ${{ needs.get-version.outputs.dist_tag }}
-        run: |
-          echo "✅ NPM publication completed successfully"
-          echo "📦 Published version: $VERSION"
+  publish:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.source_run_id)) }}
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    uses: ./.github/workflows/npm-publish.yml
+    with:
+      dist_tag: ${{ needs.build.outputs.dist_tag || inputs.prerelease_dist_tag }}
+      source_run_id: ${{ inputs.source_run_id || '' }}
+      relay_ref: ${{ inputs.relay_ref || '' }}
+      approval_environment: npm-publish
+      dist_tag_input: prerelease_dist_tag
 
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            echo "📦 Prerelease version published with dist-tag: $DIST_TAG"
-            echo "⏭️ Skipping GitHub release creation for prerelease"
-          else
-            echo "🚀 Stable version published to NPM"
-            echo "🎯 Will automatically create GitHub release..."
-          fi
-
-    outputs:
-      version: ${{ needs.get-version.outputs.version }}
-      is_prerelease: ${{ needs.get-version.outputs.is_prerelease }}
-
+  # Only a latest release built and published by this run gets a GitHub release.
   create-github-release:
-    needs: publish-and-release
-    if: needs.publish-and-release.outputs.is_prerelease == 'false'
+    needs: [build, publish]
+    if: ${{ needs.build.outputs.dist_tag == 'latest' && needs.publish.result == 'success' }}
+    permissions:
+      contents: write
     uses: ./.github/workflows/github-release.yml
     with:
-      version: ${{ needs.publish-and-release.outputs.version }}
+      version: ${{ needs.build.outputs.version }}
       is_prerelease: false
-    secrets: inherit

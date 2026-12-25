@@ -1,0 +1,148 @@
+name: npm-publish
+
+# Publish half of every npm release workflow. npm Trusted Publishing names the
+# calling workflow file and environment npm, which only the default branch may use.
+# A run on another branch relays: it starts the same workflow on the default
+# branch with this run's ID, waits for it and reports the result here.
+# Callers upload their tarballs as the artifact npm-tarballs.
+on:
+  workflow_call:
+    inputs:
+      dist_tag:
+        required: true
+        type: string
+      source_run_id:
+        description: Run that built the tarballs; empty for this run
+        required: false
+        default: ""
+        type: string
+      relay_ref:
+        description: Branch whose workflow publishes relayed tarballs; empty for the default branch
+        required: false
+        default: ""
+        type: string
+      approval_environment:
+        description: Environment that must approve latest; empty for no approval
+        required: false
+        default: ""
+        type: string
+      dist_tag_input:
+        description: Input of the calling workflow that takes the dist-tag of a relayed run
+        required: false
+        default: npm_dist_tag
+        type: string
+
+permissions: {}
+
+jobs:
+  relay:
+    if: ${{ !inputs.source_run_id && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: write
+    steps:
+      - name: Publish from the default branch and wait for it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          RELAY_REF: ${{ inputs.relay_ref || github.event.repository.default_branch }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+          DIST_TAG_INPUT: ${{ inputs.dist_tag_input }}
+          RUN_ID: ${{ github.run_id }}
+        # Re-running this job is safe: publish jobs of the whole repository run
+        # one at a time and versions already on npm with this content are skipped.
+        run: |
+          workflow=${WORKFLOW_REF%%@*}
+          workflow=${workflow##*/}
+          echo "### npm $DIST_TAG from $RELAY_REF" >> "$GITHUB_STEP_SUMMARY"
+          if ! response=$(gh api -X POST "repos/$REPOSITORY/actions/workflows/$workflow/dispatches" \
+            -f ref="$RELAY_REF" -F return_run_details=true \
+            -f "inputs[$DIST_TAG_INPUT]=$DIST_TAG" -f "inputs[source_run_id]=$RUN_ID" \
+            --jq '"\(.workflow_run_id // "")|\(.html_url // "")"'); then
+            response=
+          fi
+          IFS='|' read -r run_id run_url <<< "$response"
+          if [ -z "$run_id" ]; then
+            runs="$GITHUB_SERVER_URL/$REPOSITORY/actions/workflows/$workflow"
+            echo "Could not confirm whether $workflow started on $RELAY_REF. Check [its runs]($runs) first." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Could not confirm whether $workflow started on $RELAY_REF; check $runs"
+            exit 1
+          fi
+          echo "[$workflow on $RELAY_REF]($run_url) publishes the tarballs of this run." >> "$GITHUB_STEP_SUMMARY"
+          echo "Publishing from $RELAY_REF: $run_url"
+          status=
+          failures=0
+          until [ "$status" = completed ]; do
+            sleep 20
+            if result=$(gh api "repos/$REPOSITORY/actions/runs/$run_id" --jq '"\(.status) \(.conclusion)"'); then
+              read -r status conclusion <<< "$result"
+              failures=0
+            elif [ $((failures += 1)) -ge 5 ]; then
+              echo "Status unknown: GitHub could not be read; check the link above." >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Could not read $run_url"
+              exit 1
+            fi
+          done
+          if [ "$conclusion" != success ]; then
+            echo "The run ended with $conclusion. Some packages may already be on npm; see [its summary]($run_url)." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Publishing from $RELAY_REF ended with $conclusion: $run_url"
+            exit 1
+          fi
+          echo "Published." >> "$GITHUB_STEP_SUMMARY"
+
+  approve:
+    if: ${{ inputs.approval_environment && inputs.dist_tag == 'latest' && (inputs.source_run_id || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.approval_environment }}
+    permissions: {}
+    steps:
+      - name: Record the approval
+        run: echo "Approved for npm latest" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: approve
+    # Publish after an approval, or when this release needs none.
+    if: >-
+      !cancelled() &&
+      (inputs.source_run_id || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) &&
+      (needs.approve.result == 'success' ||
+       (needs.approve.result == 'skipped' && !(inputs.approval_environment && inputs.dist_tag == 'latest')))
+    runs-on: ubuntu-24.04
+    environment: npm
+    timeout-minutes: 60
+    # One publish job at a time across the repository; later ones wait in order.
+    concurrency:
+      group: npm-publish
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      # Only the publish script of this run's commit runs here: no installs,
+      # builds or package scripts.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/npm-publish
+      # Node 24 ships npm 11.19, which supports Trusted Publishing. No
+      # registry-url: setup-node would add an npm token placeholder.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.21.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs
+          run-id: ${{ inputs.source_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Check, publish and verify the tarballs
+        env:
+          DIST_TAG: ${{ inputs.dist_tag }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/npm-publish/publish.mjs "$RUNNER_TEMP/npm-tarballs" --tag "$DIST_TAG" --source-run "$SOURCE_RUN_ID"

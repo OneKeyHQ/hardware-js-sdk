@@ -1,0 +1,273 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { gzipSync } from "node:zlib";
+
+import config from "./config.mjs";
+import {
+  checkRelease,
+  checkTrustedPublishing,
+  locateNpm,
+  manifestProblems,
+  readTarballs,
+} from "./publish.mjs";
+
+const npm = locateNpm();
+const repository = { type: "git", url: "git+https://github.com/OneKeyHQ/hardware-js-sdk.git" };
+const name = "@onekeyfe/hd-core";
+const directories = [];
+after(() => directories.forEach((directory) => rmSync(directory, { recursive: true, force: true })));
+
+function tarHeader(path, size) {
+  const header = Buffer.alloc(512);
+  header.write(path, 0);
+  header.write("0000644\0", 100);
+  header.write(`${size.toString(8).padStart(11, "0")}\0`, 124);
+  header.write("00000000000\0", 136);
+  header.write("0", 156);
+  header.write("ustar\0", 257);
+  header.write("00", 263);
+  header.fill(0x20, 148, 156);
+  const sum = header.reduce((total, byte) => total + byte, 0);
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+  return header;
+}
+
+// Entries are [path, content]; null writes one empty 512-byte block.
+function tarball(entries) {
+  const blocks = [];
+  for (const entry of entries) {
+    if (entry === null) {
+      blocks.push(Buffer.alloc(512));
+      continue;
+    }
+    const body = Buffer.from(entry[1]);
+    blocks.push(tarHeader(entry[0], body.length), body, Buffer.alloc((512 - (body.length % 512)) % 512));
+  }
+  return gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
+}
+
+const thisSha = "a".repeat(40);
+const devSha = "b".repeat(40);
+const thisRun = {
+  id: "200",
+  otherRun: false,
+  repository: "OneKeyHQ/hardware-js-sdk",
+  event: "workflow_dispatch",
+  headRepository: "OneKeyHQ/hardware-js-sdk",
+  headSha: thisSha,
+};
+const devRun = { ...thisRun, id: "100", otherRun: true, headSha: devSha };
+// The version and tag rules under test are this repository's, from config.mjs.
+const settings = config;
+const json = (manifest) => JSON.stringify({ name, repository, gitHead: thisSha, ...manifest });
+
+async function check({
+  manifest = { version: "1.2.12" },
+  entries = [["package/package.json", json(manifest)]],
+  tag = "latest",
+  run = thisRun,
+  // The current latest was built from devSha, an ancestor of thisSha.
+  packument = { "dist-tags": { latest: "1.2.11", next: "1.2.12-alpha.10" }, versions: { "1.2.11": { gitHead: devSha } } },
+  ancestry = new Map([[devSha, "ahead"]]),
+} = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
+  directories.push(directory);
+  writeFileSync(join(directory, "package.tgz"), tarball(entries));
+  const tarballs = await readTarballs(directory, npm);
+  return checkRelease({
+    tarballs,
+    tag,
+    workflow: "package-publish.yml",
+    run,
+    packuments: new Map([[name, packument]]),
+    ancestry,
+    semver: npm.semver,
+    settings,
+  });
+}
+
+test("publishes a release built in this run and test releases relayed from development runs", async () => {
+  const latest = await check();
+  assert.deepEqual(latest.errors, []);
+  assert.deepEqual(latest.plan.map(({ action }) => action), ["publish"]);
+  const alpha = await check({
+    manifest: { version: "1.2.12-alpha.11", gitHead: devSha },
+    tag: "ok68220",
+    run: devRun,
+  });
+  assert.deepEqual(alpha.errors, []);
+  assert.deepEqual(alpha.plan.map(({ action }) => action), ["publish"]);
+  assert.deepEqual(alpha.notes, []);
+  // A hotfix of an older release line moves the hotfix tag back, with a note.
+  const hotfix = await check({
+    manifest: { version: "1.2.11-hotfix.1", gitHead: devSha },
+    tag: "hotfix",
+    run: devRun,
+    packument: { "dist-tags": { latest: "1.2.12", hotfix: "1.2.12-hotfix.2" }, versions: {} },
+  });
+  assert.deepEqual(hotfix.errors, []);
+  assert.deepEqual(hotfix.plan.map(({ action }) => action), ["publish"]);
+  assert.deepEqual(hotfix.notes, [
+    "dist-tag hotfix moves back from 1.2.12-hotfix.2 to 1.2.11-hotfix.1 for 1 package(s); test tags may move back",
+  ]);
+});
+
+test("rejects every release that breaks the publishing rules", async () => {
+  const alpha = { version: "1.2.12-alpha.11", gitHead: devSha };
+  const relayed = (tag, version) => ({ tag, run: devRun, manifest: { version, gitHead: devSha } });
+  const cases = [
+    ["1: latest from another run", { run: devRun }, /rule 1: .*latest only takes tarballs built in the same run/],
+    ["2: alpha on latest", { manifest: { version: "1.2.12-alpha.11" } }, /rule 2: latest needs a release version/],
+    ["2: release on next", { tag: "next" }, /rule 2: next needs a test version/],
+    ["2: numeric prerelease on next", relayed("next", "1.2.12-1"), /rule 2: next needs a test version matching/],
+    // npm itself refuses versions that are not SemVer, and reads 1.2.12-alpha.01 as 1.2.12-alpha.1.
+    ["2: invalid SemVer", relayed("next", "1.2.12-alpha_1"), /package.tgz: npm cannot read it: Invalid version: "1.2.12-alpha_1"/],
+    ["2: hotfix tag on an alpha", relayed("hotfix", "1.2.12-alpha.11"), /rule 2: dist-tag hotfix is reserved for hotfix versions/],
+    ["2: hotfix on another tag", relayed("next", "1.2.11-hotfix.1"), /rule 2: hotfix versions take the dist-tag hotfix, not next/],
+    ["2: tag Latest", relayed("Latest", "1.2.12-alpha.11"), /rule 2: dist-tag Latest is reserved for release versions/],
+    ["2: tag is a version range", relayed("v1.2", "1.2.12-alpha.11"), /rule 2: dist-tag v1.2 must start with a letter.*not be a version range/],
+    [
+      "3: push to another branch",
+      { run: { ...thisRun, event: "push", ref: "refs/heads/feature", headRepository: undefined } },
+      /rule 3: run 200 was not started manually/,
+    ],
+    [
+      "3: relayed run from a push",
+      { tag: "next", manifest: alpha, run: { ...devRun, event: "push", ref: "refs/heads/onekey" } },
+      /rule 3: run 100 was not started manually/,
+    ],
+    // npm lets a top-level tag override --tag, so an alpha would take latest.
+    ["4: top-level tag", { tag: "next", run: devRun, manifest: { ...alpha, tag: "latest" } }, /rule 4: package.json sets tag/],
+    // npm reads publishConfig as npm config: a proxy would see the OIDC exchange.
+    [
+      "4: publishConfig proxy",
+      { manifest: { version: "1.2.12", publishConfig: { access: "public", "https-proxy": "http://127.0.0.1:9", "strict-ssl": false } } },
+      /rule 4: publishConfig.https-proxy is not allowed[\s\S]*rule 4: publishConfig.strict-ssl is not allowed/,
+    ],
+    // npm reads past an empty tar block; the second package.json is the one it publishes.
+    [
+      "4: package.json after an empty tar block",
+      {
+        entries: [
+          ["package/package.json", json({ version: "1.2.12" })],
+          null,
+          ["package/package.json", json({ version: "1.2.13", publishConfig: { "strict-ssl": false } })],
+        ],
+      },
+      /@1\.2\.13: rule 4: publishConfig.strict-ssl is not allowed/,
+    ],
+    ["4: private", { manifest: { version: "1.2.12", private: true } }, /rule 4: package.json sets private/],
+    ["4: publishConfig.tag", { manifest: { version: "1.2.12", publishConfig: { tag: "latest" } } }, /rule 4: publishConfig.tag is not allowed/],
+    [
+      "4: other registry",
+      { manifest: { version: "1.2.12", publishConfig: { "@onekeyfe:registry": "https://npm.example.com/" } } },
+      /rule 4: publishConfig.@onekeyfe:registry is not allowed/,
+    ],
+    [
+      "5: another repository",
+      { manifest: { version: "1.2.12", repository: { url: "git+https://github.com/someone/hardware-js-sdk.git" } } },
+      /rule 5: repository.url must be/,
+    ],
+    // hardware-example was published without a scope until it became private.
+    ["5: name outside the scope", { manifest: { version: "1.2.12", name: "hardware-example" } }, /hardware-example@1.2.12: rule 5: the name must match/],
+    [
+      "6: same version, different content",
+      { packument: { "dist-tags": { latest: "1.2.11" }, versions: { "1.2.12": { dist: { integrity: "sha512-other" } } } } },
+      /rule 6: this version is already on npm with different content/,
+    ],
+    ["7: lower than latest", { packument: { "dist-tags": { latest: "1.2.13" }, versions: {} } }, /rule 7: latest points at 1.2.13/],
+    // A version that npm already has is skipped, so it cannot move the tag back.
+    [
+      "7: test tag moves back to a published version",
+      { ...relayed("next", "1.2.12-alpha.9"), packument: { "dist-tags": { next: "1.2.12-alpha.10" }, versions: { "1.2.12-alpha.9": {} } } },
+      /rule 7: next points at 1.2.12-alpha.10/,
+    ],
+    ["7: latest replaced by older code", { ancestry: new Map([[devSha, "behind"]]) }, /rule 7: latest 1.2.11 was built from b{40}; this commit is not newer \(behind\)/],
+    ["9: gitHead of another commit", { manifest: { version: "1.2.12", gitHead: devSha } }, /rule 9: gitHead b{40}; the run that built it checked out a{40}/],
+  ];
+  for (const [rule, input, expected] of cases) {
+    const { errors, plan } = await check(input);
+    assert.match(errors.join("\n"), expected, rule);
+    assert.equal(plan.length, 0, rule);
+  }
+  // npm cannot read a tarball with this name, but check.mjs reads package.json
+  // and trust.mjs puts the name into npm commands.
+  const shellName = { name: "@onekeyfe/x$(touch pwned)", repository };
+  assert.match(manifestProblems(shellName, settings).join("\n"), /rule 5: the name must match/);
+});
+
+test("publishes dependencies of the same release first and keeps every package of a cycle", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
+  directories.push(directory);
+  const packages = [
+    ["a-hd-core", { dependencies: { "@onekeyfe/z-hd-transport": "1.2.12", axios: "1.13.2" } }],
+    ["b-independent", {}],
+    ["c-cycle", { peerDependencies: { "@onekeyfe/d-cycle": "1.2.12" } }],
+    ["d-cycle", { optionalDependencies: { "@onekeyfe/c-cycle": "1.2.12" } }],
+    ["z-hd-transport", {}],
+  ];
+  for (const [file, fields] of packages) {
+    const manifest = json({ name: `@onekeyfe/${file}`, version: "1.2.12", ...fields });
+    writeFileSync(join(directory, `${file}.tgz`), tarball([["package/package.json", manifest]]));
+  }
+  const { errors, plan } = checkRelease({
+    tarballs: await readTarballs(directory, npm),
+    tag: "latest",
+    workflow: "package-publish.yml",
+    run: thisRun,
+    packuments: new Map(),
+    ancestry: new Map(),
+    semver: npm.semver,
+    settings,
+  });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(plan.map(({ name }) => name.slice("@onekeyfe/".length)), [
+    "z-hd-transport",
+    "a-hd-core",
+    "b-independent",
+    "d-cycle",
+    "c-cycle",
+  ]);
+});
+
+test("rule 6: an identical published version is skipped so a failed run can be re-run", async () => {
+  const first = await check();
+  const { integrity } = first.plan[0];
+  const { errors, plan } = await check({
+    packument: { "dist-tags": { latest: "1.2.12" }, versions: { "1.2.12": { dist: { integrity } } } },
+  });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(plan.map(({ action }) => action), ["skip"]);
+});
+
+test("rule 8: a package without Trusted Publishing is refused before anything is published", async () => {
+  const requests = [];
+  const env = {
+    ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.example/?api-version=2.0",
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: "request-token",
+  };
+  const request = async (url, options = {}) => {
+    requests.push(`${options.method ?? "GET"} ${url}`);
+    if (String(url).startsWith("https://token.actions.example/")) {
+      return Response.json({ value: "id-token" });
+    }
+    return String(url).endsWith("/@onekeyfe%2fready")
+      ? Response.json({ token: "npm-publish-token" }, { status: 201 })
+      : Response.json({ message: "No trusted publisher configured" }, { status: 404 });
+  };
+  const { errors } = await checkTrustedPublishing(["@onekeyfe/ready", "@onekeyfe/new"], { env, request });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /^@onekeyfe\/new: rule 8: npm refused Trusted Publishing \(HTTP 404: No trusted publisher configured\)/);
+  assert.doesNotMatch(errors[0], /npm-publish-token|id-token/);
+  assert.deepEqual(requests.slice(1), [
+    "POST https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@onekeyfe%2fready",
+    "POST https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@onekeyfe%2fnew",
+  ]);
+
+  // Only a dry run may go without a GitHub OIDC token.
+  assert.match((await checkTrustedPublishing(["@onekeyfe/ready"], { env: {} })).errors[0], /rule 8: no GitHub OIDC token/);
+  assert.deepEqual((await checkTrustedPublishing(["@onekeyfe/ready"], { env: {}, dryRun: true })).errors, []);
+});

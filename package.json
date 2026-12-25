@@ -34,7 +34,6 @@
     "test": "lerna run test --ignore @onekeyfe/hwk-trezor-protobuf --ignore @onekeyfe/hwk-trezor-protocol --ignore @onekeyfe/hwk-trezor-schema-utils --ignore @onekeyfe/hwk-trezor-transport --ignore @onekeyfe/hwk-trezor-transport-common --ignore @onekeyfe/hwk-trezor-transport-web --ignore @onekeyfe/hwk-trezor-type-utils --ignore @onekeyfe/hwk-trezor-utils",
     "setup": "yarn && yarn bootstrap && yarn build",
     "check-versions": "node scripts/check-versions.js",
-    "publish-packages": "yarn check-versions && lerna publish from-package --ignore @onekeyfe/hwk-trezor-protobuf --ignore @onekeyfe/hwk-trezor-protocol --ignore @onekeyfe/hwk-trezor-schema-utils --ignore @onekeyfe/hwk-trezor-transport --ignore @onekeyfe/hwk-trezor-transport-common --ignore @onekeyfe/hwk-trezor-transport-web --ignore @onekeyfe/hwk-trezor-type-utils --ignore @onekeyfe/hwk-trezor-utils",
     "update-protobuf": "lerna run update:protobuf --scope=@onekeyfe/hd-transport",
     "update-version": "lerna version --no-git-tag-version --force-publish='*'",
     "example": "cd ./packages/connect-examples/expo-example && yarn start",
@@ -113,7 +112,8 @@
     "rollup-plugin-dts": "^4.2.1",
     "shelljs": "0.8.5",
     "tsconfig-paths": "^4.0.0",
-    "typescript": "5.1.6"
+    "typescript": "5.1.6",
+    "yaml": "^2.3.4"
   },
   "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e",
   "version": "0.0.0"

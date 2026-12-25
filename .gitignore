@@ -25,6 +25,8 @@ logs
 !.env.dev
 
 .cache/
+# /verify evidence (.skillshare/skills/verify)
+.tmp/
 .eslintcache
 *.tsbuildinfo
 
