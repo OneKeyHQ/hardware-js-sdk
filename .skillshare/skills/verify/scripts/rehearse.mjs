@@ -5,7 +5,10 @@
 // temporary directory and the evidence directory.
 //
 //   node .skillshare/skills/verify/scripts/rehearse.mjs [--evidence <dir>]
+//   node .skillshare/skills/verify/scripts/rehearse.mjs --versions <state.json>
 //
+// --versions only prints the versions the dry runs would use for a state of
+// @onekeyfe/hd-core given as {"current", "tags", "published"}, and builds nothing.
 // The build uses the node on PATH; CI builds with Node 22. Prints a
 // PASS / FAIL / NOT RUN table and exits 1 unless everything passed.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -31,7 +34,12 @@ const { default: config } = await import(join(repo, "scripts/npm-publish/config.
 const { githubApi, locateNpm, readPackument } = await import(join(repo, "scripts/npm-publish/publish.mjs"));
 
 const started = Date.now();
-const { values } = parseArgs({ options: { evidence: { type: "string" } } });
+const { values } = parseArgs({ options: { evidence: { type: "string" }, versions: { type: "string" } } });
+if (values.versions) {
+  const { current, tags, published } = JSON.parse(readFileSync(values.versions, "utf8"));
+  console.log(JSON.stringify(rehearsalVersions(current, tags, published, locateNpm().semver)));
+  process.exit(0);
+}
 const stamp = new Date().toISOString().replace(/\D/g, "").slice(0, 14);
 const evidence = resolve(values.evidence ?? join(repo, ".tmp/verify", stamp));
 mkdirSync(evidence, { recursive: true });
@@ -121,8 +129,32 @@ async function download(name, wanted, into) {
   return { version, gitHead: meta.gitHead, file };
 }
 
+// Versions for the dry runs that npm does not have, from the version in
+// packages/core and the dist-tags and versions of @onekeyfe/hd-core, so the
+// rehearsal passes in a release PR and after a release too. stable is this
+// version when it is a release above latest, otherwise the first unpublished
+// patch above latest. older is below any next, so next moves back; undefined
+// without a next.
+function rehearsalVersions(current, tags, published, semver) {
+  const next = (prefix) =>
+    `${prefix}${Math.max(0, ...published.filter((v) => v.startsWith(prefix)).map((v) => Number(v.slice(prefix.length)) || 0)) + 1}`;
+  let stable = semver.coerce(current).version;
+  if (published.includes(stable) || (tags.latest && semver.lte(stable, tags.latest))) {
+    if (tags.latest && semver.gt(tags.latest, stable)) stable = tags.latest;
+    do stable = semver.inc(stable, "patch");
+    while (published.includes(stable));
+  }
+  const older = next("0.0.1-rehearsal.");
+  return {
+    stable,
+    alpha: next(`${semver.coerce(current).version}-alpha.`),
+    hotfix: next(`${tags.latest}-hotfix.`),
+    older: tags.next && semver.gt(tags.next, older) ? older : undefined,
+  };
+}
+
 // The package-publish build job, then the same packages versioned as a release
-// with the repository's version command.
+// with the repository's version command and built again.
 function build(stable) {
   const script = [
     "set -euo pipefail",
@@ -133,9 +165,11 @@ function build(stable) {
     "node --test 'scripts/npm-publish/*.test.mjs'",
     'node scripts/build-npm-tarballs.mjs "$OUT/current"',
     "git checkout -q -- .",
-    'yarn update-version "$STABLE" --yes',
+    // A release PR already has the release version.
+    'if [ "$(node -p "require(\'./packages/core/package.json\').version")" != "$STABLE" ]; then yarn update-version "$STABLE" --yes; fi',
     "yarn check-versions",
-    'node scripts/build-npm-tarballs.mjs "$OUT/latest" --pack-only',
+    // A full build: hd-web-sdk embeds the version in its bundle.
+    'node scripts/build-npm-tarballs.mjs "$OUT/latest"',
     "git checkout -q -- .",
   ].join("\n");
   return run("build", "bash", ["-c", script], {
@@ -260,7 +294,7 @@ async function developmentRun() {
   return runs?.workflow_runs?.find(({ head_branch: branch }) => branch !== config.defaultBranch);
 }
 
-async function dryRuns(semver) {
+async function dryRuns(tags, { stable, alpha, hotfix, older }) {
   const script = join(repo, "scripts/npm-publish/publish.mjs");
   const base = {
     ...env, GITHUB_REPOSITORY: config.repository, GITHUB_RUN_ID: "1", GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -274,21 +308,11 @@ async function dryRuns(semver) {
   writeFileSync(empty, "");
   const real = { ...base, HOME: dirname(empty), NPM_CONFIG_USERCONFIG: empty, NPM_CONFIG_GLOBALCONFIG: empty,
     GITHUB_WORKFLOW_REF: `${config.repository}/.github/workflows/${WORKFLOW}@refs/heads/${config.defaultBranch}` };
-  // Versions that npm does not have yet, from the versions of @onekeyfe/hd-core.
-  const core = await readPackument("@onekeyfe/hd-core");
-  const tags = core?.["dist-tags"] ?? {};
-  const published = Object.keys(core?.versions ?? {});
-  const next = (prefix) => `${prefix}${Math.max(0, ...published.filter((v) => v.startsWith(prefix)).map((v) => Number(v.slice(prefix.length)) || 0)) + 1}`;
-  const current = JSON.parse(readFileSync(join(repo, "packages/core/package.json"), "utf8")).version;
-  const alpha = next(`${semver.coerce(current).version}-alpha.`);
-  const hotfix = next(`${tags.latest}-hotfix.`);
-  // Lower than the current next: an older test line moves next back.
-  const older = next(`${tags.latest}-rehearsal.`);
   retag("current", "alpha-here", { version: alpha, gitHead: head });
 
   const cases = [
-    ["latest", "latest", ["--tag", "latest", ...dryRun], base],
-    ["refused-alpha-on-latest", "current", ["--tag", "latest", ...dryRun], base, /rule 2: latest needs a release version/],
+    [`latest ${stable}`, "latest", ["--tag", "latest", ...dryRun], base],
+    ["refused-alpha-on-latest", "sets/alpha-here", ["--tag", "latest", ...dryRun], base, /rule 2: latest needs a release version/],
     ["real-publish-without-oidc", "sets/alpha-here", ["--tag", "next"], real, /rule 8: no GitHub OIDC token/],
   ];
   const source = await developmentRun().catch((error) => error);
@@ -297,7 +321,7 @@ async function dryRuns(semver) {
     const headSha = source.head_sha;
     retag("current", "alpha", { version: alpha, gitHead: headSha });
     retag("current", "hotfix", { version: hotfix, gitHead: headSha });
-    retag("current", "older", { version: older, gitHead: headSha });
+    if (older) retag("current", "older", { version: older, gitHead: headSha });
     const label = `${source.head_branch} run ${source.id}`;
     cases.push(
       [`relayed next ${alpha} from ${label}`, "sets/alpha", ["--tag", "next", ...relayed, ...dryRun], base],
@@ -305,8 +329,12 @@ async function dryRuns(semver) {
       ["refused-hotfix-tag-on-alpha", "sets/alpha", ["--tag", "hotfix", ...relayed, ...dryRun], base, /rule 2: dist-tag hotfix is reserved for hotfix versions/],
       [`relayed hotfix ${hotfix}`, "sets/hotfix", ["--tag", "hotfix", ...relayed, ...dryRun], base],
       ["refused-hotfix-on-next", "sets/hotfix", ["--tag", "next", ...relayed, ...dryRun], base, /rule 2: hotfix versions take the dist-tag hotfix, not next/],
-      [`relayed next moves back from ${tags.next} to ${older}`, "sets/older", ["--tag", "next", ...relayed, ...dryRun], base, null, /Note: dist-tag next moves back/],
     );
+    if (older) {
+      cases.push([`relayed next moves back from ${tags.next} to ${older}`, "sets/older", ["--tag", "next", ...relayed, ...dryRun], base, null, /Note: dist-tag next moves back/]);
+    } else {
+      record("dry run relayed next moves back", "NOT RUN", "", "npm has no next tag above 0.0.1");
+    }
   } else {
     record("relayed dry runs", "NOT RUN", "", `no development run read from GitHub${source ? `: ${source.message}` : ""}`);
   }
@@ -340,10 +368,13 @@ try {
     throw error;
   }
   const version = JSON.parse(readFileSync(join(repo, "packages/core/package.json"), "utf8")).version;
-  const stable = npm.semver.coerce(version).version;
+  const core = await readPackument("@onekeyfe/hd-core");
+  const tags = core?.["dist-tags"] ?? {};
+  const versions = rehearsalVersions(version, tags, Object.keys(core?.versions ?? {}), npm.semver);
+  const { stable } = versions;
   const publishedPromise = Promise.all(packages.map(({ name }) => download(name, version, dir("published")).catch((error) => error)));
   const [built, published] = await Promise.all([build(stable), publishedPromise]);
-  const buildStep = `build: install, tests, build and pack ${version}; update-version ${stable} and pack`;
+  const buildStep = `build: install, tests, build and pack ${version}; update-version ${stable}, build and pack`;
   if (built.code !== 0) {
     record(buildStep, "FAIL", "build.txt");
     throw new Error("build failed");
@@ -352,9 +383,9 @@ try {
   const byName = new Map(published.map((item, index) => [packages[index].name, item]));
   record(`compare ${packages.length} public packages with npm ${version} (or latest)`, compare(packages, byName) ? "PASS" : "FAIL", "compare.txt");
   const stableBuilt = builtPackages("latest");
-  const versions = new Set([...stableBuilt.values()].map((root) => JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version));
-  record(`update-version ${stable} versions every public package`, stableBuilt.size === packages.length && versions.size === 1 && versions.has(stable) ? "PASS" : "FAIL", "build.txt", `${stableBuilt.size} tarballs at ${[...versions].join(", ")}`);
-  await dryRuns(npm.semver);
+  const builtVersions = new Set([...stableBuilt.values()].map((root) => JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version));
+  record(`update-version ${stable} versions every public package`, stableBuilt.size === packages.length && builtVersions.size === 1 && builtVersions.has(stable) ? "PASS" : "FAIL", "build.txt", `${stableBuilt.size} tarballs at ${[...builtVersions].join(", ")}`);
+  await dryRuns(tags, versions);
 } catch (error) {
   console.error(error.message);
 } finally {

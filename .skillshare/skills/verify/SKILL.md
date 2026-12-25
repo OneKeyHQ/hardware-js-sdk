@@ -62,7 +62,9 @@ One command, about 10 minutes. In a temporary worktree of `HEAD` it:
 - replays the `package-publish` build job with the node and npm on `PATH`: install, `yarn
   bootstrap`, `yarn check-versions`, the publishing unit tests and
   `scripts/build-npm-tarballs.mjs`, which CI runs too; then sets a release version with `yarn
-  update-version` and packs again;
+  update-version`, builds and packs again. The release version is the one in `packages/core`
+  when npm does not have it and it is above `latest`, otherwise the first unpublished patch above
+  `latest`, so a release PR and the time after a release pass too;
 - compares each public package with the same version on npm, or `latest` when npm has no such
   version. `package.json` from npm first takes this build's version, `gitHead` and workspace
   dependency versions, and source maps are compared without the checkout path. `SAME`: every
@@ -72,8 +74,9 @@ One command, about 10 minutes. In a temporary worktree of `HEAD` it:
   differing files for you to explain from `git diff <gitHead> HEAD`. Files that differ although
   none of these changed, a missing or extra package or a failed download fail;
 - dry-runs `publish.mjs` with npm 11.19.0 (the npm of the publish job): `latest` built by this
-  run; `next`, `hotfix` and an older test line that moves `next` back, all relayed from a recent
-  development-branch run read from GitHub; one refusal for each of these; and a real publish
+  run; `next`, `hotfix` and `0.0.1-rehearsal.N`, which moves `next` back (NOT RUN when npm has
+  no `next`), all relayed from a recent development-branch run read from GitHub; one refusal
+  for each of these; and a real publish
   without a GitHub OIDC token, which rule 8 must refuse before anything is published. Without
   `GITHUB_TOKEN` the dry runs skip the older-code check of rule 7, and a dry run never reads
   approvals (rule 10), so `latest` and `hotfix` say the approval was not checked;
@@ -114,11 +117,15 @@ empty directory with `npm install --ignore-scripts`. Never merge the throwaway b
 afterwards. Record the run URLs and the `npm view` output.
 
 Then the approval path (rule 10), once: follow "旧版本线的热修复" in
-`docs/maintenance/npm-release.md` from `v1.2.11` and publish `1.2.11-hotfix.0` without code
-changes. The run on `onekey` must stop at `preflight` and `approve`, with the review summary.
-Approved only by the developer who started the branch run, `publish` must refuse it under rule
-10 and publish nothing. Re-run the failed jobs of the branch run and have someone else approve:
-it must publish. Record both run URLs.
+`docs/maintenance/npm-release.md` from `v1.2.11` on a `hotfix/*` branch and publish
+`1.2.11-hotfix.0` without code changes. Until the branch under test merges, take the files from
+it instead of `origin/onekey` (`git checkout <branch under test> -- ...`), and trigger with
+`-f relay_ref=<branch under test>` as above; the relayed run on the branch under test is the one
+that stops at `preflight` and `approve`, with the review summary. After the merge, use
+`origin/onekey` and no `relay_ref`; the run on `onekey` stops there. Approved only by the
+developer who started the `hotfix/*` run, `publish` must refuse it under rule 10 and publish
+nothing. Re-run the failed jobs of the `hotfix/*` run and have someone else approve: it must
+publish. Record both run URLs.
 
 ## 4. Simulate a stolen account (pushes a branch; ask first)
 

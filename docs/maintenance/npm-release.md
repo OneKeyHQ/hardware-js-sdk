@@ -64,9 +64,11 @@
    和 `registry: https://registry.npmjs.org/` 以外的内容；
 5. `repository.url` 不是本仓库，或包名不在 `@onekeyfe/` 下；
 6. npm 上已有同版本但内容不同（内容相同则跳过，失败后可以重跑）；
-7. `latest` 会往回走，或现在的 `latest` 的 `gitHead` 比这次的 commit 新；测试标签往回走时只
-   放行 npm 上还没有的版本。现在的 `latest` 不是 Trusted Publishing 发的就不比较 commit，日志和
-   运行摘要写明没查、原因和包数：切换前的正式版有一半从 release 分支发出，不在 `onekey` 的历史里；
+7. npm 上已有这个版本，标签却没有指向它（所有标签都适用）：CI 不能移动标签，跳过它会让同一批
+   包的标签指向两个版本，要换一个新版本号整批发；npm 上还没有的版本，`latest` 会往回走，或现在
+   的 `latest` 的 `gitHead` 比这次的 commit 新（测试标签可以往回走）。现在的 `latest` 不是
+   Trusted Publishing 发的就不比较 commit，日志和运行摘要写明没查、原因和包数：切换前的正式版有
+   一半从 release 分支发出，不在 `onekey` 的历史里；
 8. 有包还没配好 Trusted Publishing，或拿不到 GitHub OIDC token（只有 `--dry-run` 可以跳过）；
 9. `gitHead` 不是构建它的那个 commit；
 10. `latest`、`hotfix`：构建 tarball 的那次运行（转发时是研发那次运行）的发起人或重跑人是 bot；
@@ -79,8 +81,9 @@ provenance、标签正确；测试版不能占 `latest`。
 
 ## 失败了怎么办
 
-用 **Re-run failed jobs**，已经发上去、内容相同的版本会跳过。转发的测试版，重跑分支那次运行的
-失败 job，不要重跑 `onekey` 上的那次。
+用 **Re-run failed jobs**，已经发上去、内容相同、标签仍指向它的版本会跳过。转发的测试版，重跑
+分支那次运行的失败 job，不要重跑 `onekey` 上的那次。中途别的测试线移动过这个标签，或者想把发过
+的版本换到另一个标签，重跑会被规则 7 拒绝：换一个新版本号整批发。
 
 被规则 10 拒绝：bot 发起的，用 **Run workflow** 重新发起（重跑不会改变发起人）。没有别人批准的，
 `hotfix` 重跑 `hotfix/*` 分支那次运行的失败 job，`latest` 在 `onekey` 上重新发起，都会重新请求
@@ -96,29 +99,34 @@ provenance、标签正确；测试版不能占 `latest`。
 
 从切换前的 tag（例如 `v1.2.11`）切出的 `hotfix/*` 分支带的是旧 workflow，token 停用后发不了包。
 cherry-pick 发包改动会在 `github-release.yml`、`package-publish.yml` 和 electron-example 的
-`package.json` 冲突，改用下面的步骤，从 `onekey` 取发包文件，再补三个 `package.json`：
+`package.json` 冲突，改用下面的步骤，从 `onekey` 取发包文件（`.eslintignore` 让
+`yarn agent:check` 跳过共用脚本），再补三个 `package.json`：
 
 ```bash
 git fetch origin
 git checkout -b hotfix/1.2.11-<名字> v1.2.11
-git checkout origin/onekey -- .github/workflows/package-publish.yml .github/workflows/npm-publish.yml \
-  .github/workflows/github-release.yml scripts/build-npm-tarballs.mjs scripts/npm-publish
+git checkout origin/onekey -- .eslintignore .github/workflows/package-publish.yml \
+  .github/workflows/npm-publish.yml .github/workflows/github-release.yml \
+  scripts/build-npm-tarballs.mjs scripts/npm-publish
 npm pkg set private=true --json -w packages/connect-examples/electron-example
 npm pkg set repository.type=git repository.url=git+https://github.com/OneKeyHQ/hardware-js-sdk.git \
   -w packages/hd-transport -w packages/hd-web-sdk
 yarn update-version 1.2.11-hotfix.1 --yes
 ```
 
-提交后照常对这个分支运行 `publish-npm-packages`，标签固定是 `hotfix`，要发起人以外的人批准。其他从切换后的 `onekey`
-切出的分支不用这样做；切换前切出的旧分支合并一次 `onekey` 就行。
+提交前照常跑 `yarn agent:check --profile commit`。提交后对这个分支运行 `publish-npm-packages`，
+标签固定是 `hotfix`，要发起人以外的人批准。从切换后的 `onekey` 切出的分支不用这样做；切换前
+切出的旧分支合并一次 `onekey` 就行。
 
 ## 新包
 
 npm 要求包先存在才能建 Trusted Publishing 配置，创建包要 2FA：
 
 1. PR 检查发现 npm 上没有的包名会失败，只写包名和发布它的 workflow。
-2. npm 所有者对照 PR 的改动核对包名，在最新的 `onekey` 上运行 `trust.mjs create`（用法见
-   [`trust.mjs`](../../scripts/npm-publish/trust.mjs) 开头的说明）。不要从 PR 的日志、评论或
+2. npm 所有者对照 PR 的改动核对包名，在最新的 `onekey` 上运行
+   `trust.mjs create <包名> --workflow package-publish.yml`（用法见
+   [`trust.mjs`](../../scripts/npm-publish/trust.mjs) 开头的说明；新包还不在 `onekey` 上，所以要
+   写明 workflow）。不要从 PR 的日志、评论或
    分支里复制命令，也不要在 PR 分支上运行 `trust.mjs`。它发布占位版本 `0.0.0` 并建好配置。
 3. 研发 2 天内从 PR 分支发一次测试版，配置随之激活。
 

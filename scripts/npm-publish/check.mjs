@@ -285,7 +285,7 @@ async function main() {
     missing.map(
       ({ name, workflow }) =>
         `${JSON.stringify(name)} is not on npm; it publishes from ${workflow}. ` +
-        "The npm owner creates it as docs/RELEASE.md (New packages) describes."
+        `The npm owner creates it as ${config.releaseDoc ?? "docs/RELEASE.md (New packages)"} describes.`
     ),
   ]);
 

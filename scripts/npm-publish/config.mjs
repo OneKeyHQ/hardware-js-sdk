@@ -74,6 +74,8 @@ export default {
   // run to approve it in this environment. hotfix reaches app hot updates.
   approval: { environment: "npm-publish", tags: ["latest", "hotfix"] },
   registry: "https://registry.npmjs.org/",
+  // Where check.mjs sends the npm owner to create a new package.
+  releaseDoc: "docs/maintenance/npm-release.md (新包)",
   // Rule 5: every published package name matches this in full. Names end up in
   // commands that the npm owner copies, so they may hold no shell syntax.
   packageName: /^@onekeyfe\/[a-z0-9][a-z0-9._-]*$/,

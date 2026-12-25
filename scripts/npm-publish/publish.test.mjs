@@ -200,11 +200,12 @@ test("rejects every release that breaks the publishing rules", async () => {
       /rule 6: this version is already on npm with different content/,
     ],
     ["7: lower than latest", { packument: { "dist-tags": { latest: "1.2.13" }, versions: {} } }, /rule 7: latest points at 1.2.13/],
-    // A version that npm already has is skipped, so it cannot move the tag back.
+    // A version that npm already has is skipped, so the tag must point at it.
+    // Here another test line moved next back after part of this release went out.
     [
-      "7: test tag moves back to a published version",
-      { ...relayed("next", "1.2.12-alpha.9"), packument: { "dist-tags": { next: "1.2.12-alpha.10" }, versions: { "1.2.12-alpha.9": {} } } },
-      /rule 7: next points at 1.2.12-alpha.10/,
+      "7: published version that the tag no longer points at",
+      { ...relayed("next", "1.2.12-alpha.11"), packument: { "dist-tags": { next: "1.2.11-alpha.22" }, versions: { "1.2.12-alpha.11": {} } } },
+      /rule 7: this version is already on npm but next points at 1.2.11-alpha.22; CI cannot move a tag/,
     ],
     [
       "7: latest replaced by older code",

@@ -7,7 +7,8 @@
 // --source-run names another run that built the tarballs.
 // --dry-run runs every check and publishes nothing. Outside GitHub Actions set
 // GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_EVENT_NAME and GITHUB_SHA to describe
-// the run and pass --workflow; where a tag needs approval, also GITHUB_ACTOR.
+// the run and pass --workflow; where a tag needs approval, also GITHUB_ACTOR and
+// GITHUB_TRIGGERING_ACTOR.
 // Without a GitHub OIDC token only a dry run may skip the Trusted Publishing
 // check, and a dry run never reads approvals. In GitHub Actions a dry run writes
 // what a reviewer needs to the run summary.
@@ -230,10 +231,18 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
       fail("rule 6: this version is already on npm with different content");
     }
     const current = document?.["dist-tags"]?.[tag];
-    if (current && semver.valid(version) && semver.valid(current) && semver.gt(current, version)) {
-      // Where test tags may move back, only versions that are published now
-      // move them; CI cannot move a tag to a version that npm already has.
-      if (tag !== "latest" && settings.testTagsMayMoveBack && !existing) {
+    // CI cannot move a tag, so a version npm already has is skipped only while
+    // the tag still points at it. Otherwise part of the release would land
+    // under the tag and the rest would not.
+    if (existing) {
+      if (current !== version) {
+        fail(
+          `rule 7: this version is already on npm but ${tag} points at ${current ?? "nothing"}; ` +
+            "CI cannot move a tag, so publish the whole release again with a new version"
+        );
+      }
+    } else if (current && semver.valid(version) && semver.valid(current) && semver.gt(current, version)) {
+      if (tag !== "latest" && settings.testTagsMayMoveBack) {
         const move = `from ${current} to ${version}`;
         movesBack.set(move, (movesBack.get(move) ?? 0) + 1);
       } else {
