@@ -62,7 +62,15 @@ export default class UploadPortfolio extends FileWrite {
 
     const stagedFile = await super.run();
     this.throwIfAborted();
-    await this.device.commands.typedCall('PortfolioUpdate', 'Success', {});
+    await this.device.commands.typedCall(
+      'PortfolioUpdate',
+      'Success',
+      {},
+      {
+        signal: this.abortSignal,
+        dropWhenBusy: this.protocolV2UiMode === 'none',
+      }
+    );
     return {
       ...stagedFile,
       portfolioUpdated: true,

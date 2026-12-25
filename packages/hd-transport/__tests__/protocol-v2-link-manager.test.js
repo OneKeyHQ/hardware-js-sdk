@@ -736,4 +736,91 @@ describe('ProtocolV2LinkManager', () => {
     expect(sentByDevice.usbUpper).toEqual([1]);
     expect(sentByDevice.usbLower).toEqual([1]);
   });
+
+  test('rejects pre-aborted signal before touching adapter', async () => {
+    const sentSeqs = [];
+    const factory = createAdapterFactory(sentSeqs);
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'io',
+    });
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      manager.call(
+        'device-abort',
+        factory.createAdapter,
+        'Ping',
+        { message: 'skip' },
+        {
+          signal: controller.signal,
+        }
+      )
+    ).rejects.toMatchObject({ code: 'aborted' });
+    expect(factory.adapters).toHaveLength(0);
+    expect(sentSeqs).toEqual([]);
+  });
+
+  test('drops low-priority call immediately when device queue is busy and skips aborted queued call', async () => {
+    let releaseFirst;
+    const firstGate = new Promise(resolve => {
+      releaseFirst = resolve;
+    });
+    const sentSeqs = [];
+    const success = ProtocolV2.encodeFrame(
+      schemas,
+      'Success',
+      { message: 'ok' },
+      { router: 1, packetSrc: 0, seq: 1 }
+    );
+    let requestSeq = 0;
+    const createGatedAdapter = () => ({
+      router: 1,
+      generation: 1,
+      prepareCall: jest.fn(),
+      writeFrame: jest.fn(async frame => {
+        const [, , , , , , seq] = frame;
+        requestSeq = seq;
+        sentSeqs.push(seq);
+        if (sentSeqs.length === 1) {
+          await firstGate;
+        }
+      }),
+      readFrame: jest.fn(() => Promise.resolve(rewriteSeq(success, requestSeq))),
+      reset: jest.fn(() => Promise.resolve()),
+    });
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'io',
+    });
+
+    const first = manager.call('device-1', createGatedAdapter, 'Ping', { message: 'main' });
+    await expect(
+      manager.call(
+        'device-1',
+        createGatedAdapter,
+        'Ping',
+        { message: 'bg-drop' },
+        { dropWhenBusy: true }
+      )
+    ).rejects.toMatchObject({ code: 'busy' });
+
+    const queuedController = new AbortController();
+    const queued = manager.call(
+      'device-1',
+      createGatedAdapter,
+      'Ping',
+      { message: 'bg-abort' },
+      { signal: queuedController.signal }
+    );
+    queuedController.abort();
+    await expect(queued).rejects.toMatchObject({ code: 'aborted' });
+
+    const third = manager.call('device-1', createGatedAdapter, 'Ping', { message: 'next-main' });
+    releaseFirst();
+    await expect(first).resolves.toMatchObject({ type: 'Success' });
+    await expect(third).resolves.toMatchObject({ type: 'Success' });
+    expect(sentSeqs).toEqual([1, 2]);
+  });
 });

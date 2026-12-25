@@ -84,7 +84,11 @@ export default class DeviceTimeSync extends BaseMethod<DeviceTimeSyncParams> {
       {
         unix_millisecond: unixMillisecond,
       },
-      { timeoutMs: this.params.timeoutMs }
+      {
+        timeoutMs: this.params.timeoutMs,
+        signal: this.abortSignal,
+        dropWhenBusy: this.syncModeName === 'background_silent',
+      }
     );
 
     return {

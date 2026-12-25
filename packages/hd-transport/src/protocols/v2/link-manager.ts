@@ -70,6 +70,16 @@ export class ProtocolV2LinkManager<Key> {
     const lookupKey = this.normalizeLookupKey(key);
     const generation = this.generations.get(lookupKey) ?? 0;
     const previousQueue = this.callQueues.get(lookupKey);
+    if (options?.signal?.aborted) {
+      return Promise.reject(
+        new ProtocolV2LinkError('aborted', `Protocol V2 call aborted before queueing for ${name}`)
+      );
+    }
+    if (options?.dropWhenBusy && previousQueue) {
+      return Promise.reject(
+        new ProtocolV2LinkError('busy', `Protocol V2 call dropped because device is busy: ${name}`)
+      );
+    }
     const timeoutMs =
       options?.timeoutMs && options.timeoutMs > 0
         ? options.timeoutMs
@@ -77,17 +87,45 @@ export class ProtocolV2LinkManager<Key> {
     const queuedAt = Date.now();
     let queueTimeout: ReturnType<typeof setTimeout> | undefined;
     let queueTimeoutError: Error | undefined;
+    let queueAbortError: Error | undefined;
+    const signal = options?.signal;
+    let onAbortWhileQueued: (() => void) | undefined;
+    const cleanupQueueWaiters = () => {
+      if (queueTimeout) {
+        clearTimeout(queueTimeout);
+        queueTimeout = undefined;
+      }
+      if (signal && onAbortWhileQueued) {
+        signal.removeEventListener('abort', onAbortWhileQueued);
+        onAbortWhileQueued = undefined;
+      }
+    };
     const timeoutWhileQueued = new Promise<never>((_, reject) => {
       queueTimeout = setTimeout(() => {
         queueTimeout = undefined;
         queueTimeoutError = this.createQueuedCallTimeoutError(lookupKey, name, timeoutMs);
+        cleanupQueueWaiters();
         reject(queueTimeoutError);
       }, timeoutMs);
+      if (signal) {
+        onAbortWhileQueued = () => {
+          queueAbortError = new ProtocolV2LinkError(
+            'aborted',
+            `Protocol V2 call aborted while queued for ${name}`
+          );
+          cleanupQueueWaiters();
+          reject(queueAbortError);
+        };
+        signal.addEventListener('abort', onAbortWhileQueued, { once: true });
+      }
     });
     const run = () => {
-      if (queueTimeout) {
-        clearTimeout(queueTimeout);
-        queueTimeout = undefined;
+      cleanupQueueWaiters();
+      if (queueAbortError || signal?.aborted) {
+        throw (
+          queueAbortError ??
+          new ProtocolV2LinkError('aborted', `Protocol V2 call aborted before dispatch for ${name}`)
+        );
       }
       if (queueTimeoutError) {
         throw queueTimeoutError;
