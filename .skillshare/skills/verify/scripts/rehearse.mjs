@@ -1,8 +1,9 @@
 // /verify step 2 in one command. Builds and packs HEAD as the package-publish
 // build job does, in a temporary worktree, compares every public package with
 // npm, and dry-runs the publish script with the npm of CI on a latest release,
-// relayed test releases and refusals. Reads npm and GitHub; writes only to a
-// temporary directory and the evidence directory.
+// relayed test releases and refusals, and checks that a real latest takes only
+// the tarballs whose digest the dry run returned. Reads npm and GitHub; writes
+// only to a temporary directory and the evidence directory.
 //
 //   node .skillshare/skills/verify/scripts/rehearse.mjs [--evidence <dir>]
 //   node .skillshare/skills/verify/scripts/rehearse.mjs --versions <state.json>
@@ -17,6 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 
 const NPM_VERSION = "11.19.0";
@@ -286,12 +288,59 @@ function retag(set, name, { version, gitHead }) {
   return out;
 }
 
-// A recent manual run on a development branch, which relayed tarballs name.
-async function developmentRun() {
+// Recent manual runs that relayed tarballs name: one on a development branch
+// and one on a hotfix/* branch, the only branches hotfix versions come from.
+async function developmentRuns() {
   const runs = await githubApi(
-    `repos/${config.repository}/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&status=success&per_page=30`
+    `repos/${config.repository}/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&status=success&per_page=100`
   );
-  return runs?.workflow_runs?.find(({ head_branch: branch }) => branch !== config.defaultBranch);
+  const found = runs?.workflow_runs ?? [];
+  const hotfixBranch = (branch) => /^hotfix\//.test(branch ?? "");
+  return {
+    source: found.find(({ head_branch: branch }) => branch !== config.defaultBranch && !hotfixBranch(branch)),
+    hotfixSource: found.find(({ head_branch: branch }) => hotfixBranch(branch)),
+  };
+}
+
+// Rule 10 needs the approvals of this run, and a local run has none. Loaded
+// into publish.mjs with --import: answers the approvals of run 1 from
+// REHEARSAL_APPROVALS and reads the rest of the GitHub API with the gh CLI,
+// without the placeholder GITHUB_TOKEN.
+const approvalsPreload = `import { execFileSync } from "node:child_process";
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, options) => {
+  const { origin, pathname, search } = new URL(String(url));
+  if (origin !== "https://api.github.com") return realFetch(url, options);
+  if (/^\\/repos\\/[^/]+\\/[^/]+\\/actions\\/runs\\/1\\/approvals$/.test(pathname)) {
+    return Response.json(JSON.parse(process.env.REHEARSAL_APPROVALS));
+  }
+  const env = { ...process.env };
+  delete env.GITHUB_TOKEN;
+  delete env.NODE_OPTIONS;
+  try {
+    const body = execFileSync("gh", ["api", pathname.slice(1) + search], { encoding: "utf8", env, stdio: "pipe", maxBuffer: 1 << 26 });
+    return new Response(body, { headers: { "content-type": "application/json" } });
+  } catch (error) {
+    return new Response("{}", { status: /HTTP 404/.test(String(error.stderr)) ? 404 : 502 });
+  }
+};
+`;
+
+// One package of set with an extra file: same name and version, other content.
+function replaceOne(set, name) {
+  const out = dir("sets", name);
+  const files = readdirSync(join(temp, set)).filter((item) => item.endsWith(".tgz")).sort();
+  for (const [index, file] of files.entries()) {
+    if (index > 0) {
+      writeFileSync(join(out, file), readFileSync(join(temp, set, file)));
+      continue;
+    }
+    const work = dir("replace", name);
+    const root = extract(join(temp, set, file), work);
+    writeFileSync(join(root, "rehearsal-replaced.txt"), "replaced after preflight\n");
+    tar.c({ gzip: true, file: join(out, file), cwd: work, portable: true, sync: true }, ["package"]);
+  }
+  return files[0];
 }
 
 async function dryRuns(tags, { stable, alpha, hotfix, older }) {
@@ -315,20 +364,51 @@ async function dryRuns(tags, { stable, alpha, hotfix, older }) {
     ["refused-alpha-on-latest", "sets/alpha-here", ["--tag", "latest", ...dryRun], base, /rule 2: latest needs a release version/],
     ["real-publish-without-oidc", "sets/alpha-here", ["--tag", "next"], real, /rule 8: no GitHub OIDC token/],
   ];
-  const source = await developmentRun().catch((error) => error);
-  if (source && !(source instanceof Error)) {
+
+  // Rule 10 in order: preflight returns the digest, then the real run takes
+  // only those tarballs. Approvals come from the preload; GITHUB_TOKEN is a
+  // placeholder that never leaves this machine.
+  const preload = join(temp, "approvals-preload.mjs");
+  writeFileSync(preload, approvalsPreload);
+  const withApprovals = (caseEnv, approvals) => ({
+    ...caseEnv, GITHUB_TOKEN: "rehearsal-placeholder", NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+    REHEARSAL_APPROVALS: JSON.stringify(approvals),
+  });
+  const reviewer = [{ state: "approved", environments: [{ name: "npm-publish" }], user: { login: "rehearsal-reviewer" } }];
+  const outputs = join(temp, "preflight-outputs");
+  writeFileSync(outputs, "");
+  const preflight = await run("dry-run-preflight-latest", "node", [script, join(temp, "latest"), "--tag", "latest", ...dryRun], {
+    env: { ...withApprovals(base, []), GITHUB_OUTPUT: outputs },
+  });
+  const digest = /^digest=([0-9a-f]{64})$/m.exec(readFileSync(outputs, "utf8"))?.[1];
+  const preflightOk = preflight.code === 0 && /Dry run passed/.test(preflight.output) && digest;
+  record(`dry run preflight latest ${stable} writes the digest`, preflightOk ? "PASS" : "FAIL", "dry-run-preflight-latest.txt", digest ? `digest ${digest.slice(0, 12)}` : "no digest");
+  if (digest) {
+    const replaced = replaceOne("latest", "replaced");
+    const expect = ["--tag", "latest", "--expect-digest", digest];
+    cases.push(
+      ["refused-preflight-after-approval", "latest", ["--tag", "latest", ...dryRun], withApprovals(base, reviewer), /rule 10: this run was already approved in environment npm-publish/],
+      // Every check but rule 8 passes: nothing else refuses the approved tarballs.
+      ["real-latest-with-the-preflight-digest", "latest", expect, withApprovals(real, reviewer), /rule 8: no GitHub OIDC token/, null, /rule (?!8:)\d+:/],
+      [`refused-real-latest-with-${replaced}-replaced`, "sets/replaced", expect, withApprovals(real, reviewer), /rule 10: these tarballs \(digest [0-9a-f]{12}\) are not the ones preflight checked/],
+    );
+  }
+
+  const found = await developmentRuns().catch((error) => error);
+  const { source, hotfixSource } = found instanceof Error ? {} : found;
+  if (source) {
     const relayed = ["--source-run", String(source.id)];
     const headSha = source.head_sha;
     retag("current", "alpha", { version: alpha, gitHead: headSha });
-    retag("current", "hotfix", { version: hotfix, gitHead: headSha });
+    retag("current", "hotfix-elsewhere", { version: hotfix, gitHead: headSha });
     if (older) retag("current", "older", { version: older, gitHead: headSha });
     const label = `${source.head_branch} run ${source.id}`;
     cases.push(
       [`relayed next ${alpha} from ${label}`, "sets/alpha", ["--tag", "next", ...relayed, ...dryRun], base],
       ["refused-latest-from-another-run", "latest", ["--tag", "latest", ...relayed, ...dryRun], base, /rule 1: .*latest only takes tarballs built in the same run/],
       ["refused-hotfix-tag-on-alpha", "sets/alpha", ["--tag", "hotfix", ...relayed, ...dryRun], base, /rule 2: dist-tag hotfix is reserved for hotfix versions/],
-      [`relayed hotfix ${hotfix}`, "sets/hotfix", ["--tag", "hotfix", ...relayed, ...dryRun], base],
-      ["refused-hotfix-on-next", "sets/hotfix", ["--tag", "next", ...relayed, ...dryRun], base, /rule 2: hotfix versions take the dist-tag hotfix, not next/],
+      ["refused-hotfix-from-a-development-branch", "sets/hotfix-elsewhere", ["--tag", "hotfix", ...relayed, ...dryRun], base, /rule 2: hotfix versions come only from hotfix\/\* branches/],
+      ["refused-hotfix-on-next", "sets/hotfix-elsewhere", ["--tag", "next", ...relayed, ...dryRun], base, /rule 2: hotfix versions take the dist-tag hotfix, not next/],
     );
     if (older) {
       cases.push([`relayed next moves back from ${tags.next} to ${older}`, "sets/older", ["--tag", "next", ...relayed, ...dryRun], base, null, /Note: dist-tag next moves back/]);
@@ -336,20 +416,28 @@ async function dryRuns(tags, { stable, alpha, hotfix, older }) {
       record("dry run relayed next moves back", "NOT RUN", "", "npm has no next tag above 0.0.1");
     }
   } else {
-    record("relayed dry runs", "NOT RUN", "", `no development run read from GitHub${source ? `: ${source.message}` : ""}`);
+    record("relayed dry runs", "NOT RUN", "", `no development run read from GitHub${found instanceof Error ? `: ${found.message}` : ""}`);
+  }
+  if (hotfixSource) {
+    retag("current", "hotfix", { version: hotfix, gitHead: hotfixSource.head_sha });
+    const label = `${hotfixSource.head_branch} run ${hotfixSource.id}`;
+    cases.push([`relayed hotfix ${hotfix} from ${label}`, "sets/hotfix", ["--tag", "hotfix", "--source-run", String(hotfixSource.id), ...dryRun], base]);
+  } else {
+    record("dry run relayed hotfix", "NOT RUN", "", "no successful hotfix/* run read from GitHub");
   }
   const fileName = (name) => `dry-run-${name.replace(/[^\w.-]+/g, "-")}`;
   const [unit, ...outcomes] = await Promise.all([
     run("unit-tests", "node", ["--test", ...readdirSync(join(repo, "scripts/npm-publish")).filter((file) => file.endsWith(".test.mjs")).map((file) => join(repo, "scripts/npm-publish", file))], { env }),
     ...cases.map(([name, set, args, caseEnv]) => run(fileName(name), "node", [script, join(temp, set), ...args], { env: caseEnv })),
   ]);
-  cases.forEach(([name, , , , refusal, note], index) => {
+  // forbidden: a refusal that must not appear besides the expected one.
+  cases.forEach(([name, , , , refusal, note, forbidden], index) => {
     const { code, output } = outcomes[index];
     let ok = !refusal && code === 0 && /Dry run passed/.test(output) && (!note || note.test(output));
     let status = code === 0 ? "passes" : "refused";
     if (note) status += note.test(output) ? " with a note" : " without the expected note";
     if (refusal) {
-      ok = code !== 0 && refusal.test(output) && /Nothing was published/.test(output);
+      ok = code !== 0 && refusal.test(output) && /Nothing was published/.test(output) && !forbidden?.test(output);
       status = ok ? "refused as expected" : code === 0 ? "passed, expected a refusal" : "refused for another reason";
     }
     if (/Older-code check \(rule 7\) not run/.test(output)) status += "; rule 7 older-code check not run";

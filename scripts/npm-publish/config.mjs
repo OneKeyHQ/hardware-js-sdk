@@ -53,10 +53,15 @@ async function workspacePackages(root) {
 
 // Test tags keep the rules of the former package-publish.yml: a name that
 // starts with a letter, is neither latest nor a SemVer range, and hotfix
-// exactly for X.Y.Z-hotfix[.N] versions.
-function testTagProblem(tag, version, semver) {
+// exactly for X.Y.Z-hotfix[.N] versions, built on a hotfix/* branch. branch is
+// the branch of the run that built the tarballs.
+function testTagProblem(tag, version, semver, branch) {
   if (hotfixVersion.test(version)) {
-    return tag === "hotfix" ? undefined : `hotfix versions take the dist-tag hotfix, not ${tag}`;
+    if (tag !== "hotfix") return `hotfix versions take the dist-tag hotfix, not ${tag}`;
+    if (!/^hotfix\//.test(branch ?? "")) {
+      return `hotfix versions come only from hotfix/* branches, not ${String(branch ?? "unknown").replace(/[^\w./-]/g, "?")}`;
+    }
+    return;
   }
   if (!/^[a-zA-Z][a-zA-Z0-9._-]*$/.test(tag) || semver.validRange(tag) !== null) {
     return `dist-tag ${tag} must start with a letter, use only letters, digits, ".", "_" and "-", and not be a version range`;

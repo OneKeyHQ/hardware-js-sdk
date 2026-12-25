@@ -74,12 +74,17 @@ One command, about 10 minutes. In a temporary worktree of `HEAD` it:
   differing files for you to explain from `git diff <gitHead> HEAD`. Files that differ although
   none of these changed, a missing or extra package or a failed download fail;
 - dry-runs `publish.mjs` with npm 11.19.0 (the npm of the publish job): `latest` built by this
-  run; `next`, `hotfix` and `0.0.1-rehearsal.N`, which moves `next` back (NOT RUN when npm has
-  no `next`), all relayed from a recent development-branch run read from GitHub; one refusal
-  for each of these; and a real publish
+  run; `next` and `0.0.1-rehearsal.N`, which moves `next` back (NOT RUN when npm has no `next`),
+  relayed from a recent development-branch run read from GitHub, and `hotfix` relayed from a
+  recent `hotfix/*` run (NOT RUN when there is none); one refusal for each of these, including a
+  hotfix from the development branch; and a real publish
   without a GitHub OIDC token, which rule 8 must refuse before anything is published. Without
-  `GITHUB_TOKEN` the dry runs skip the older-code check of rule 7, and a dry run never reads
-  approvals (rule 10), so `latest` and `hotfix` say the approval was not checked;
+  `GITHUB_TOKEN` the dry runs skip the older-code check of rule 7 and do not read approvals
+  (rule 10), so `latest` and `hotfix` say the earlier approvals were not checked;
+- replays rule 10 in order, with approvals of this run supplied by a preload: preflight of
+  `latest` writes the tarball digest; preflight of a run that was already approved is refused;
+  a real `latest` with that digest and an approval is refused only by rule 8; with one package
+  replaced after preflight, it is refused by rule 10 before anything is published;
 - runs the unit tests with one bad example per refusal rule.
 
 It prints a PASS / FAIL / NOT RUN table, saves it with every log under
@@ -124,8 +129,10 @@ it instead of `origin/onekey` (`git checkout <branch under test> -- ...`), and t
 that stops at `preflight` and `approve`, with the review summary. After the merge, use
 `origin/onekey` and no `relay_ref`; the run on `onekey` stops there. Approved only by the
 developer who started the `hotfix/*` run, `publish` must refuse it under rule 10 and publish
-nothing. Re-run the failed jobs of the `hotfix/*` run and have someone else approve: it must
-publish. Record both run URLs.
+nothing. In that run, **Re-run failed jobs** once: `publish` must again refuse only the
+approver, not the digest, because `preflight` keeps its output. Then **Re-run all jobs**:
+`preflight` must refuse the run because it was already approved. Re-run the failed jobs of the
+`hotfix/*` run and have someone else approve: it must publish. Record every run URL.
 
 ## 4. Simulate a stolen account (pushes a branch; ask first)
 

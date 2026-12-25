@@ -6,7 +6,8 @@ name: npm-publish
 # branch with this run's ID, waits for it and reports the result here.
 # Callers upload their tarballs as the artifact npm-tarballs. Tags in
 # approval_tags first pass every check (preflight), then wait for a reviewer in
-# approval_environment; publish.mjs checks who started and who approved (rule 10).
+# approval_environment; publish.mjs checks who started and who approved, and
+# that publish takes the tarballs preflight checked (rule 10).
 on:
   workflow_call:
     inputs:
@@ -108,7 +109,9 @@ jobs:
 
   # The only place that decides whether a release needs approval. Runs every
   # check first, so a refused release does not wait for a reviewer, and writes
-  # what the reviewer approves to the run summary.
+  # what the reviewer approves to the run summary. Its digest names the
+  # tarballs; a job that is not re-run keeps its outputs, so Re-run failed
+  # jobs after a failed publish still passes the approved digest.
   preflight:
     if: >-
       ${{ inputs.approval_environment &&
@@ -119,6 +122,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -135,6 +140,7 @@ jobs:
           run-id: ${{ inputs.source_run_id || github.run_id }}
           github-token: ${{ github.token }}
       - name: Check the tarballs without publishing
+        id: check
         env:
           DIST_TAG: ${{ inputs.dist_tag }}
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
@@ -195,5 +201,7 @@ jobs:
         env:
           DIST_TAG: ${{ inputs.dist_tag }}
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          # Empty when preflight was skipped; tags that need approval refuse that.
+          EXPECT_DIGEST: ${{ needs.preflight.outputs.digest }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/npm-publish/publish.mjs "$RUNNER_TEMP/npm-tarballs" --tag "$DIST_TAG" --source-run "$SOURCE_RUN_ID"
+        run: node scripts/npm-publish/publish.mjs "$RUNNER_TEMP/npm-tarballs" --tag "$DIST_TAG" --source-run "$SOURCE_RUN_ID" --expect-digest "$EXPECT_DIGEST"

@@ -49,3 +49,54 @@ test("rule 10: environment npm-publish requires another reviewer and no administ
   ]);
   assert.deepEqual(checkApprovalEnvironment(null, settings), ["environment npm-publish does not exist"]);
 });
+
+test("environment npm in any case, environment expressions and code the publish job could load are refused", () => {
+  const settings = { environment: "npm", defaultBranch: "onekey", workflows: { "package-publish.yml": {} } };
+  const publishStep = {
+    run: 'node scripts/npm-publish/publish.mjs "$RUNNER_TEMP/npm-tarballs" --tag "$DIST_TAG" --expect-digest "$EXPECT_DIGEST"',
+    env: { DIST_TAG: "${{ inputs.dist_tag }}", SOURCE_RUN_ID: "", EXPECT_DIGEST: "", GITHUB_TOKEN: "${{ github.token }}" },
+  };
+  const npmPublish = (changes = {}) => ({
+    jobs: {
+      approve: { environment: "${{ inputs.approval_environment }}", steps: [] },
+      publish: { environment: "npm", steps: [publishStep] },
+    },
+    ...changes,
+  });
+  const run = (workflows) => {
+    const results = checkWorkflows(workflows, settings);
+    return [...result(results, "Only npm-publish.yml job publish"), ...result(results, "The publish job runs only")];
+  };
+  assert.deepEqual(run({ "npm-publish.yml": npmPublish() }), []);
+  assert.deepEqual(
+    run({
+      "npm-publish.yml": npmPublish(),
+      "package-publish.yml": { jobs: { chosen: { environment: "${{ inputs.environment }}" } } },
+      // npm trusts only the publishing workflows, so others may choose an environment.
+      "other.yml": { jobs: { upper: { environment: "NPM" }, object: { environment: { name: "Npm" } }, chosen: { environment: "${{ inputs.environment }}" } } },
+    }),
+    [
+      "package-publish.yml job chosen names its environment with an expression; only npm-publish.yml job approve may, with ${{ inputs.approval_environment }}",
+      "other.yml job upper uses environment NPM",
+      "other.yml job object uses environment Npm",
+    ]
+  );
+  assert.deepEqual(
+    run({ "npm-publish.yml": npmPublish({ jobs: { approve: { environment: "${{ inputs.dist_tag }}" }, publish: { environment: "npm", steps: [] } } }) }),
+    ["npm-publish.yml job approve names its environment with an expression; only npm-publish.yml job approve may, with ${{ inputs.approval_environment }}"]
+  );
+  const loaded = npmPublish({ env: { NODE_OPTIONS: "--require ./x.js" }, defaults: { run: { shell: "bash" } } });
+  loaded.jobs.publish = {
+    environment: "npm",
+    defaults: { run: { shell: "bash" } },
+    steps: [{ ...publishStep, shell: "bash {0}", env: { ...publishStep.env, NODE_OPTIONS: "--require ./x.js" } }, { run: publishStep.run, env: "${{ fromJSON(inputs.env) }}" }],
+  };
+  assert.deepEqual(run({ "npm-publish.yml": loaded }), [
+    "npm-publish.yml must not set env for every job",
+    "npm-publish.yml must not set defaults for every job",
+    "npm-publish.yml publish step 1 sets shell",
+    "npm-publish.yml publish step 1 sets env NODE_OPTIONS; only DIST_TAG, SOURCE_RUN_ID, GITHUB_TOKEN, EXPECT_DIGEST are allowed",
+    "npm-publish.yml publish step 2 sets env to something other than a list of variables",
+    "npm-publish.yml publish job must not set container, services, env or defaults",
+  ]);
+});

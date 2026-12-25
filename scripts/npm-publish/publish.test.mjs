@@ -7,11 +7,13 @@ import { gzipSync } from "node:zlib";
 
 import config from "./config.mjs";
 import {
+  batchDigest,
   checkRelease,
   checkTrustedPublishing,
   locateNpm,
   manifestProblems,
   readTarballs,
+  reviewSummary,
 } from "./publish.mjs";
 
 const npm = locateNpm();
@@ -61,7 +63,8 @@ const thisRun = {
   actor: "developer",
   triggeringActor: "developer",
 };
-const devRun = { ...thisRun, id: "100", otherRun: true, headSha: devSha };
+const devRun = { ...thisRun, id: "100", otherRun: true, headSha: devSha, branch: "release/1.2.12-alpha.11" };
+const hotfixRun = { ...devRun, branch: "hotfix/1.2.11" };
 // The version and tag rules under test are this repository's, from config.mjs.
 const settings = config;
 // Rule 7 compares commits only with a latest that Trusted Publishing published.
@@ -78,7 +81,12 @@ async function check({
   // The current latest was built from devSha, an ancestor of thisSha.
   packument = { "dist-tags": { latest: "1.2.11", next: "1.2.12-alpha.10" }, versions: { "1.2.11": trustedLatest } },
   ancestry = new Map([[devSha, "ahead"]]),
+  // null: approvals were not read.
   approvals = approvedBy("reviewer"),
+  unread,
+  dryRun = false,
+  // By default the digest of these tarballs, as preflight passes it on.
+  expectDigest = (tarballs) => batchDigest(tarballs),
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
   directories.push(directory);
@@ -91,7 +99,10 @@ async function check({
     run,
     packuments: new Map([[name, packument]]),
     ancestry,
-    approvals,
+    approvals: approvals ?? undefined,
+    unread,
+    dryRun,
+    expectDigest: typeof expectDigest === "function" ? expectDigest(tarballs) : expectDigest,
     semver: npm.semver,
     settings,
   });
@@ -125,7 +136,7 @@ test("publishes a release built in this run and test releases relayed from devel
   const hotfix = await check({
     manifest: { version: "1.2.11-hotfix.1", gitHead: devSha },
     tag: "hotfix",
-    run: devRun,
+    run: hotfixRun,
     approvals: approvedBy("reviewer"),
     packument: { "dist-tags": { latest: "1.2.12", hotfix: "1.2.12-hotfix.2" }, versions: {} },
   });
@@ -138,7 +149,7 @@ test("publishes a release built in this run and test releases relayed from devel
 
 test("rejects every release that breaks the publishing rules", async () => {
   const alpha = { version: "1.2.12-alpha.11", gitHead: devSha };
-  const relayed = (tag, version) => ({ tag, run: devRun, manifest: { version, gitHead: devSha } });
+  const relayed = (tag, version) => ({ tag, run: /hotfix/.test(version) ? hotfixRun : devRun, manifest: { version, gitHead: devSha } });
   const cases = [
     ["1: latest from another run", { run: devRun }, /rule 1: .*latest only takes tarballs built in the same run/],
     ["2: alpha on latest", { manifest: { version: "1.2.12-alpha.11" } }, /rule 2: latest needs a release version/],
@@ -148,6 +159,11 @@ test("rejects every release that breaks the publishing rules", async () => {
     ["2: invalid SemVer", relayed("next", "1.2.12-alpha_1"), /package.tgz: npm cannot read it: Invalid version: "1.2.12-alpha_1"/],
     ["2: hotfix tag on an alpha", relayed("hotfix", "1.2.12-alpha.11"), /rule 2: dist-tag hotfix is reserved for hotfix versions/],
     ["2: hotfix on another tag", relayed("next", "1.2.11-hotfix.1"), /rule 2: hotfix versions take the dist-tag hotfix, not next/],
+    [
+      "2: hotfix from another branch",
+      { ...relayed("hotfix", "1.2.11-hotfix.1"), run: { ...devRun, branch: "release/1.2.11-hotfix" } },
+      /rule 2: hotfix versions come only from hotfix\/\* branches, not release\/1.2.11-hotfix/,
+    ],
     ["2: tag Latest", relayed("Latest", "1.2.12-alpha.11"), /rule 2: dist-tag Latest is reserved for release versions/],
     ["2: tag is a version range", relayed("v1.2", "1.2.12-alpha.11"), /rule 2: dist-tag v1.2 must start with a letter.*not be a version range/],
     [
@@ -233,6 +249,25 @@ test("rejects every release that breaks the publishing rules", async () => {
       { ...relayed("hotfix", "1.2.11-hotfix.1"), approvals: approvedBy("github-actions[bot]") },
       /rule 10: hotfix needs approval .*; approved by github-actions\[bot\]\. .*ask the person who started it to re-run it/,
     ],
+    // Preflight would let publish reuse the approval for other tarballs.
+    [
+      "10: preflight of a run that was already approved",
+      { dryRun: true, expectDigest: undefined, approvals: [{ state: "approved", environments: [{ name: "NPM-Publish" }], user: { login: "reviewer" } }] },
+      /rule 10: this run was already approved in environment npm-publish by reviewer, .*use Re-run failed jobs; .*start package-publish.yml again/,
+    ],
+    [
+      "10: preflight that could not read the approvals",
+      { dryRun: true, expectDigest: undefined, approvals: null, unread: "GitHub returned HTTP 502" },
+      /rule 10: could not read the approvals of this run: GitHub returned HTTP 502/,
+    ],
+    ["10: publish that could not read the approvals", { approvals: null, unread: "GitHub returned HTTP 403" }, /rule 10: could not read the approvals of this run: GitHub returned HTTP 403/],
+    ["10: latest published without the digest from preflight", { expectDigest: "" }, /rule 10: latest publishes only the tarballs that preflight checked, and preflight passed no digest/],
+    [
+      "10: hotfix tarballs replaced after preflight",
+      { ...relayed("hotfix", "1.2.11-hotfix.1"), expectDigest: "0".repeat(64) },
+      /rule 10: these tarballs \(digest [0-9a-f]{12}\) are not the ones preflight checked .*\(000000000000\); the artifact npm-tarballs of run 100 changed after preflight/,
+    ],
+    ["test tag tarballs that differ from a given digest", { ...relayed("next", "1.2.12-alpha.11"), expectDigest: "0".repeat(64) }, /all packages: these tarballs are not the ones the dry run checked/],
   ];
   for (const [rule, input, expected] of cases) {
     const { errors, plan } = await check(input);
@@ -266,6 +301,7 @@ test("publishes dependencies of the same release first and keeps every package o
     run: thisRun,
     packuments: new Map(),
     ancestry: new Map(),
+    dryRun: true,
     semver: npm.semver,
     settings,
   });
@@ -287,6 +323,81 @@ test("rule 6: an identical published version is skipped so a failed run can be r
   });
   assert.deepEqual(errors, []);
   assert.deepEqual(plan.map(({ action }) => action), ["skip"]);
+});
+
+test("rule 10: preflight passes re-runs without an approval, and publish passes a re-run after part of it went out", async () => {
+  // A re-run after the build failed: preflight never ran, so nobody approved.
+  // A rejected approval from an earlier attempt does not count either.
+  const rejected = [{ state: "rejected", environments: [{ name: "npm-publish" }], user: { login: "reviewer" } }];
+  for (const approvals of [[], rejected]) {
+    const preflight = await check({ dryRun: true, expectDigest: undefined, approvals });
+    assert.deepEqual(preflight.errors, []);
+    assert.deepEqual(preflight.notes, []);
+    assert.match(preflight.digest, /^[0-9a-f]{64}$/);
+  }
+  // Without GITHUB_TOKEN a local dry run does not read approvals, and says so.
+  const local = await check({ dryRun: true, expectDigest: undefined, approvals: null });
+  assert.deepEqual(local.errors, []);
+  assert.deepEqual(local.notes, ["earlier approvals of this run (rule 10) not checked: a dry run without GITHUB_TOKEN does not read them"]);
+
+  // Re-run failed jobs after publish failed halfway: preflight keeps its
+  // output, so publish gets the approved digest; the published half is skipped.
+  const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
+  directories.push(directory);
+  for (const file of ["hd-core", "hd-shared"]) {
+    writeFileSync(join(directory, `${file}.tgz`), tarball([["package/package.json", json({ name: `@onekeyfe/${file}`, version: "1.2.12" })]]));
+  }
+  const tarballs = await readTarballs(directory, npm);
+  const digest = batchDigest(tarballs);
+  const published = tarballs.find(({ name: item }) => item === "@onekeyfe/hd-core");
+  const packuments = new Map([
+    ["@onekeyfe/hd-core", { "dist-tags": { latest: "1.2.12" }, versions: { "1.2.12": { dist: { integrity: published.integrity } } } }],
+    ["@onekeyfe/hd-shared", { "dist-tags": { latest: "1.2.11" }, versions: { "1.2.11": trustedLatest } }],
+  ]);
+  const retry = checkRelease({
+    tarballs, tag: "latest", workflow: "package-publish.yml", run: thisRun, packuments, ancestry: new Map([[devSha, "ahead"]]),
+    approvals: approvedBy("reviewer"), expectDigest: digest, semver: npm.semver, settings,
+  });
+  assert.deepEqual(retry.errors, []);
+  assert.deepEqual(retry.plan.map(({ name: item, action }) => `${item} ${action}`), ["@onekeyfe/hd-core skip", "@onekeyfe/hd-shared publish"]);
+  // The digest covers every tarball, in any order.
+  assert.equal(batchDigest([...tarballs].reverse()), digest);
+  assert.notEqual(batchDigest(tarballs.slice(1)), digest);
+});
+
+test("the review summary compares with the release a hotfix fixes, with two dots, and keeps versions apart", () => {
+  const head = "c".repeat(40);
+  const run = { ...hotfixRun, headSha: head, branch: "hotfix/1.2.11" };
+  const at = (gitHead) => ({ gitHead });
+  const lines = (tag, plan, documents) =>
+    reviewSummary({ tag, run, plan, packuments: new Map(Object.entries(documents)), notes: [], settings }).join("\n");
+  const latest = lines("latest", [{ name, version: "1.2.12", action: "publish" }], {
+    [name]: { "dist-tags": { latest: "1.2.11" }, versions: { "1.2.11": at(devSha) } },
+  });
+  assert.match(latest, new RegExp(`- Changes from latest 1\\.2\\.11 to this commit: \\[b{12}\\.\\.c{12}\\]\\(https://github.com/OneKeyHQ/hardware-js-sdk/compare/b{40}\\.\\.c{40}\\)`));
+  assert.doesNotMatch(latest, /\.\.\./);
+
+  const fixed = lines("hotfix", [{ name, version: "1.2.11-hotfix.1", action: "publish" }], {
+    [name]: { "dist-tags": { latest: "1.2.12" }, versions: { "1.2.11": at(devSha), "1.2.12": at(thisSha) } },
+  });
+  assert.match(fixed, /- Changes from 1\.2\.11 \(the release this hotfix fixes\) to this commit: \[b{12}\.\.c{12}\]/);
+  assert.doesNotMatch(fixed, /latest/);
+
+  const missing = lines("hotfix", [
+    { name, version: "1.2.10-hotfix.1", action: "publish" },
+    { name: "@onekeyfe/hd-shared", version: "1.2.10-hotfix.1", action: "publish" },
+  ], {
+    [name]: { "dist-tags": { latest: "1.2.12" }, versions: { "1.2.12": at(thisSha) } },
+    "@onekeyfe/hd-shared": { "dist-tags": { latest: "1.2.12" }, versions: { "1.2.10": {}, "1.2.12": at(thisSha) } },
+  });
+  assert.match(missing, /- Changes from latest 1\.2\.12 to this commit: \[a{12}\.\.c{12}\]\S+; compared with latest because npm has no 1\.2\.10\n/);
+  assert.match(missing, /; compared with latest because 1\.2\.10 on npm has no gitHead/);
+
+  const versions = lines("next", [
+    { name, version: "1.2.12-alpha.1", action: "publish" },
+    { name: "@onekeyfe/hd-shared", version: "1.2.12-alpha.2", action: "publish" },
+  ], {});
+  assert.match(versions, /^### npm next 1\.2\.12-alpha\.1, 1\.2\.12-alpha\.2: checks passed/);
 });
 
 test("rule 8: a package without Trusted Publishing is refused before anything is published", async () => {

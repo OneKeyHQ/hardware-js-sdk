@@ -2,20 +2,24 @@
 // the registry afterwards. One failed check publishes nothing.
 //
 //   node scripts/npm-publish/publish.mjs <tarball-dir> --tag <dist-tag>
-//     [--source-run <run-id>] [--dry-run [--workflow <file>]]
+//     [--source-run <run-id>] [--dry-run [--workflow <file>] | --expect-digest <digest>]
 //
 // --source-run names another run that built the tarballs.
 // --dry-run runs every check and publishes nothing. Outside GitHub Actions set
 // GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_EVENT_NAME and GITHUB_SHA to describe
 // the run and pass --workflow; where a tag needs approval, also GITHUB_ACTOR and
 // GITHUB_TRIGGERING_ACTOR.
+// --expect-digest is the digest of the tarballs that the dry run before the
+// approval checked; tags that need approval publish only those tarballs.
 // Without a GitHub OIDC token only a dry run may skip the Trusted Publishing
-// check, and a dry run never reads approvals. In GitHub Actions a dry run writes
-// what a reviewer needs to the run summary.
+// check. Without GITHUB_TOKEN a dry run does not read approvals. In GitHub
+// Actions a dry run writes what a reviewer needs to the run summary and the
+// digest to the step outputs.
 //
 // Tarballs are read with the pacote and semver of the npm on PATH, the npm that
 // publishes them, so the checks see exactly what npm sends.
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -141,36 +145,73 @@ export function runProblem(run, settings = config) {
   return `rule 3: run ${run.id} was not started manually in ${settings.repository} (event ${run.event}, ref ${run.ref ?? "unknown"})`;
 }
 
+// Rule 10: what preflight checked and the reviewer approved: one line
+// name@version integrity per tarball, sorted, as SHA-256. GitHub records an
+// approval without the tarballs it was for, and until the run that built them
+// ends, another of its jobs can replace the artifact npm-tarballs.
+export function batchDigest(tarballs) {
+  const lines = tarballs
+    .map(({ file, name, version, integrity }) => (name ? `${name}@${version} ${integrity}` : `${file} unreadable`))
+    .sort();
+  return createHash("sha256").update(`${lines.join("\n")}\n`).digest("hex");
+}
+
 // Rule 10: a tag in settings.approval.tags needs a run started by a person and
 // an approval in settings.approval.environment by someone else. GitHub only
 // stops the person who started a run from approving it, and the run that
 // publishes a relayed release, like one started with GITHUB_TOKEN, is started
 // by github-actions[bot]. run is the run that built the tarballs; whoever
-// re-ran it counts as a starter too. Approvals by bots do not count. Adds
-// errors; returns a note when approvals were not read (a dry run).
-export function approvalProblem({ tag, run, approvals, workflow, settings = config, errors }) {
+// re-ran it counts as a starter too. Approvals by bots do not count.
+// The dry run before the approval (preflight) refuses a run that was already
+// approved, since publish would reuse that approval for whatever preflight
+// checks now. The publish job then takes only tarballs with preflight's digest.
+// Adds errors; returns a note when a dry run did not read the approvals.
+export function approvalProblem({ tag, run, approvals, unread, dryRun, digest, expectDigest, workflow, settings = config, errors }) {
   const approval = settings.approval;
   if (!approval?.tags.includes(tag)) return;
+  const fail = (reason) => errors.push(`all packages: rule 10: ${reason}`);
   const person = (login) => typeof login === "string" && login !== "" && !login.endsWith("[bot]");
   const starters = [...new Set([run.actor, run.triggeringActor])];
   const by = starters.map((login) => login || "unknown").join(" and ");
   if (!starters.every(person)) {
-    errors.push(
-      `all packages: rule 10: ${tag} needs a run started by a person; run ${run.id} was started by ${by}. ` +
-        `Start ${workflow} again with Run workflow; a re-run keeps who started it.`
-    );
+    fail(`${tag} needs a run started by a person; run ${run.id} was started by ${by}. Start ${workflow} again with Run workflow; a re-run keeps who started it.`);
     return;
   }
-  if (!approvals) return `approval (rule 10) not checked: a dry run does not read approvals`;
-  const approvers = approvals
-    .filter(({ state, environments }) => state === "approved" && environments?.some(({ name }) => name === approval.environment))
+  // GitHub matches environment names without case.
+  const environment = approval.environment.toLowerCase();
+  const approvers = (approvals ?? [])
+    .filter(({ state, environments }) => state === "approved" && environments?.some(({ name }) => String(name).toLowerCase() === environment))
     .map(({ user }) => user?.login);
+  if (!approvals) {
+    if (dryRun && !unread) return "earlier approvals of this run (rule 10) not checked: a dry run without GITHUB_TOKEN does not read them";
+    fail(`could not read the approvals of this run: ${unread ?? "not read"}`);
+    return;
+  }
+  if (dryRun) {
+    if (approvers.length) {
+      const again = run.otherRun ? `re-run the failed jobs of run ${run.id}, which starts a new publishing run` : `start ${workflow} again`;
+      fail(
+        `this run was already approved in environment ${approval.environment} by ${approvers.map((login) => login || "unknown").join(", ")}, ` +
+          "and an approval does not record which tarballs it was for. To retry publishing the approved tarballs, use Re-run failed jobs; " +
+          `for other tarballs or a new approval, ${again}.`
+      );
+    }
+    return;
+  }
+  if (!/^[0-9a-f]{64}$/.test(expectDigest ?? "")) {
+    fail(`${tag} publishes only the tarballs that preflight checked, and preflight passed no digest. Start ${workflow} again and ask for a new approval.`);
+  } else if (expectDigest !== digest) {
+    fail(
+      `these tarballs (digest ${digest.slice(0, 12)}) are not the ones preflight checked and the reviewer approved (${expectDigest.slice(0, 12)}); ` +
+        `the artifact npm-tarballs of run ${run.id} changed after preflight. Start ${workflow} again, which builds new tarballs, and ask for a new approval.`
+    );
+  }
   if (!approvers.some((login) => person(login) && !starters.includes(login))) {
     const next = run.otherRun
       ? `Re-run the failed jobs of run ${run.id}, which asks for a new approval,`
       : `Start ${workflow} again`;
-    errors.push(
-      `all packages: rule 10: ${tag} needs approval in environment ${approval.environment} by someone other than ${by}, ` +
+    fail(
+      `${tag} needs approval in environment ${approval.environment} by someone other than ${by}, ` +
         `who started run ${run.id}; approved by ${approvers.join(", ") || "nobody"}. ${next} and ask another reviewer to approve it. ` +
         "Whoever re-runs a run also counts as its starter, so ask the person who started it to re-run it."
     );
@@ -182,8 +223,12 @@ export function approvalProblem({ tag, run, approvals, workflow, settings = conf
 // versions whose commit was not compared and approvals that were not read.
 // ancestry maps the commits of the current latest versions to the GitHub
 // comparison status of this run's commit; null when it was not read.
-// approvals are the approvals of this run; undefined when they were not read.
-export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestry, approvals, semver, settings = config }) {
+// approvals are the approvals of this run; undefined when they were not read,
+// with the reason in unread when reading failed. dryRun is the check before
+// the approval; otherwise expectDigest is the digest that check returned.
+export function checkRelease({
+  tarballs, tag, workflow, run, packuments, ancestry, approvals, unread, dryRun = false, expectDigest, semver, settings = config,
+}) {
   const errors = [];
   const plan = [];
   const profile = settings.workflows[workflow];
@@ -193,7 +238,11 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
   if (tarballs.length === 0) errors.push("no tarballs to publish");
   const problem = runProblem(run, settings);
   if (problem) errors.push(`all packages: ${problem}`);
-  const approvalNote = approvalProblem({ tag, run, approvals, workflow, settings, errors });
+  const digest = batchDigest(tarballs);
+  if (expectDigest && expectDigest !== digest && !settings.approval?.tags.includes(tag)) {
+    errors.push(`all packages: these tarballs are not the ones the dry run checked (digest ${digest.slice(0, 12)}, expected ${expectDigest.slice(0, 12)})`);
+  }
+  const approvalNote = approvalProblem({ tag, run, approvals, unread, dryRun, digest, expectDigest, workflow, settings, errors });
   if (run.otherRun && tag === "latest") {
     errors.push(
       `all packages: rule 1: the tarballs come from run ${run.id}; latest only takes tarballs built in the same run`
@@ -221,7 +270,7 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
     } else {
       // A repository either lists its test tags or decides with testTagProblem.
       const tagProblem = profile.testTagProblem
-        ? profile.testTagProblem(tag, version, semver)
+        ? profile.testTagProblem(tag, version, semver, run.branch)
         : !profile.testTags.includes(tag) && `dist-tag ${tag} is not allowed; use latest or ${profile.testTags.join(", ")}`;
       if (tagProblem) fail(`rule 2: ${tagProblem}`);
       else if (!settings.testVersion.test(version)) fail(`rule 2: ${tag} needs a test version matching ${settings.testVersion}`);
@@ -275,7 +324,7 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
   }
   if (approvalNote) notes.push(approvalNote);
   // Any failure stops the whole release.
-  return { errors, plan: errors.length ? [] : dependencyOrder(plan), notes };
+  return { errors, plan: errors.length ? [] : dependencyOrder(plan), notes, digest };
 }
 
 // Puts each package after the packages of the same release it depends on, so
@@ -446,35 +495,45 @@ async function describeRun(sourceRun, env) {
 const plain = (text) => String(text ?? "unknown").replace(/[^\w./-]/g, "?");
 
 // What a reviewer reads before approving: the run, branch, people and commit
-// behind the tarballs, and the code change since each current latest.
+// behind the tarballs, and every change from the release they replace: the
+// current latest, or for X.Y.Z-hotfix.N the release X.Y.Z it fixes. Two-dot
+// compares also show code that a branch cut from an older commit drops.
 export function reviewSummary({ tag, run, plan, packuments, notes, settings = config, server = "https://github.com" }) {
   const repo = `${server}/${settings.repository}`;
-  const versions = [...new Set(plan.map(({ version }) => version))].join(", ");
-  const head = /^[0-9a-f]{40}$/.test(run.headSha ?? "") ? run.headSha : undefined;
+  const versions = [...new Set(plan.map(({ version }) => plain(version)))].join(", ");
+  const commit = (sha) => /^[0-9a-f]{40}$/.test(sha ?? "");
+  const head = commit(run.headSha) ? run.headSha : undefined;
   const starters = [...new Set([run.actor, run.triggeringActor])].map(plain);
   const lines = [
-    `### npm ${plain(tag)} ${plain(versions)}: checks passed, nothing published yet`,
+    `### npm ${plain(tag)} ${versions}: checks passed, nothing published yet`,
     "",
     `- Packages: ${plan.length} (${plan.filter(({ action }) => action === "publish").length} to publish, the rest already on npm)`,
     `- Built by [run ${plain(run.id)}](${repo}/actions/runs/${plain(run.id)}) on branch \`${plain(run.branch)}\`, started by ${starters.join(" and ")}`,
     `- Source commit: ${head ? `[${head.slice(0, 12)}](${repo}/commit/${head})` : "unknown"}`,
   ];
-  const latest = new Map();
-  for (const { name } of plan) {
+  const bases = new Map();
+  for (const { name, version } of plan) {
     const document = packuments.get(name);
-    const current = document?.["dist-tags"]?.latest;
-    const gitHead = document?.versions?.[current]?.gitHead;
-    if (/^[0-9a-f]{40}$/.test(gitHead ?? "")) latest.set(gitHead, current);
+    const latest = document?.["dist-tags"]?.latest;
+    let base = { gitHead: document?.versions?.[latest]?.gitHead, label: `latest ${plain(latest)}` };
+    const fixes = /^(\d+\.\d+\.\d+)-hotfix(\.|$)/.exec(version ?? "")?.[1];
+    if (fixes) {
+      const fixed = document?.versions?.[fixes];
+      if (commit(fixed?.gitHead)) base = { gitHead: fixed.gitHead, label: `${fixes} (the release this hotfix fixes)` };
+      else base.reason = fixed ? `${fixes} on npm has no gitHead` : `npm has no ${fixes}`;
+    }
+    if (commit(base.gitHead)) bases.set(`${base.gitHead} ${base.label} ${base.reason}`, base);
   }
-  for (const [gitHead, version] of latest) {
-    const range = `${gitHead.slice(0, 12)}...${head?.slice(0, 12) ?? "unknown"}`;
-    lines.push(`- Code since latest ${plain(version)}: ${head ? `[${range}](${repo}/compare/${gitHead}...${head})` : range}`);
+  for (const { gitHead, label, reason } of bases.values()) {
+    const range = `${gitHead.slice(0, 12)}..${head?.slice(0, 12) ?? "unknown"}`;
+    const link = head ? `[${range}](${repo}/compare/${gitHead}..${head})` : range;
+    lines.push(`- Changes from ${label} to this commit: ${link}${reason ? `; compared with latest because ${reason}` : ""}`);
   }
-  if (!latest.size) lines.push("- Code since latest: no latest with a gitHead");
+  if (!bases.size) lines.push("- Changes: no release with a gitHead to compare with");
   if (settings.approval?.tags.includes(tag)) {
     lines.push(
       `- Needs approval in environment ${settings.approval.environment} by someone other than ${starters.join(" and ")}. ` +
-        "Read the code change above before approving."
+        "Read the changes above before approving."
     );
   }
   return [...lines, ...notes.map((note) => `- Note: ${note}.`)];
@@ -497,14 +556,17 @@ async function main() {
       "source-run": { type: "string", default: "" },
       "dry-run": { type: "boolean", default: false },
       workflow: { type: "string" },
+      "expect-digest": { type: "string", default: "" },
     },
   });
   const [directory] = positionals;
   const { tag } = values;
   const dryRun = values["dry-run"];
   if (!directory || !tag) {
-    throw new Error("Usage: publish.mjs <tarball-dir> --tag <dist-tag> [--source-run <id>] [--dry-run]");
+    throw new Error("Usage: publish.mjs <tarball-dir> --tag <dist-tag> [--source-run <id>] [--dry-run | --expect-digest <digest>]");
   }
+  const expectDigest = values["expect-digest"];
+  if (expectDigest && dryRun) throw new Error("--expect-digest is only for a real run; a dry run computes the digest");
   if (values.workflow && !dryRun) {
     throw new Error("--workflow is only for --dry-run; a real run uses GITHUB_WORKFLOW_REF");
   }
@@ -525,19 +587,22 @@ async function main() {
   const packuments = new Map(names.map((name, index) => [name, documents[index]]));
   const skipAncestry = tag !== "latest" || (dryRun && !env.GITHUB_TOKEN);
   const ancestry = skipAncestry ? null : await latestAncestry(packuments, run.headSha);
-  // Rule 10: the approvals of this run, which waited for them.
+  // Rule 10: the approvals of this run. Preflight refuses a run approved
+  // before; publish checks who approved. A local dry run needs GITHUB_TOKEN.
   let approvals;
-  if (!dryRun && config.approval?.tags.includes(tag)) {
-    const path = `repos/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}/approvals`;
+  let unread;
+  if (config.approval?.tags.includes(tag) && (!dryRun || env.GITHUB_TOKEN)) {
     try {
-      approvals = await githubApi(path);
-      if (!Array.isArray(approvals)) throw new Error("no approvals found");
+      approvals = await githubApi(`repos/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}/approvals`);
+      if (!Array.isArray(approvals)) throw new Error(`run ${env.GITHUB_RUN_ID} has no approvals list`);
     } catch (error) {
       approvals = undefined;
-      errors.push(`all packages: rule 10: could not read the approvals of run ${env.GITHUB_RUN_ID}: ${error.message}`);
+      unread = error.message;
     }
   }
-  const checked = checkRelease({ tarballs, tag, workflow, run, packuments, ancestry, approvals, semver: npm.semver });
+  const checked = checkRelease({
+    tarballs, tag, workflow, run, packuments, ancestry, approvals, unread, dryRun, expectDigest, semver: npm.semver,
+  });
   errors.push(...checked.errors);
   const toPublish = checked.plan.filter(({ action }) => action === "publish");
   const trusted = await checkTrustedPublishing(toPublish.map(({ name }) => name), { dryRun });
@@ -558,6 +623,9 @@ async function main() {
   if (tag === "latest" && !ancestry) console.log("Older-code check (rule 7) not run: dry run without GITHUB_TOKEN");
   if (dryRun) {
     summary(reviewSummary({ tag, run, plan: checked.plan, packuments, notes, server: env.GITHUB_SERVER_URL }));
+    // The publish job passes it back with --expect-digest.
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `digest=${checked.digest}\n`);
+    console.log(`Tarball digest: ${checked.digest}`);
     console.log(`Dry run passed for ${checked.plan.length} package(s); nothing was published.`);
     return;
   }

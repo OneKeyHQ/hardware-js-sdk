@@ -41,12 +41,16 @@ App 的正式版、热更新和 patch 版只用 `latest` 或 `hotfix` 的 SDK，
 2. 不在 `onekey` 上时，`relay` job 在 `onekey` 上触发同一个 workflow，传入本次运行编号和标签，
    等它结束，把结果写进这次运行的摘要。发布失败，这次运行也失败。
 3. 发 `latest` 或 `hotfix` 时，`onekey` 上先跑 `preflight` job：取回 tarball，用 `--dry-run`
-   跑一遍全部检查，不合规的直接拒绝，不用白等审批。通过后在运行摘要里写明标签和版本、来源运行
-   和分支、发起人、源码 commit、和现在 `latest` 的代码对比链接、需要谁以外的人批准。然后
-   `approve` job 等 environment `npm-publish` 的审批。审批人批准前先看这份摘要里的代码对比。
+   跑一遍全部检查，不合规的直接拒绝，不用白等审批；这次运行已经有人在 `npm-publish` 里批准过，
+   也拒绝。通过后在运行摘要里写明标签和版本、来源运行和分支、发起人、源码 commit、代码对比链接、
+   需要谁以外的人批准，并把这批 tarball 的摘要（每个包 `name@version integrity` 排序后的
+   SHA-256）作为 job 输出交给 `publish`。代码对比用两点对比（`A..B`），从旧 commit 切出的分支
+   少了哪些代码也看得到：`latest` 和现在的 `latest` 比；`X.Y.Z-hotfix.N` 和它修的 `X.Y.Z` 比，
+   npm 上没有 `X.Y.Z` 或它没有 `gitHead` 时和现在的 `latest` 比，并写明原因。然后 `approve` job
+   等 environment `npm-publish` 的审批。审批人批准前先看这份摘要里的代码对比。
    转发的运行在研发那次运行的摘要里写一次“等审批”和链接，最多等 350 分钟。
-4. `onekey` 上的 `publish` job（environment `npm`）取回 tarball，检查（包括谁批准的）、发布、
-   回查。整个仓库的发布 job 排成一队，一次只跑一个。
+4. `onekey` 上的 `publish` job（environment `npm`）取回 tarball，检查（包括谁批准的、摘要是否和
+   `preflight` 的一致）、发布、回查。整个仓库的发布 job 排成一队，一次只跑一个。
 5. 只有 `latest` 发布成功后，`create-github-release` job 调用 `github-release.yml` 创建 tag 和
    GitHub Release。只有这个 job 有 `contents: write`。
 
@@ -77,8 +81,11 @@ App 的正式版、热更新和 patch 版只用 `latest` 或 `hotfix` 的 SDK，
 10. `latest`、`hotfix`：构建 tarball 的那次运行（转发时是研发那次运行）的发起人或重跑人是 bot；
     或者本次运行的审批记录里，没有发起人和重跑人以外的人在 `npm-publish` 里批准（bot 的批准
     不算）。GitHub 只禁止发起人自批，而转发到 `onekey` 的运行发起人是 `github-actions[bot]`，
-    研发自己就能批准自己的 hotfix，所以由脚本读审批记录核对。`--dry-run` 只查发起人，并写明
-    审批没查。
+    研发自己就能批准自己的 hotfix，所以由脚本读审批记录核对。GitHub 的审批记录不带 tarball，
+    来源运行结束前它的别的 job 还能替换 `npm-tarballs`，所以正式发布还要求这批 tarball 的摘要
+    和 `preflight` 算的一致，没有摘要也拒绝；`--dry-run`（`preflight`）反过来要求这次运行还没有
+    人在 `npm-publish` 里批准过，读不到审批记录也拒绝，本地没有 `GITHUB_TOKEN` 时不查，并写明
+    没查。
 
 发布后每 15 秒回查一次，最多 10 分钟：版本存在、内容一致、发布者是 Trusted Publishing、有
 provenance、标签正确；测试版不能占 `latest`。
@@ -93,6 +100,12 @@ provenance、标签正确；测试版不能占 `latest`。
 `hotfix` 重跑 `hotfix/*` 分支那次运行的失败 job，`latest` 在 `onekey` 上重新发起，都会重新请求
 审批，请另一个审批人批准。审批人不要自己点重跑，请发起人点：重跑的人也算发起人，他的批准
 就不算了。
+
+批准后发布失败，在 `onekey` 上那次运行点 **Re-run failed jobs**，不用重新审批：没重跑的
+`preflight` 保留原来的摘要，`publish` 照旧放行批准过的那批 tarball（转发的 `hotfix` 重跑分支那次
+运行也行，会重新请求审批）。批准过的运行不要用 **Re-run all jobs**，`preflight` 会拒绝，因为那份
+批准说不清批的是哪批 tarball。摘要对不上（tarball 在 `preflight` 之后被换过）的，重新发起，
+重新构建并请求审批。
 
 `latest` 发上去了，GitHub Release 没建出来（`create-github-release` 失败或被跳过）：在 `onekey`
 上手动运行 `github-release`，`version` 填刚发的 `X.Y.Z`（不带 `v`），`prerelease` 和 `draft`

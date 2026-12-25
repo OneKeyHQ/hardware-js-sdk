@@ -20,6 +20,12 @@ const HISTORY_DAYS = 7;
 
 const textOf = (value) => (typeof value === "string" ? value : "");
 const allowedCheckoutRefs = new Set(["${{ github.sha }}"]);
+// An expression can name any environment. In the publishing workflows only the
+// approval job may use one, and rule 10 checks what callers pass into it.
+const approvalEnvironment = "${{ inputs.approval_environment }}";
+// The only variables the publish step reads; others, such as NODE_OPTIONS,
+// could load code into the job that holds the OIDC token.
+const publishStepEnv = new Set(["DIST_TAG", "SOURCE_RUN_ID", "GITHUB_TOKEN", "EXPECT_DIGEST"]);
 const tokenPattern = /NPM_TOKEN|NODE_AUTH_TOKEN|npm whoami/;
 // History that may name old tokens, and this checker's own pattern.
 const tokenScanExclusions = new Set(["CHANGELOG.md", "scripts/npm-publish/check.mjs"]);
@@ -34,12 +40,27 @@ function environmentName(job) {
 
 export function checkWorkflows(workflows, settings = config) {
   const results = [];
+  // The callers, npm-publish.yml and the local workflows they call.
+  const publishing = new Set(["npm-publish.yml", ...Object.keys(settings.workflows)]);
+  for (const file of [...publishing]) {
+    for (const job of Object.values(workflows[file]?.jobs ?? {})) {
+      const called = /^\.\/\.github\/workflows\/([^/]+)$/.exec(textOf(job.uses))?.[1];
+      if (called) publishing.add(called);
+    }
+  }
   const environment = [];
+  // GitHub matches environment names without case.
+  const npmEnvironment = settings.environment.toLowerCase();
   for (const [file, workflow] of Object.entries(workflows)) {
     for (const [id, job] of Object.entries(workflow?.jobs ?? {})) {
       const name = environmentName(job);
       const isPublish = file === "npm-publish.yml" && id === "publish";
-      if (name === settings.environment && !isPublish) {
+      const isApprove = file === "npm-publish.yml" && id === "approve";
+      // npm trusts only the callers, so other workflows may choose theirs.
+      if (publishing.has(file) && textOf(name).includes("${{") && !(isApprove && name === approvalEnvironment)) {
+        environment.push(`${file} job ${id} names its environment with an expression; only npm-publish.yml job approve may, with ${approvalEnvironment}`);
+      }
+      if (textOf(name).toLowerCase() === npmEnvironment && !isPublish) {
         environment.push(`${file} job ${id} uses environment ${name}`);
       }
       if (isPublish && name !== settings.environment) {
@@ -52,6 +73,9 @@ export function checkWorkflows(workflows, settings = config) {
 
   const publish = workflows["npm-publish.yml"]?.jobs?.publish;
   const rule3 = publish ? [] : ["npm-publish.yml has no publish job"];
+  for (const key of ["env", "defaults"]) {
+    if (workflows["npm-publish.yml"]?.[key] !== undefined) rule3.push(`npm-publish.yml must not set ${key} for every job`);
+  }
   for (const [index, step] of steps(publish).entries()) {
     const where = `npm-publish.yml publish step ${index + 1}`;
     if (step.uses !== undefined && !/^actions\/[\w.-]+@[0-9a-f]{40}$/.test(textOf(step.uses))) {
@@ -62,12 +86,21 @@ export function checkWorkflows(workflows, settings = config) {
       rule3.push(`${where} runs something other than scripts/npm-publish/publish.mjs`);
     }
     if (step.with?.["registry-url"] !== undefined) rule3.push(`${where} sets registry-url, which adds an npm token`);
+    if (step.shell !== undefined) rule3.push(`${where} sets shell`);
+    const stepEnv = step.env ?? {};
+    if (typeof stepEnv !== "object" || Array.isArray(stepEnv)) {
+      rule3.push(`${where} sets env to something other than a list of variables`);
+    } else {
+      for (const key of Object.keys(stepEnv).filter((key) => !publishStepEnv.has(key))) {
+        rule3.push(`${where} sets env ${key}; only ${[...publishStepEnv].join(", ")} are allowed`);
+      }
+    }
     if (/^actions\/checkout@/.test(textOf(step.uses)) && (step.with?.ref !== undefined || step.with?.["persist-credentials"] !== false)) {
       rule3.push(`${where} must check out this run's commit without credentials`);
     }
   }
-  if (publish && Object.keys(publish).some((key) => ["container", "services", "env"].includes(key))) {
-    rule3.push("npm-publish.yml publish job must not set container, services or env");
+  if (publish && Object.keys(publish).some((key) => ["container", "services", "env", "defaults"].includes(key))) {
+    rule3.push("npm-publish.yml publish job must not set container, services, env or defaults");
   }
   results.push(["The publish job runs only the publish script with pinned GitHub actions (rule 3)", rule3]);
 
@@ -89,14 +122,6 @@ export function checkWorkflows(workflows, settings = config) {
   }
   results.push([`Publishing workflows run only on workflow_dispatch or a push to ${settings.defaultBranch}`, triggers]);
 
-  // The callers, npm-publish.yml and the local workflows they call.
-  const publishing = new Set(["npm-publish.yml", ...Object.keys(settings.workflows)]);
-  for (const file of [...publishing]) {
-    for (const job of Object.values(workflows[file]?.jobs ?? {})) {
-      const called = /^\.\/\.github\/workflows\/([^/]+)$/.exec(textOf(job.uses))?.[1];
-      if (called) publishing.add(called);
-    }
-  }
   const rule5 = [];
   for (const file of publishing) {
     if (!workflows[file]) {
