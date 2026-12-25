@@ -232,6 +232,7 @@ export type { ZcashFullViewingKey, ZcashGetFullViewingKeyParams } from './zcashG
 export type { ZcashSignedPczt, ZcashSignPcztParams } from './zcashSignPczt';
 
 export type { MoneroAddress, MoneroGetAddressParams } from './moneroGetAddress';
+export type { MoneroGetTxKeyParams, MoneroTxKeyReason, MoneroTxKeyResult } from './moneroGetTxKey';
 export type { MoneroGetWatchKeyParams, MoneroWatchKey } from './moneroGetWatchKey';
 export type {
   MoneroEncryptedKeyImage,

@@ -188,6 +188,7 @@ export { default as zcashGetFullViewingKey } from './zcash/ZcashGetFullViewingKe
 export { default as zcashSignPczt } from './zcash/ZcashSignPczt';
 
 export { default as moneroGetAddress } from './monero/MoneroGetAddress';
+export { default as moneroGetTxKey } from './monero/MoneroGetTxKey';
 export { default as moneroGetWatchKey } from './monero/MoneroGetWatchKey';
 export { default as moneroKeyImageSync } from './monero/MoneroKeyImageSync';
 export { default as moneroSignTransaction } from './monero/MoneroSignTransaction';

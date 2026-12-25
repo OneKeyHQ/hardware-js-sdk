@@ -218,7 +218,7 @@ describe('getLogBlockLabel', () => {
     }
   );
 
-  it.each(['moneroGetAddress', 'moneroGetWatchKey'])(
+  it.each(['moneroGetAddress', 'moneroGetTxKey', 'moneroGetWatchKey'])(
     'keeps %s addresses and view keys out of logger caches',
     method => {
       const prefix = `sensitive-monero-${method}`;

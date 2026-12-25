@@ -25,6 +25,7 @@ const LogPayloadBlockMethod: Set<string> = new Set([
   'zcashGetFullViewingKey',
   'zcashSignPczt',
   'moneroGetAddress',
+  'moneroGetTxKey',
   'moneroGetWatchKey',
   'moneroKeyImageSync',
   'moneroSignTransaction',
