@@ -58,7 +58,9 @@ async function workspacePackages(root) {
 function testTagProblem(tag, version, semver, branch) {
   if (hotfixVersion.test(version)) {
     if (tag !== "hotfix") return `hotfix versions take the dist-tag hotfix, not ${tag}`;
-    if (!/^hotfix\//.test(branch ?? "")) {
+    // hotfix/* is a protected branch pattern, and its * does not match "/", so
+    // a name such as hotfix/a/b is not protected. The build job checks the same.
+    if (!/^hotfix\/[^/]+$/.test(branch ?? "")) {
       return `hotfix versions come only from hotfix/* branches, not ${String(branch ?? "unknown").replace(/[^\w./-]/g, "?")}`;
     }
     return;

@@ -116,6 +116,7 @@ provenance、标签正确；测试版不能占 `latest`。
 ## 旧版本线的热修复
 
 从切换前的 tag（例如 `v1.2.11`）切出的 `hotfix/*` 分支带的是旧 workflow，token 停用后发不了包。
+`hotfix/*` 有分支保护，只有名单里的人能建和推，名单由管理员维护。
 cherry-pick 发包改动会在 `github-release.yml`、`package-publish.yml` 和 electron-example 的
 `package.json` 冲突，改用下面的步骤，从 `onekey` 取发包文件（`.eslintignore` 让
 `yarn agent:check` 跳过共用脚本），再补三个 `package.json`：

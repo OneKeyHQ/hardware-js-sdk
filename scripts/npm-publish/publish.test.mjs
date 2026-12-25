@@ -164,6 +164,12 @@ test("rejects every release that breaks the publishing rules", async () => {
       { ...relayed("hotfix", "1.2.11-hotfix.1"), run: { ...devRun, branch: "release/1.2.11-hotfix" } },
       /rule 2: hotfix versions come only from hotfix\/\* branches, not release\/1.2.11-hotfix/,
     ],
+    // Branch protection on hotfix/* does not cover names with more levels.
+    [
+      "2: hotfix from a branch below hotfix/*",
+      { ...relayed("hotfix", "1.2.11-hotfix.1"), run: { ...devRun, branch: "hotfix/a/b" } },
+      /rule 2: hotfix versions come only from hotfix\/\* branches, not hotfix\/a\/b/,
+    ],
     ["2: tag Latest", relayed("Latest", "1.2.12-alpha.11"), /rule 2: dist-tag Latest is reserved for release versions/],
     ["2: tag is a version range", relayed("v1.2", "1.2.12-alpha.11"), /rule 2: dist-tag v1.2 must start with a letter.*not be a version range/],
     [
