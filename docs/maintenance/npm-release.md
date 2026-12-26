@@ -89,6 +89,9 @@ App 的正式版、热更新和 patch 版只用 `latest` 或 `hotfix` 的 SDK，
     人在 `npm-publish` 里批准过，读不到审批记录也拒绝，本地没有 `GITHUB_TOKEN` 时不查，并写明
     没查；GitHub 重跑时会清空这份列表，这一条只防 GitHub 改成保留。
 
+另外，包把本仓库的另一个包固定在自己的版本上（`dependencies`、`optionalDependencies`、
+`peerDependencies`）时，那个包也必须在这批里，版本相同。
+
 发布后每 15 秒回查一次，最多 10 分钟：版本存在、内容一致、发布者是 Trusted Publishing、有
 provenance、标签正确、tarball 能下载；测试版不能占 `latest`。
 

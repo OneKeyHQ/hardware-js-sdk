@@ -49,6 +49,8 @@ const MIN_NPM = "11.5.1";
 const VERIFY_ATTEMPTS = 41;
 const VERIFY_INTERVAL_MS = 15_000;
 const REGISTRY_TIMEOUT_MS = 30_000;
+// The fields npm installs dependencies from.
+const DEPENDENCY_FIELDS = ["dependencies", "optionalDependencies", "peerDependencies"];
 
 // The first npm on PATH, with the pacote and semver it bundles.
 export function locateNpm(env = process.env) {
@@ -324,6 +326,19 @@ export function checkRelease({
     }
     if (errors.length === before) plan.push({ ...tarball, action: existing ? "skip" : "publish" });
   }
+  // A package of this repository pinned to the version of the package that
+  // declares it is published with it; otherwise that version cannot be
+  // installed. Packages of other repositories have their own versions.
+  const released = new Map(tarballs.filter(({ manifest }) => manifest).map(({ name, version }) => [name, version]));
+  for (const { manifest, name, version } of tarballs.filter((tarball) => tarball.manifest)) {
+    for (const field of DEPENDENCY_FIELDS) {
+      for (const [dependency, spec] of Object.entries(manifest[field] ?? {})) {
+        if (spec !== version || !settings.packageName.test(dependency) || released.get(dependency) === spec) continue;
+        const found = released.has(dependency) ? `this release has ${dependency}@${released.get(dependency)}` : "this release does not contain it";
+        errors.push(`${name}@${version}: ${field} pins ${dependency}@${spec}, but ${found}`);
+      }
+    }
+  }
   const notes = [...movesBack].map(
     ([move, count]) => `dist-tag ${tag} moves back ${move} for ${count} package(s); test tags may move back`
   );
@@ -347,7 +362,7 @@ function dependencyOrder(items) {
   const visit = (item) => {
     if (seen.has(item.name)) return;
     seen.add(item.name);
-    for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+    for (const field of DEPENDENCY_FIELDS) {
       for (const dependency of Object.keys(item.manifest?.[field] ?? {})) {
         if (byName.has(dependency)) visit(byName.get(dependency));
       }

@@ -323,6 +323,46 @@ test("publishes dependencies of the same release first and keeps every package o
   ]);
 });
 
+test("a release contains every package of this repository that its packages pin to their own version", async () => {
+  const release = async (packages) => {
+    const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
+    directories.push(directory);
+    for (const [file, version, fields] of packages) {
+      const manifest = json({ name: `@onekeyfe/${file}`, version, ...fields });
+      writeFileSync(join(directory, `${file}.tgz`), tarball([["package/package.json", manifest]]));
+    }
+    return checkRelease({
+      tarballs: await readTarballs(directory, npm),
+      tag: "latest",
+      workflow: "package-publish.yml",
+      run: thisRun,
+      packuments: new Map(),
+      ancestry: new Map(),
+      dryRun: true,
+      semver: npm.semver,
+      settings,
+    });
+  };
+  // Packages of other repositories keep their own versions.
+  const good = await release([
+    ["hd-core", "1.2.12", { dependencies: { "@onekeyfe/hd-shared": "1.2.12", "@onekeyfe/cross-inpage-provider-core": "2.2.48" } }],
+    ["hd-shared", "1.2.12", { peerDependencies: { "@onekeyfe/react-native-ble-utils": "^0.1.6" } }],
+  ]);
+  assert.deepEqual(good.errors, []);
+  assert.equal(good.plan.length, 2);
+
+  // A package that became private or was renamed, and one left at another version.
+  const bad = await release([
+    ["hd-core", "1.2.12", { dependencies: { "@onekeyfe/hd-shared": "1.2.12" }, optionalDependencies: { "@onekeyfe/hd-transport": "1.2.12" } }],
+    ["hd-transport", "1.2.13", {}],
+  ]);
+  assert.deepEqual(bad.errors, [
+    "@onekeyfe/hd-core@1.2.12: dependencies pins @onekeyfe/hd-shared@1.2.12, but this release does not contain it",
+    "@onekeyfe/hd-core@1.2.12: optionalDependencies pins @onekeyfe/hd-transport@1.2.12, but this release has @onekeyfe/hd-transport@1.2.13",
+  ]);
+  assert.deepEqual(bad.plan, []);
+});
+
 test("rule 6: an identical published version is skipped so a failed run can be re-run", async () => {
   const first = await check();
   const { integrity } = first.plan[0];
