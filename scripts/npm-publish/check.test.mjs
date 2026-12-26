@@ -35,13 +35,13 @@ test("rule 10: callers pass the approval environment and tags of config.mjs", ()
   assert.equal(result(checkWorkflows({ "npm-publish.yml": reusable, "package-publish.yml": caller({}) }, open), "latest"), undefined);
 });
 
-test("rule 10: environment npm-publish requires another reviewer and no administrator bypass", () => {
+test("rule 10: environment npm-publish requires another reviewer", () => {
   const settings = { approval: { environment: "npm-publish", tags: ["latest", "hotfix"] } };
   const reviewers = { type: "required_reviewers", prevent_self_review: true, reviewers: [{ type: "User", reviewer: { login: "reviewer" } }] };
-  assert.deepEqual(checkApprovalEnvironment({ can_admins_bypass: false, protection_rules: [reviewers] }, settings), []);
+  // Administrators may bypass the wait; publish.mjs still requires another person's approval.
+  assert.deepEqual(checkApprovalEnvironment({ can_admins_bypass: true, protection_rules: [reviewers] }, settings), []);
   assert.deepEqual(checkApprovalEnvironment({ can_admins_bypass: true, protection_rules: [{ ...reviewers, prevent_self_review: false }] }, settings), [
     "environment npm-publish must prevent self-review",
-    "environment npm-publish must not let administrators bypass it",
   ]);
   assert.deepEqual(checkApprovalEnvironment({ can_admins_bypass: false, protection_rules: [] }, settings), [
     "environment npm-publish must require reviewers",

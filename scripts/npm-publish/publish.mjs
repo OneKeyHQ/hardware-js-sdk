@@ -230,6 +230,22 @@ export function approvalProblem({ tag, run, approvals, unread, dryRun, digest, e
   }
 }
 
+// Pins to the version of the declaring package that this release does not
+// contain. `other` is the version this release has of that package, if any.
+export function missingPins(tarballs, settings = config) {
+  const released = new Map(tarballs.filter(({ manifest }) => manifest).map(({ name, version }) => [name, version]));
+  const pins = [];
+  for (const { manifest, name, version } of tarballs.filter((tarball) => tarball.manifest)) {
+    for (const field of DEPENDENCY_FIELDS) {
+      for (const [dependency, spec] of Object.entries(manifest[field] ?? {})) {
+        if (spec !== version || !settings.packageName.test(dependency) || released.get(dependency) === spec) continue;
+        pins.push({ name, version, field, dependency, spec, other: released.get(dependency) });
+      }
+    }
+  }
+  return pins;
+}
+
 // Rules 1 to 7, 9 and 10. Returns every failure and, without failures, the plan.
 // notes describe test tags that this release moves back, where allowed, latest
 // versions whose commit was not compared and approvals that were not read.
@@ -326,18 +342,11 @@ export function checkRelease({
     }
     if (errors.length === before) plan.push({ ...tarball, action: existing ? "skip" : "publish" });
   }
-  // A package of this repository pinned to the version of the package that
-  // declares it is published with it; otherwise that version cannot be
-  // installed. Packages of other repositories have their own versions.
-  const released = new Map(tarballs.filter(({ manifest }) => manifest).map(({ name, version }) => [name, version]));
-  for (const { manifest, name, version } of tarballs.filter((tarball) => tarball.manifest)) {
-    for (const field of DEPENDENCY_FIELDS) {
-      for (const [dependency, spec] of Object.entries(manifest[field] ?? {})) {
-        if (spec !== version || !settings.packageName.test(dependency) || released.get(dependency) === spec) continue;
-        const found = released.has(dependency) ? `this release has ${dependency}@${released.get(dependency)}` : "this release does not contain it";
-        errors.push(`${name}@${version}: ${field} pins ${dependency}@${spec}, but ${found}`);
-      }
-    }
+  // A pinned version must be installable: in this release or already on npm.
+  for (const { name, version, field, dependency, spec, other } of missingPins(tarballs, settings)) {
+    if (packuments.get(dependency)?.versions?.[spec]) continue;
+    const found = other ? `this release has ${dependency}@${other} and npm does not have ${dependency}@${spec}` : "neither this release nor npm has it";
+    errors.push(`${name}@${version}: ${field} pins ${dependency}@${spec}, but ${found}`);
   }
   const notes = [...movesBack].map(
     ([move, count]) => `dist-tag ${tag} moves back ${move} for ${count} package(s); test tags may move back`
@@ -641,10 +650,14 @@ async function main() {
   const tarballs = await readTarballs(directory, npm);
   const run = await describeRun(values["source-run"], env);
   const names = [...new Set(tarballs.map(({ name }) => name).filter(Boolean))];
-  const documents = await inBatches(names, (name) => readPackument(name));
-  const packuments = new Map(names.map((name, index) => [name, documents[index]]));
+  // Packages pinned but not in this release; a normal release has none.
+  const pinned = missingPins(tarballs).map(({ dependency }) => dependency).filter((name) => !names.includes(name));
+  const read = [...names, ...new Set(pinned)];
+  const documents = await inBatches(read, (name) => readPackument(name));
+  const packuments = new Map(read.map((name, index) => [name, documents[index]]));
   const skipAncestry = tag !== "latest" || (dryRun && !env.GITHUB_TOKEN);
-  const ancestry = skipAncestry ? null : await latestAncestry(packuments, run.headSha);
+  const released = new Map(names.map((name) => [name, packuments.get(name)]));
+  const ancestry = skipAncestry ? null : await latestAncestry(released, run.headSha);
   // Rule 10: the approvals of this run. Preflight reads them from GitHub and
   // refuses a run approved before; a local dry run needs GITHUB_TOKEN for
   // that. Publish checks who approved, as the approve job recorded it.

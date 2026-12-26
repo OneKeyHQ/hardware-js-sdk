@@ -208,7 +208,6 @@ export function checkApprovalEnvironment(environment, settings = config) {
   const reviewers = (environment.protection_rules ?? []).find(({ type }) => type === "required_reviewers");
   if (!reviewers?.reviewers?.length) problems.push(`environment ${name} must require reviewers`);
   if (reviewers?.prevent_self_review !== true) problems.push(`environment ${name} must prevent self-review`);
-  if (environment.can_admins_bypass !== false) problems.push(`environment ${name} must not let administrators bypass it`);
   return problems;
 }
 
@@ -329,7 +328,7 @@ async function main() {
     results.push(["GitHub environment npm allows only the default branch, without reviewers", checkEnvironment(environment, policies)]);
     if (config.approval) {
       results.push([
-        `GitHub environment ${config.approval.environment} requires a reviewer other than the runner, with no administrator bypass`,
+        `GitHub environment ${config.approval.environment} requires a reviewer other than the runner`,
         checkApprovalEnvironment(await githubApi(`repos/${repo}/environments/${config.approval.environment}`)),
       ]);
     }

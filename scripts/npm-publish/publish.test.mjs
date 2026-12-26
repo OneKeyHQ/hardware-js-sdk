@@ -323,8 +323,8 @@ test("publishes dependencies of the same release first and keeps every package o
   ]);
 });
 
-test("a release contains every package of this repository that its packages pin to their own version", async () => {
-  const release = async (packages) => {
+test("a package pinned to the version of the package that declares it is in the release or on npm", async () => {
+  const release = async (packages, packuments = new Map()) => {
     const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
     directories.push(directory);
     for (const [file, version, fields] of packages) {
@@ -336,29 +336,31 @@ test("a release contains every package of this repository that its packages pin 
       tag: "latest",
       workflow: "package-publish.yml",
       run: thisRun,
-      packuments: new Map(),
+      packuments,
       ancestry: new Map(),
       dryRun: true,
       semver: npm.semver,
       settings,
     });
   };
-  // Packages of other repositories keep their own versions.
+  // Packages of other repositories keep their own versions, which may equal this one.
+  const external = new Map([["@onekeyfe/cross-inpage-provider-core", { versions: { "1.2.12": {} } }]]);
   const good = await release([
     ["hd-core", "1.2.12", { dependencies: { "@onekeyfe/hd-shared": "1.2.12", "@onekeyfe/cross-inpage-provider-core": "2.2.48" } }],
     ["hd-shared", "1.2.12", { peerDependencies: { "@onekeyfe/react-native-ble-utils": "^0.1.6" } }],
-  ]);
+    ["hd-web-sdk", "1.2.12", { dependencies: { "@onekeyfe/cross-inpage-provider-core": "1.2.12" } }],
+  ], external);
   assert.deepEqual(good.errors, []);
-  assert.equal(good.plan.length, 2);
+  assert.equal(good.plan.length, 3);
 
   // A package that became private or was renamed, and one left at another version.
   const bad = await release([
     ["hd-core", "1.2.12", { dependencies: { "@onekeyfe/hd-shared": "1.2.12" }, optionalDependencies: { "@onekeyfe/hd-transport": "1.2.12" } }],
     ["hd-transport", "1.2.13", {}],
-  ]);
+  ], external);
   assert.deepEqual(bad.errors, [
-    "@onekeyfe/hd-core@1.2.12: dependencies pins @onekeyfe/hd-shared@1.2.12, but this release does not contain it",
-    "@onekeyfe/hd-core@1.2.12: optionalDependencies pins @onekeyfe/hd-transport@1.2.12, but this release has @onekeyfe/hd-transport@1.2.13",
+    "@onekeyfe/hd-core@1.2.12: dependencies pins @onekeyfe/hd-shared@1.2.12, but neither this release nor npm has it",
+    "@onekeyfe/hd-core@1.2.12: optionalDependencies pins @onekeyfe/hd-transport@1.2.12, but this release has @onekeyfe/hd-transport@1.2.13 and npm does not have @onekeyfe/hd-transport@1.2.12",
   ]);
   assert.deepEqual(bad.plan, []);
 });

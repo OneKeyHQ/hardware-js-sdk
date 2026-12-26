@@ -39,7 +39,7 @@ run's own commit and keep inputs out of `run`; `package-publish.yml` passes
 `approval_environment: npm-publish` and `approval_tags: latest hotfix`), no npm token
 or `whoami` in tracked files, the package manifests (rules 4 and 5), that every package exists on
 npm, GitHub environment `npm` (only `onekey`, no reviewers), environment `npm-publish`
-(reviewers, no self-review, no administrator bypass), the `onekey` approval rule (approval of
+(reviewers, no self-review), the `onekey` approval rule (approval of
 the most recent push by someone else), and that from each package's first Trusted Publishing
 version on, every version of the last 7 days came from Trusted Publishing. It needs the
 workspace install (for `yaml`); GitHub is read with `gh` unless `GITHUB_TOKEN` is set.
