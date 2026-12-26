@@ -90,7 +90,7 @@ App 的正式版、热更新和 patch 版只用 `latest` 或 `hotfix` 的 SDK，
     没查；GitHub 重跑时会清空这份列表，这一条只防 GitHub 改成保留。
 
 另外，包把本仓库的另一个包固定在自己的版本上（`dependencies`、`optionalDependencies`、
-`peerDependencies`）时，那个包也必须在这批里，版本相同。
+`peerDependencies`）时，这个版本必须在这批里，或者 npm 上已经有。
 
 发布后每 15 秒回查一次，最多 10 分钟：版本存在、内容一致、发布者是 Trusted Publishing、有
 provenance、标签正确、tarball 能下载；测试版不能占 `latest`。
