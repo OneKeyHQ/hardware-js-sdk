@@ -28,13 +28,8 @@ jobs:
         uses: actions/setup-node@v3
         with:
           node-version: ${{ matrix.node-version }}
-          registry-url: 'https://npm.pkg.github.com'
-          always-auth: true
-          scope: '@onekeyhq'
 
       - name: Install Dependency
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           yarn
           yarn bootstrap
@@ -43,3 +38,10 @@ jobs:
 
       - name: Run Unit Tests
         run: yarn test
+
+      # PR authors cannot change GitHub settings or npm history, so PRs check
+      # only the repository files; npm-publish-check checks the rest daily.
+      - name: Check npm publishing files
+        run: |
+          node --test scripts/npm-publish/*.test.mjs
+          node scripts/npm-publish/check.mjs --files-only

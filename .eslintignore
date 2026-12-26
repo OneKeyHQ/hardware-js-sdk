@@ -22,3 +22,6 @@ packages/hwk-trezor-transport-common/
 packages/hwk-trezor-transport-web/
 packages/hwk-trezor-type-utils/
 packages/hwk-trezor-utils/
+# Shared verbatim with OneKeyHQ/app-modules (npm Trusted Publishing); keep its formatting.
+scripts/npm-publish/
+.skillshare/skills/verify/scripts/

@@ -46,6 +46,11 @@
 2. [EVM 与 EIP-7702](./business/evm.md)
 3. [设备能力矩阵](./device/capabilities.md)
 
+### 发布 npm 包
+
+1. [npm 发包](./maintenance/npm-release.md)
+2. `.skillshare/skills/hardware-release` 和 `.skillshare/skills/verify`
+
 ### 维护 AI Agent 规范
 
 1. [Agent 工作流维护](./maintenance/agent-workflow.md)
@@ -73,6 +78,7 @@
 | 设计 | [Pro2 资源更新架构设计](./design/pro2-resource-update/README.md)   | 自描述 RESC ZIP、路径校验和按需传输             |
 | 测试 | [Pro2 BLE 性能](./testing/pro2-ble-performance.md)                 | 真机测速、参数结论和优化方向                    |
 | 维护 | [Agent 工作流维护](./maintenance/agent-workflow.md)                | 指令、Skill、命令模板和校验入口                 |
+| 维护 | [npm 发包](./maintenance/npm-release.md)                           | 版本、标签、Trusted Publishing、审批和检查      |
 
 ## 文档边界
 
