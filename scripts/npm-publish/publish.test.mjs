@@ -444,11 +444,20 @@ test("the check after publishing waits until npm serves the tarball", async () =
   const requests = [];
   const answer = (status) => async (url, options) => {
     requests.push(`${options.method} ${url}`);
+    assert.equal(options.redirect, "manual");
     return new Response(null, { status });
   };
   assert.equal(await tarballProblem(document, item, answer(200)), undefined);
   assert.equal(await tarballProblem(document, item, answer(404)), "the tarball cannot be downloaded yet (HTTP 404)");
-  assert.deepEqual(requests, [`HEAD ${tarball}`, `HEAD ${tarball}`]);
+  // A redirect is not followed; it is the status it is.
+  assert.equal(await tarballProblem(document, item, answer(302)), "the tarball cannot be downloaded yet (HTTP 302)");
+  assert.deepEqual(requests, [`HEAD ${tarball}`, `HEAD ${tarball}`, `HEAD ${tarball}`]);
+  // Addresses outside the registry, look-alikes included, are never requested.
+  for (const elsewhere of ["https://example.com/hd-core-1.2.12.tgz", "https://registry.npmjs.org.example.com/hd-core-1.2.12.tgz"]) {
+    const other = { versions: { "1.2.12": { dist: { tarball: elsewhere } } } };
+    assert.equal(await tarballProblem(other, item, answer(200)), "npm lists the tarball outside https://registry.npmjs.org/");
+  }
+  assert.equal(requests.length, 3);
 });
 
 test("rule 10: publish takes the approvals that the approve job recorded", () => {

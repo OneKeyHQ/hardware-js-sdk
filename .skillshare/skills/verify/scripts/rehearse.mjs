@@ -33,7 +33,7 @@ const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDependenc
 const WORKFLOW = "package-publish.yml";
 const repo = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
 const { default: config } = await import(join(repo, "scripts/npm-publish/config.mjs"));
-const { githubApi, locateNpm, readPackument } = await import(join(repo, "scripts/npm-publish/publish.mjs"));
+const { githubApi, locateNpm, onRegistry, readPackument } = await import(join(repo, "scripts/npm-publish/publish.mjs"));
 
 const started = Date.now();
 const { values } = parseArgs({ options: { evidence: { type: "string" }, versions: { type: "string" } } });
@@ -122,7 +122,9 @@ async function download(name, wanted, into) {
   if (!latest || latest === config.placeholderVersion) return { isNew: true };
   const version = document.versions[wanted] ? wanted : latest;
   const meta = document.versions[version];
-  const bytes = Buffer.from(await (await fetch(meta.dist.tarball, { signal: AbortSignal.timeout(60_000) })).arrayBuffer());
+  if (!onRegistry(meta.dist.tarball)) throw new Error(`${name}@${version}: npm lists the tarball outside ${config.registry}`);
+  const response = await fetch(meta.dist.tarball, { redirect: "error", signal: AbortSignal.timeout(60_000) });
+  const bytes = Buffer.from(await response.arrayBuffer());
   if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== meta.dist.integrity) {
     throw new Error(`${name}@${version}: download does not match npm's integrity`);
   }

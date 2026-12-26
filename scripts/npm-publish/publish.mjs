@@ -21,6 +21,10 @@
 //
 // Tarballs are read with the pacote and semver of the npm on PATH, the npm that
 // publishes them, so the checks see exactly what npm sends.
+//
+// It connects only to config.registry, the GitHub API (api.github.com, or the
+// gh CLI) and the OIDC endpoint of the GitHub runner; npm publish itself also
+// uses Sigstore for provenance.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -406,11 +410,20 @@ export function publishedProblem(document, item, tag) {
   if (tag !== "latest" && tags.latest === item.version) return "latest points at this test version";
 }
 
+// npm lists the address of each tarball; only addresses on the registry are
+// requested. config.registry ends in a slash, so a prefix check is enough.
+export const onRegistry = (url, registry = config.registry) => typeof url === "string" && url.startsWith(registry);
+
 // npm can list a version minutes before its tarball can be downloaded.
 export async function tarballProblem(document, item, request = fetch) {
   const url = document?.versions?.[item.version]?.dist?.tarball;
   if (!url) return "npm lists no tarball";
-  const response = await request(url, { method: "HEAD", signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS) });
+  if (!onRegistry(url)) return `npm lists the tarball outside ${config.registry}`;
+  const response = await request(url, {
+    method: "HEAD",
+    redirect: "manual",
+    signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
+  });
   if (response.status !== 200) return `the tarball cannot be downloaded yet (HTTP ${response.status})`;
 }
 
