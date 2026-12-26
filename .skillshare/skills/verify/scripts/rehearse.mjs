@@ -223,6 +223,19 @@ function differences(ours, theirs, workspaceNames) {
   });
 }
 
+// The directories of the workspace packages a package depends on, and of
+// theirs: bundles contain dependencies of dependencies.
+function workspaceDependencies(manifest, seen = new Set()) {
+  for (const field of DEPENDENCY_FIELDS) {
+    for (const dependency of Object.keys(manifest[field] ?? {})) {
+      if (!workspaces.has(dependency) || seen.has(dependency)) continue;
+      seen.add(dependency);
+      workspaceDependencies(JSON.parse(readFileSync(join(repo, workspaces.get(dependency), "package.json"), "utf8")), seen);
+    }
+  }
+  return [...seen].map((dependency) => workspaces.get(dependency));
+}
+
 // SAME: every file matches npm. CHANGED: files differ and the package, a
 // workspace dependency or a build input changed since npm's gitHead. NEW: not
 // on npm yet. Anything else fails.
@@ -234,10 +247,7 @@ function compareOne({ name, manifestPath, manifest }, ours, theirs, workspaceNam
   const since = `${theirs.version} (${theirs.gitHead?.slice(0, 9) ?? "no gitHead"})`;
   if (!found.length) return `SAME    ${name}: ${listFiles(ours).length} files identical to ${theirs.version}`;
   if (!/^[0-9a-f]{40}$/.test(theirs.gitHead ?? "")) return `FAIL    ${name}: differs from ${since}: ${found.join(", ")}`;
-  const dependencies = DEPENDENCY_FIELDS.flatMap((field) => Object.keys(manifest[field] ?? {}))
-    .filter((dependency) => workspaces.has(dependency))
-    .map((dependency) => workspaces.get(dependency));
-  const inputs = [...new Set([dirname(manifestPath), ...dependencies, ...BUILD_INPUTS])];
+  const inputs = [...new Set([dirname(manifestPath), ...workspaceDependencies(manifest), ...BUILD_INPUTS])];
   const diff = spawnSync("git", ["diff", "--name-only", "-z", theirs.gitHead, head, "--", ...inputs], { cwd: repo, encoding: "utf8" });
   if (diff.status !== 0) return `FAIL    ${name}: commit ${theirs.gitHead} is not in this clone; run git fetch origin`;
   const files = diff.stdout.split("\0").filter(Boolean);
@@ -307,12 +317,16 @@ async function developmentRuns() {
 // Rule 10 needs the approvals of this run, and a local run has none. Loaded
 // into publish.mjs with --import: answers the approvals of run 1 from
 // REHEARSAL_APPROVALS and reads the rest of the GitHub API with the gh CLI,
-// without the placeholder GITHUB_TOKEN.
+// without the placeholder GITHUB_TOKEN. It answers every commit comparison
+// with "ahead": the rehearsal plays a release from the default branch, while
+// a local commit is unknown to GitHub or lacks the commit of latest, and rule 7
+// has its own unit tests.
 const approvalsPreload = `import { execFileSync } from "node:child_process";
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, options) => {
   const { origin, pathname, search } = new URL(String(url));
   if (origin !== "https://api.github.com") return realFetch(url, options);
+  if (/^\\/repos\\/[^/]+\\/[^/]+\\/compare\\//.test(pathname)) return Response.json({ status: "ahead" });
   if (/^\\/repos\\/[^/]+\\/[^/]+\\/actions\\/runs\\/1\\/approvals$/.test(pathname)) {
     return Response.json(JSON.parse(process.env.REHEARSAL_APPROVALS));
   }
