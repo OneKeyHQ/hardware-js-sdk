@@ -41,6 +41,7 @@ const MIN_NPM = "11.5.1";
 // Check immediately, then every 15 seconds for 10 minutes.
 const VERIFY_ATTEMPTS = 41;
 const VERIFY_INTERVAL_MS = 15_000;
+const REGISTRY_TIMEOUT_MS = 30_000;
 
 // The first npm on PATH, with the pacote and semver it bundles.
 export function locateNpm(env = process.env) {
@@ -400,11 +401,19 @@ export function publishedProblem(document, item, tag) {
   if (tag !== "latest" && tags.latest === item.version) return "latest points at this test version";
 }
 
+// npm can list a version minutes before its tarball can be downloaded.
+export async function tarballProblem(document, item, request = fetch) {
+  const url = document?.versions?.[item.version]?.dist?.tarball;
+  if (!url) return "npm lists no tarball";
+  const response = await request(url, { method: "HEAD", signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS) });
+  if (response.status !== 200) return `the tarball cannot be downloaded yet (HTTP ${response.status})`;
+}
+
 // `?write=true` skips npm's CDN, which can serve hours-old documents.
 export async function readPackument(name, registry = config.registry) {
   const response = await fetch(`${registry.replace(/\/?$/, "/")}${encodeURIComponent(name)}?write=true`, {
     headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
   });
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`npm returned HTTP ${response.status} for ${name}`);
@@ -651,7 +660,8 @@ async function main() {
     if (attempt > 1) await sleep(VERIFY_INTERVAL_MS);
     const found = await inBatches(pending, async (item) => {
       try {
-        return publishedProblem(await readPackument(item.name), item, tag);
+        const document = await readPackument(item.name);
+        return publishedProblem(document, item, tag) ?? (await tarballProblem(document, item));
       } catch (error) {
         return error.message;
       }

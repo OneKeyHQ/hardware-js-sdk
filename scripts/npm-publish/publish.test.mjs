@@ -14,6 +14,7 @@ import {
   manifestProblems,
   readTarballs,
   reviewSummary,
+  tarballProblem,
 } from "./publish.mjs";
 
 const npm = locateNpm();
@@ -433,4 +434,18 @@ test("rule 8: a package without Trusted Publishing is refused before anything is
   // Only a dry run may go without a GitHub OIDC token.
   assert.match((await checkTrustedPublishing(["@onekeyfe/ready"], { env: {} })).errors[0], /rule 8: no GitHub OIDC token/);
   assert.deepEqual((await checkTrustedPublishing(["@onekeyfe/ready"], { env: {}, dryRun: true })).errors, []);
+});
+
+test("the check after publishing waits until npm serves the tarball", async () => {
+  const item = { version: "1.2.12" };
+  const tarball = "https://registry.npmjs.org/@onekeyfe/hd-core/-/hd-core-1.2.12.tgz";
+  const document = { versions: { "1.2.12": { dist: { tarball } } } };
+  const requests = [];
+  const answer = (status) => async (url, options) => {
+    requests.push(`${options.method} ${url}`);
+    return new Response(null, { status });
+  };
+  assert.equal(await tarballProblem(document, item, answer(200)), undefined);
+  assert.equal(await tarballProblem(document, item, answer(404)), "the tarball cannot be downloaded yet (HTTP 404)");
+  assert.deepEqual(requests, [`HEAD ${tarball}`, `HEAD ${tarball}`]);
 });

@@ -88,7 +88,7 @@ App 的正式版、热更新和 patch 版只用 `latest` 或 `hotfix` 的 SDK，
     没查。
 
 发布后每 15 秒回查一次，最多 10 分钟：版本存在、内容一致、发布者是 Trusted Publishing、有
-provenance、标签正确；测试版不能占 `latest`。
+provenance、标签正确、tarball 能下载；测试版不能占 `latest`。
 
 ## 失败了怎么办
 
