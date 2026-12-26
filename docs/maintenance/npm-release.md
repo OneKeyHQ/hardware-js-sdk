@@ -57,8 +57,9 @@ App 的正式版、热更新和 patch 版只用 `latest` 或 `hotfix` 的 SDK，
 
 发布使用 npm Trusted Publishing，仓库里没有 npm token。npm 上每个包只信任一个身份：本仓库、
 `package-publish.yml`、environment `npm`，只允许 `npm publish`。environment `npm` 只放行
-`onekey`，不设审批人；审批只在 `npm-publish` 上做，它要求另一个人批准，禁止自批，管理员
-不能跳过。CI 不能改 dist-tag，`latest` 指错了由 npm 所有者用 2FA 手动改。
+`onekey`，不设审批人；审批只在 `npm-publish` 上做，它要求另一个人批准，禁止自批。管理员
+可以跳过等待，但跳过的人仍不能独自发布：`publish.mjs` 要求发起人以外的人批准（规则 10）。
+CI 不能改 dist-tag，`latest` 指错了由 npm 所有者用 2FA 手动改。
 
 ## 发布脚本拒绝什么
 
@@ -159,7 +160,7 @@ npm 要求包先存在才能建 Trusted Publishing 配置，创建包要 2FA：
 
 `npm-publish-check` 每天运行 [`check.mjs`](../../scripts/npm-publish/check.mjs)：workflow 和
 包文件（包括调用方传的 `approval_environment`、`approval_tags` 和配置一致）、每个包在 npm 上
-存在、environment `npm` 和 `npm-publish` 的设置（有审批人、禁止自批、管理员不能跳过）、`onekey`
+存在、environment `npm` 和 `npm-publish` 的设置（有审批人、禁止自批）、`onekey`
 的审批规则，
 以及每个包从第一个 Trusted Publishing 版本起，最近 7 天的版本都由它发布。每个 PR 在 `lint`
 workflow 里跑单元测试和 `check.mjs --files-only`。
