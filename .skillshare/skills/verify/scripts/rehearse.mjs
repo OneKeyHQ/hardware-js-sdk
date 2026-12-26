@@ -366,8 +366,9 @@ async function dryRuns(tags, { stable, alpha, hotfix, older }) {
   ];
 
   // Rule 10 in order: preflight returns the digest, then the real run takes
-  // only those tarballs. Approvals come from the preload; GITHUB_TOKEN is a
-  // placeholder that never leaves this machine.
+  // only those tarballs, with the approvals the approve job recorded
+  // (--approvals). The API list comes from the preload; GitHub empties it on a
+  // re-run. GITHUB_TOKEN is a placeholder that never leaves this machine.
   const preload = join(temp, "approvals-preload.mjs");
   writeFileSync(preload, approvalsPreload);
   const withApprovals = (caseEnv, approvals) => ({
@@ -386,11 +387,15 @@ async function dryRuns(tags, { stable, alpha, hotfix, older }) {
   if (digest) {
     const replaced = replaceOne("latest", "replaced");
     const expect = ["--tag", "latest", "--expect-digest", digest];
+    const recorded = [...expect, "--approvals", JSON.stringify(reviewer)];
     cases.push(
       ["refused-preflight-after-approval", "latest", ["--tag", "latest", ...dryRun], withApprovals(base, reviewer), /rule 10: this run was already approved in environment npm-publish/],
       // Every check but rule 8 passes: nothing else refuses the approved tarballs.
-      ["real-latest-with-the-preflight-digest", "latest", expect, withApprovals(real, reviewer), /rule 8: no GitHub OIDC token/, null, /rule (?!8:)\d+:/],
-      [`refused-real-latest-with-${replaced}-replaced`, "sets/replaced", expect, withApprovals(real, reviewer), /rule 10: these tarballs \(digest [0-9a-f]{12}\) are not the ones preflight checked/],
+      ["real-latest-with-the-preflight-digest", "latest", recorded, withApprovals(real, reviewer), /rule 8: no GitHub OIDC token/, null, /rule (?!8:)\d+:/],
+      // Re-run failed jobs: the API lists no approval, the recorded one counts.
+      ["real-latest-re-run-with-the-recorded-approval", "latest", recorded, withApprovals(real, []), /rule 8: no GitHub OIDC token/, null, /rule (?!8:)\d+:/],
+      ["refused-real-latest-without-recorded-approvals", "latest", expect, withApprovals(real, reviewer), /rule 10: could not read the approvals of this run: the approve job recorded no approvals/],
+      [`refused-real-latest-re-run-with-${replaced}-replaced`, "sets/replaced", recorded, withApprovals(real, []), /rule 10: these tarballs \(digest [0-9a-f]{12}\) are not the ones preflight checked/],
     );
   }
 

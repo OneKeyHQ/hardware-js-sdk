@@ -2,7 +2,7 @@
 // the registry afterwards. One failed check publishes nothing.
 //
 //   node scripts/npm-publish/publish.mjs <tarball-dir> --tag <dist-tag>
-//     [--source-run <run-id>] [--dry-run [--workflow <file>] | --expect-digest <digest>]
+//     [--source-run <run-id>] [--dry-run [--workflow <file>] | --expect-digest <digest> --approvals <json>]
 //
 // --source-run names another run that built the tarballs.
 // --dry-run runs every check and publishes nothing. Outside GitHub Actions set
@@ -11,6 +11,9 @@
 // GITHUB_TRIGGERING_ACTOR.
 // --expect-digest is the digest of the tarballs that the dry run before the
 // approval checked; tags that need approval publish only those tarballs.
+// --approvals is the JSON list of approvals that the approve job recorded.
+// GitHub lists only the approvals of the current attempt, so a real run takes
+// them from there and not from the API.
 // Without a GitHub OIDC token only a dry run may skip the Trusted Publishing
 // check. Without GITHUB_TOKEN a dry run does not read approvals. In GitHub
 // Actions a dry run writes what a reviewer needs to the run summary and the
@@ -167,6 +170,8 @@ export function batchDigest(tarballs) {
 // approved, since publish would reuse that approval for whatever preflight
 // checks now. The publish job then takes only tarballs with preflight's digest.
 // Adds errors; returns a note when a dry run did not read the approvals.
+// GitHub may keep or drop the approvals of earlier attempts; either way a
+// tarball counts only with preflight's digest and an approval recorded with it.
 export function approvalProblem({ tag, run, approvals, unread, dryRun, digest, expectDigest, workflow, settings = config, errors }) {
   const approval = settings.approval;
   if (!approval?.tags.includes(tag)) return;
@@ -409,6 +414,19 @@ export async function tarballProblem(document, item, request = fetch) {
   if (response.status !== 200) return `the tarball cannot be downloaded yet (HTTP ${response.status})`;
 }
 
+// Rule 10: the approvals the approve job recorded, as GitHub lists them.
+// Missing, empty or invalid counts as not read.
+export function parseApprovals(text) {
+  let approvals;
+  try {
+    approvals = JSON.parse(text || "null");
+  } catch {
+    return { unread: "the approve job recorded invalid JSON" };
+  }
+  if (!Array.isArray(approvals) || approvals.length === 0) return { unread: "the approve job recorded no approvals" };
+  return { approvals };
+}
+
 // `?write=true` skips npm's CDN, which can serve hours-old documents.
 export async function readPackument(name, registry = config.registry) {
   const response = await fetch(`${registry.replace(/\/?$/, "/")}${encodeURIComponent(name)}?write=true`, {
@@ -566,16 +584,19 @@ async function main() {
       "dry-run": { type: "boolean", default: false },
       workflow: { type: "string" },
       "expect-digest": { type: "string", default: "" },
+      approvals: { type: "string", default: "" },
     },
   });
   const [directory] = positionals;
   const { tag } = values;
   const dryRun = values["dry-run"];
   if (!directory || !tag) {
-    throw new Error("Usage: publish.mjs <tarball-dir> --tag <dist-tag> [--source-run <id>] [--dry-run | --expect-digest <digest>]");
+    throw new Error("Usage: publish.mjs <tarball-dir> --tag <dist-tag> [--source-run <id>] [--dry-run | --expect-digest <digest> --approvals <json>]");
   }
   const expectDigest = values["expect-digest"];
-  if (expectDigest && dryRun) throw new Error("--expect-digest is only for a real run; a dry run computes the digest");
+  if ((expectDigest || values.approvals) && dryRun) {
+    throw new Error("--expect-digest and --approvals are only for a real run; a dry run reads approvals from GitHub");
+  }
   if (values.workflow && !dryRun) {
     throw new Error("--workflow is only for --dry-run; a real run uses GITHUB_WORKFLOW_REF");
   }
@@ -596,11 +617,11 @@ async function main() {
   const packuments = new Map(names.map((name, index) => [name, documents[index]]));
   const skipAncestry = tag !== "latest" || (dryRun && !env.GITHUB_TOKEN);
   const ancestry = skipAncestry ? null : await latestAncestry(packuments, run.headSha);
-  // Rule 10: the approvals of this run. Preflight refuses a run approved
-  // before; publish checks who approved. A local dry run needs GITHUB_TOKEN.
-  let approvals;
-  let unread;
-  if (config.approval?.tags.includes(tag) && (!dryRun || env.GITHUB_TOKEN)) {
+  // Rule 10: the approvals of this run. Preflight reads them from GitHub and
+  // refuses a run approved before; a local dry run needs GITHUB_TOKEN for
+  // that. Publish checks who approved, as the approve job recorded it.
+  let { approvals, unread } = dryRun ? {} : parseApprovals(values.approvals);
+  if (config.approval?.tags.includes(tag) && dryRun && env.GITHUB_TOKEN) {
     try {
       approvals = await githubApi(`repos/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}/approvals`);
       if (!Array.isArray(approvals)) throw new Error(`run ${env.GITHUB_RUN_ID} has no approvals list`);

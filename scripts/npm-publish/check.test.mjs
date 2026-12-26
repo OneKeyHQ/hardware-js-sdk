@@ -95,7 +95,7 @@ test("environment npm in any case, environment expressions and code the publish 
     "npm-publish.yml must not set env for every job",
     "npm-publish.yml must not set defaults for every job",
     "npm-publish.yml publish step 1 sets shell",
-    "npm-publish.yml publish step 1 sets env NODE_OPTIONS; only DIST_TAG, SOURCE_RUN_ID, GITHUB_TOKEN, EXPECT_DIGEST are allowed",
+    "npm-publish.yml publish step 1 sets env NODE_OPTIONS; only DIST_TAG, SOURCE_RUN_ID, GITHUB_TOKEN, EXPECT_DIGEST, APPROVALS are allowed",
     "npm-publish.yml publish step 2 sets env to something other than a list of variables",
     "npm-publish.yml publish job must not set container, services, env or defaults",
   ]);

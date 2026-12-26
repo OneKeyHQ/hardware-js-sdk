@@ -6,8 +6,9 @@ name: npm-publish
 # branch with this run's ID, waits for it and reports the result here.
 # Callers upload their tarballs as the artifact npm-tarballs. Tags in
 # approval_tags first pass every check (preflight), then wait for a reviewer in
-# approval_environment; publish.mjs checks who started and who approved, and
-# that publish takes the tarballs preflight checked (rule 10).
+# approval_environment; publish.mjs checks who started and who approved, as
+# approve recorded it, and that publish takes the tarballs preflight checked
+# (rule 10).
 on:
   workflow_call:
     inputs:
@@ -108,7 +109,9 @@ jobs:
   # check first, so a refused release does not wait for a reviewer, and writes
   # what the reviewer approves to the run summary. Its digest names the
   # tarballs; a job that is not re-run keeps its outputs, so Re-run failed
-  # jobs after a failed publish still passes the approved digest.
+  # jobs after a failed publish still passes the approved digest. It refuses a
+  # run that is already approved; GitHub lists only the approvals of the
+  # current attempt, so this only guards against GitHub keeping them.
   preflight:
     if: >-
       ${{ inputs.approval_environment &&
@@ -144,17 +147,32 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/npm-publish/publish.mjs "$RUNNER_TEMP/npm-tarballs" --tag "$DIST_TAG" --source-run "$SOURCE_RUN_ID" --dry-run
 
+  # GitHub lists only the approvals of the current attempt, so a re-run of
+  # publish alone would find none. This job records them as its output, which
+  # it keeps until it runs again.
   approve:
     needs: preflight
     if: ${{ needs.preflight.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: ${{ inputs.approval_environment }}
-    permissions: {}
+    permissions:
+      actions: read
+    outputs:
+      approvals: ${{ steps.record.outputs.approvals }}
     steps:
       - name: Record the approval
+        id: record
         env:
           DIST_TAG: ${{ inputs.dist_tag }}
-        run: echo "Approved for npm $DIST_TAG; publish checks who approved." >> "$GITHUB_STEP_SUMMARY"
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        # No pipe: bash -e has no pipefail, and a failed read must fail the job.
+        run: |
+          approvals=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/approvals" \
+            --jq 'map({state, environments: [.environments[] | {name}], user: {login: .user.login}}) | tojson')
+          echo "approvals=$approvals" >> "$GITHUB_OUTPUT"
+          echo "Approved for npm $DIST_TAG; publish checks who approved." >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     needs: [preflight, approve]
@@ -200,5 +218,7 @@ jobs:
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
           # Empty when preflight was skipped; tags that need approval refuse that.
           EXPECT_DIGEST: ${{ needs.preflight.outputs.digest }}
+          # Empty when approve was skipped; tags that need approval refuse that.
+          APPROVALS: ${{ needs.approve.outputs.approvals }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/npm-publish/publish.mjs "$RUNNER_TEMP/npm-tarballs" --tag "$DIST_TAG" --source-run "$SOURCE_RUN_ID" --expect-digest "$EXPECT_DIGEST"
+        run: node scripts/npm-publish/publish.mjs "$RUNNER_TEMP/npm-tarballs" --tag "$DIST_TAG" --source-run "$SOURCE_RUN_ID" --expect-digest "$EXPECT_DIGEST" --approvals "$APPROVALS"

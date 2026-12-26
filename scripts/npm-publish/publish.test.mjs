@@ -12,6 +12,7 @@ import {
   checkTrustedPublishing,
   locateNpm,
   manifestProblems,
+  parseApprovals,
   readTarballs,
   reviewSummary,
   tarballProblem,
@@ -448,4 +449,13 @@ test("the check after publishing waits until npm serves the tarball", async () =
   assert.equal(await tarballProblem(document, item, answer(200)), undefined);
   assert.equal(await tarballProblem(document, item, answer(404)), "the tarball cannot be downloaded yet (HTTP 404)");
   assert.deepEqual(requests, [`HEAD ${tarball}`, `HEAD ${tarball}`]);
+});
+
+test("rule 10: publish takes the approvals that the approve job recorded", () => {
+  const recorded = approvedBy("reviewer");
+  assert.deepEqual(parseApprovals(JSON.stringify(recorded)), { approvals: recorded });
+  for (const text of ["", "[]", "{}", "null"]) {
+    assert.deepEqual(parseApprovals(text), { unread: "the approve job recorded no approvals" }, text);
+  }
+  assert.deepEqual(parseApprovals("[{"), { unread: "the approve job recorded invalid JSON" });
 });

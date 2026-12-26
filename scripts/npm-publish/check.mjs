@@ -25,7 +25,7 @@ const allowedCheckoutRefs = new Set(["${{ github.sha }}"]);
 const approvalEnvironment = "${{ inputs.approval_environment }}";
 // The only variables the publish step reads; others, such as NODE_OPTIONS,
 // could load code into the job that holds the OIDC token.
-const publishStepEnv = new Set(["DIST_TAG", "SOURCE_RUN_ID", "GITHUB_TOKEN", "EXPECT_DIGEST"]);
+const publishStepEnv = new Set(["DIST_TAG", "SOURCE_RUN_ID", "GITHUB_TOKEN", "EXPECT_DIGEST", "APPROVALS"]);
 const tokenPattern = /NPM_TOKEN|NODE_AUTH_TOKEN|npm whoami/;
 // History that may name old tokens, and this checker's own pattern.
 const tokenScanExclusions = new Set(["CHANGELOG.md", "scripts/npm-publish/check.mjs"]);

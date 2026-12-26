@@ -81,10 +81,12 @@ One command, about 10 minutes. In a temporary worktree of `HEAD` it:
   without a GitHub OIDC token, which rule 8 must refuse before anything is published. Without
   `GITHUB_TOKEN` the dry runs skip the older-code check of rule 7 and do not read approvals
   (rule 10), so `latest` and `hotfix` say the earlier approvals were not checked;
-- replays rule 10 in order, with approvals of this run supplied by a preload: preflight of
-  `latest` writes the tarball digest; preflight of a run that was already approved is refused;
-  a real `latest` with that digest and an approval is refused only by rule 8; with one package
-  replaced after preflight, it is refused by rule 10 before anything is published;
+- replays rule 10 in order, with the API's approvals of this run supplied by a preload:
+  preflight of `latest` writes the tarball digest; preflight of a run that was already approved
+  is refused; a real `latest` with that digest and the approvals `approve` recorded
+  (`--approvals`) is refused only by rule 8, also when the API lists none after a re-run;
+  without recorded approvals it is refused by rule 10; with one package replaced after
+  preflight, it is refused by rule 10 before anything is published;
 - runs the unit tests with one bad example per refusal rule.
 
 It prints a PASS / FAIL / NOT RUN table, saves it with every log under
@@ -132,10 +134,11 @@ the `hotfix/*` branch's `npm-publish.yml` to the branch under test, as above; th
 the branch under test is the one that stops at `preflight` and `approve`, with the review
 summary. After the merge, use `origin/onekey` and edit nothing; the run on `onekey` stops there. Approved only by the
 developer who started the `hotfix/*` run, `publish` must refuse it under rule 10 and publish
-nothing. In that run, **Re-run failed jobs** once: `publish` must again refuse only the
-approver, not the digest, because `preflight` keeps its output. Then **Re-run all jobs**:
-`preflight` must refuse the run because it was already approved. Re-run the failed jobs of the
-`hotfix/*` run and have someone else approve: it must publish. Record every run URL.
+nothing. In that run, **Re-run failed jobs** once: `publish` must refuse it again for the same
+approver, not for the digest, because `preflight` and `approve` keep their outputs. Then
+**Re-run all jobs**: every check runs again and `approve` waits for a new approval. Have someone
+else approve it: it must publish. Then re-run only the job `publish` of that run: it must pass,
+with every package skipped. Record every run URL.
 
 ## 4. Simulate a stolen account (pushes a branch; ask first)
 
