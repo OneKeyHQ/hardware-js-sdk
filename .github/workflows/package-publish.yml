@@ -16,13 +16,8 @@ on:
         required: true
         default: 'next'
         type: string
-      relay_ref:
-        description: 'Branch whose workflow publishes a test release. Leave empty for onekey; set only to test publishing changes before merge.'
-        required: false
-        default: ''
-        type: string
       source_run_id:
-        description: 'Set by the relay job. Leave empty.'
+        description: 'Filled in automatically. Leave empty.'
         required: false
         default: ''
         type: string
@@ -130,7 +125,6 @@ jobs:
     with:
       dist_tag: ${{ needs.build.outputs.dist_tag || inputs.prerelease_dist_tag }}
       source_run_id: ${{ inputs.source_run_id || '' }}
-      relay_ref: ${{ inputs.relay_ref || '' }}
       approval_environment: npm-publish
       approval_tags: latest hotfix
       dist_tag_input: prerelease_dist_tag

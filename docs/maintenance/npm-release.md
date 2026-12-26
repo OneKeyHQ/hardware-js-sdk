@@ -32,8 +32,8 @@ App 的正式版、热更新和 patch 版只用 `latest` 或 `hotfix` 的 SDK，
 ## 怎么发
 
 在 GitHub Actions 里对要发的分支点 **Run workflow**，workflow 是 `publish-npm-packages`
-（文件 `package-publish.yml`），按需要填 `prerelease_dist_tag`。另外两个输入项只给测试发布流程
-用：`relay_ref` 在合并前测试发包改动时填 PR 分支，`source_run_id` 由 relay 填，留空。
+（文件 `package-publish.yml`），按需要填 `prerelease_dist_tag`。另一个输入项 `source_run_id`
+自动填写，留空。
 
 1. `build` job 读版本、按上表检查分支和标签、跑发包脚本的单元测试、安装依赖、`yarn bootstrap`，
    再用 [`build-npm-tarballs.mjs`](../../scripts/build-npm-tarballs.mjs) 跑 `lerna run build`，

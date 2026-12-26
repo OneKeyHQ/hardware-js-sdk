@@ -100,11 +100,14 @@ publishes that number next is refused. Do not take `<next release>-verify.N` eit
 ranks `1.2.12-verify.1` above every `1.2.12-alpha.N`, so `^1.2.12-alpha.1` would install it.
 
 Set the version on a throwaway branch based on the branch under test, with `yarn update-version
-<version> --yes`, and commit it. Trigger the workflow as a developer would, with `relay_ref` set
-to the branch under test until it merges:
+<version> --yes`, and commit it. Until the branch under test merges, the throwaway branch also
+sets `RELAY_REF` in its own `.github/workflows/npm-publish.yml` to the branch under test, so the
+run it starts uses the publishing files under test, and environment `npm` must allow that branch
+for the time of the test; remove it from the environment afterwards. After the merge nothing
+needs editing. Trigger the workflow as a developer would:
 
 ```sh
-gh workflow run package-publish.yml --ref <throwaway branch> -f prerelease_dist_tag=verify -f relay_ref=<branch under test>
+gh workflow run package-publish.yml --ref <throwaway branch> -f prerelease_dist_tag=verify
 ```
 
 Watch both runs: the branch run and the run it starts. Then check npm for every public package:
@@ -124,10 +127,10 @@ afterwards. Record the run URLs and the `npm view` output.
 Then the approval path (rule 10), once: follow "旧版本线的热修复" in
 `docs/maintenance/npm-release.md` from `v1.2.11` on a `hotfix/*` branch and publish
 `1.2.11-hotfix.0` without code changes. Until the branch under test merges, take the files from
-it instead of `origin/onekey` (`git checkout <branch under test> -- ...`), and trigger with
-`-f relay_ref=<branch under test>` as above; the relayed run on the branch under test is the one
-that stops at `preflight` and `approve`, with the review summary. After the merge, use
-`origin/onekey` and no `relay_ref`; the run on `onekey` stops there. Approved only by the
+it instead of `origin/onekey` (`git checkout <branch under test> -- ...`) and set `RELAY_REF` in
+the `hotfix/*` branch's `npm-publish.yml` to the branch under test, as above; the relayed run on
+the branch under test is the one that stops at `preflight` and `approve`, with the review
+summary. After the merge, use `origin/onekey` and edit nothing; the run on `onekey` stops there. Approved only by the
 developer who started the `hotfix/*` run, `publish` must refuse it under rule 10 and publish
 nothing. In that run, **Re-run failed jobs** once: `publish` must again refuse only the
 approver, not the digest, because `preflight` keeps its output. Then **Re-run all jobs**:
