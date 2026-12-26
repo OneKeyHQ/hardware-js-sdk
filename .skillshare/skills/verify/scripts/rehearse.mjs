@@ -482,6 +482,8 @@ try {
   record(`update-version ${stable} versions every public package`, stableBuilt.size === packages.length && builtVersions.size === 1 && builtVersions.has(stable) ? "PASS" : "FAIL", "build.txt", `${stableBuilt.size} tarballs at ${[...builtVersions].join(", ")}`);
   await dryRuns(tags, versions);
 } catch (error) {
+  // A step that throws after earlier rows passed must still fail the rehearsal.
+  record("rehearsal stopped", "FAIL", "", error.message);
   console.error(error.message);
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", join(temp, "build")], { cwd: repo });
