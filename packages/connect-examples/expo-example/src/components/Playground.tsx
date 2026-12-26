@@ -15,6 +15,7 @@ export interface PresupposeProps {
   title: string;
   description?: string;
   value: any; // JSON object
+  generateOnly?: boolean;
   prepareSample?: PrepareSigningSample | null;
 }
 
@@ -205,6 +206,7 @@ const Playground = ({
           setHasOversizedPreset(prepared.isOversized);
           setParams(prepared.editorValue);
         }}
+        generateOnly={presupposes?.[selectedPreset]?.generateOnly}
         prepareSample={presupposes?.[selectedPreset]?.prepareSample ?? undefined}
       />
     ),

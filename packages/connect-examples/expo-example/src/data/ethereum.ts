@@ -1,4 +1,14 @@
+import { prepare7702 } from '../utils/manualSigning/account';
 import { type PlaygroundProps } from '../components/Playground';
+
+import type { ManualSigningCall } from '../utils/manualSigning/common';
+
+function authorizationPreset<T extends Parameters<typeof prepare7702>[1]>(preset: {
+  title: string;
+  value: T;
+}) {
+  return { ...preset, prepareSample: (call: ManualSigningCall) => prepare7702(call, preset.value) };
+}
 
 const api: PlaygroundProps[] = [
   {
@@ -371,7 +381,7 @@ const api: PlaygroundProps[] = [
           },
         },
       },
-      {
+      authorizationPreset({
         title: 'EIP-7702 Simple7702Account',
         value: {
           path: "m/44'/60'/0'/0/0",
@@ -394,8 +404,8 @@ const api: PlaygroundProps[] = [
             ],
           },
         },
-      },
-      {
+      }),
+      authorizationPreset({
         title: 'EIP-7702 MetaMask Account',
         value: {
           path: "m/44'/60'/0'/0/0",
@@ -418,8 +428,8 @@ const api: PlaygroundProps[] = [
             ],
           },
         },
-      },
-      {
+      }),
+      authorizationPreset({
         title: 'EIP-7702 OKX WalletCore',
         value: {
           path: "m/44'/60'/0'/0/0",
@@ -442,8 +452,8 @@ const api: PlaygroundProps[] = [
             ],
           },
         },
-      },
-      {
+      }),
+      authorizationPreset({
         title: 'EIP-7702 Revoke Authorization',
         value: {
           path: "m/44'/60'/0'/0/0",
@@ -466,8 +476,8 @@ const api: PlaygroundProps[] = [
             ],
           },
         },
-      },
-      {
+      }),
+      authorizationPreset({
         title: 'EIP-7702 Additional Authorization',
         value: {
           path: "m/44'/60'/0'/0/0",
@@ -490,7 +500,7 @@ const api: PlaygroundProps[] = [
             ],
           },
         },
-      },
+      }),
       {
         title: 'Sign Transaction EIP1559 (AccessList)',
         value: {

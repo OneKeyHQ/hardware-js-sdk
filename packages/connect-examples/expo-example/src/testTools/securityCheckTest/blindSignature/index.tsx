@@ -4,6 +4,7 @@ import { Stack, Text, XStack, YStack } from 'tamagui';
 import { useIntl } from 'react-intl';
 import { get } from 'lodash';
 
+import { prepareAlgo, prepareNear } from '../../../utils/manualSigning/account';
 import { TestRunnerView } from '../../../components/BaseTestRunner/TestRunnerView';
 import { useRunnerTest } from '../../../components/BaseTestRunner/useRunnerTest';
 import {
@@ -23,6 +24,7 @@ import {
   isPassphraseProtectionEnabled,
 } from '../../../utils/protocolAwareFeatures';
 
+import type { PrepareSigningSample } from '../../../utils/manualSigning/common';
 import type { CoreMessage } from '@onekeyfe/hd-core';
 import type { TestCaseDataWithKey } from '../../../components/BaseTestRunner/types';
 import type {
@@ -227,7 +229,14 @@ function ExecuteView({
         ...params,
       };
 
+      let prepareSample: PrepareSigningSample | undefined;
+      if (item.expect && item.method === 'nearSignTransaction') {
+        prepareSample = call => prepareNear(call, requestParams);
+      } else if (item.expect && item.method === 'algoSignTransaction') {
+        prepareSample = call => prepareAlgo(call, requestParams);
+      }
       return Promise.resolve({
+        prepareSample,
         method: item.method,
         params: requestParams,
       });
