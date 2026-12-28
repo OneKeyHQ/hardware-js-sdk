@@ -319,3 +319,10 @@ describe('transport log sanitization', () => {
     expect(getSafeTransportLogPayload(payload, name)).toBe('[REDACTED]');
   });
 });
+
+test.each(['PQSignDigestOneKey', 'PQChunkOneKey', 'PQChunkAckOneKey', 'PQDoneOneKey'])(
+  'drops %s payloads',
+  name => {
+    expect(getSafeTransportLogPayload({ payload: 'test' }, name)).toBe('[REDACTED]');
+  }
+);

@@ -307,6 +307,8 @@ export const createCoreApi = (
     call({ ...params, connectId, deviceId, method: 'evmGetAddress' }),
   evmGetPublicKey: (connectId, deviceId, params) =>
     call({ ...params, connectId, deviceId, method: 'evmGetPublicKey' }),
+  evmSignPQPayment: (connectId, deviceId, params) =>
+    call({ ...params, connectId, deviceId, method: 'evmSignPQPayment' }),
   evmSignMessage: (connectId, deviceId, params) =>
     call({ ...params, connectId, deviceId, method: 'evmSignMessage' }),
   evmSignMessageEIP712: (connectId, deviceId, params) =>

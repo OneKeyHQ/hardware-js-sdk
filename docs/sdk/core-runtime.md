@@ -263,3 +263,19 @@ Official business should use public APIs organized by business meaning. Read-onl
 
 - [Pro2 device management](../business/pro2-device-management.md)
 - [Device capability matrix](../device/capabilities.md)
+
+### Pro 2 Sepolia test payments
+
+`evmSignPQPayment` is restricted to test firmware on Pro 2 USB Protocol V2
+(WebUSB, desktop WebUSB or Node USB). It checks the device ID and uses the
+normal wallet unlock flow. Within one queued method, 20140 requests a fresh
+key and 20141 requests one digest confirmation. The key request includes
+a zero padding field for firmware that drops empty frames. The SDK checks
+each chunk, acknowledgement offset and completion (20142–20144). No
+temporary session ID leaves the method. Do not retry a failed signing request.
+
+The signature covers the key hash, asset, recipient, amount and deadline
+in the fixed Sepolia v2 payment domain. The device displays the digest.
+The host must check the digest against the reviewed payment and the deployed
+contract. The key is ephemeral and does not identify a wallet. This method
+is only for sponsor-funded test assets and cannot spend the user's ETH.

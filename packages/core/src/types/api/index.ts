@@ -74,6 +74,7 @@ import type { cipherKeyValue } from './cipherKeyValue';
 import type { allNetworkGetAddress, allNetworkGetAddressByLoop } from './allNetworkGetAddress';
 import type { evmGetAddress } from './evmGetAddress';
 import type { evmGetPublicKey } from './evmGetPublicKey';
+import type { evmSignPQPayment } from './evmSignPQPayment';
 import type { evmSignMessage } from './evmSignMessage';
 import type { evmSignMessageEIP712 } from './evmSignMessageEIP712';
 import type { evmSignTransaction } from './evmSignTransaction';
@@ -312,6 +313,7 @@ export type CoreApi = {
    */
   evmGetAddress: typeof evmGetAddress;
   evmGetPublicKey: typeof evmGetPublicKey;
+  evmSignPQPayment: typeof evmSignPQPayment;
   evmSignMessage: typeof evmSignMessage;
   evmSignMessageEIP712: typeof evmSignMessageEIP712;
   evmSignTransaction: typeof evmSignTransaction;

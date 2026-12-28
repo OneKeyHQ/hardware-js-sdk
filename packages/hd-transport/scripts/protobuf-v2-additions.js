@@ -4,6 +4,11 @@ const path = require('path');
 const protobuf = require('protobufjs');
 
 const NEW_DEFINITIONS = new Set([
+  'PQGetPublicKeyOneKey',
+  'PQSignDigestOneKey',
+  'PQChunkOneKey',
+  'PQChunkAckOneKey',
+  'PQDoneOneKey',
   'StarknetPublicKeyType',
   'StarknetPrivacyViewingKeyDerivation',
   'StarknetDAMode',

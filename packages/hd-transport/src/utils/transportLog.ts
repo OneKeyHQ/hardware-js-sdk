@@ -100,6 +100,7 @@ const redactLogValue = (value: unknown, seen: WeakSet<object>): unknown => {
 
 export function getSafeTransportLogPayload(value: unknown, messageName?: string): unknown {
   if (
+    messageName?.startsWith('PQ') ||
     isSigningMessage(messageName) ||
     isMoneroSecretMessage(messageName) ||
     isTotpSecretMessage(messageName)

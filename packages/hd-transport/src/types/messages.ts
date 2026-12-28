@@ -5567,6 +5567,40 @@ export type StarknetSignedTx = {
   signature: string;
 };
 
+// PQGetPublicKeyOneKey
+export type PQGetPublicKeyOneKey = {
+  padding?: number;
+};
+
+// PQSignDigestOneKey
+export type PQSignDigestOneKey = {
+  session_id: string;
+  digest: string;
+};
+
+// PQChunkOneKey
+export type PQChunkOneKey = {
+  session_id: string;
+  kind: number;
+  total: number;
+  offset: number;
+  payload: string;
+};
+
+// PQChunkAckOneKey
+export type PQChunkAckOneKey = {
+  session_id: string;
+  kind: number;
+  next_offset: number;
+};
+
+// PQDoneOneKey
+export type PQDoneOneKey = {
+  session_id: string;
+  kind: number;
+  algorithm: string;
+};
+
 // DeviceTimeSync
 export type DeviceTimeSync = {
   unix_millisecond: number;
@@ -6346,6 +6380,11 @@ export type MessageType = {
   StarknetCalldataRequest: StarknetCalldataRequest;
   StarknetCalldataAck: StarknetCalldataAck;
   StarknetSignedTx: StarknetSignedTx;
+  PQGetPublicKeyOneKey: PQGetPublicKeyOneKey;
+  PQSignDigestOneKey: PQSignDigestOneKey;
+  PQChunkOneKey: PQChunkOneKey;
+  PQChunkAckOneKey: PQChunkAckOneKey;
+  PQDoneOneKey: PQDoneOneKey;
   DeviceTimeSync: DeviceTimeSync;
   DeviceTimeGet: DeviceTimeGet;
   DeviceTime: DeviceTime;
