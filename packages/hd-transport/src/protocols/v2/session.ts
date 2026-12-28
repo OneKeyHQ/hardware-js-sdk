@@ -70,6 +70,7 @@ export type ProtocolV2CallOptions = {
   onResponseAfterWrite?: (response: MessageFromOneKey) => void;
   writeWithResponse?: boolean;
   fileWritePipeline?: ProtocolV2FileWritePipeline;
+  signal?: AbortSignal;
 };
 
 export { concatUint8Arrays, ProtocolV2FrameAssembler };
@@ -386,19 +387,30 @@ export class ProtocolV2Session {
       signal: abortController.signal,
     };
 
+    const throwIfCallerAborted = (stage: string) => {
+      if (callOptions.signal?.aborted) {
+        throw new ProtocolV2LinkError('aborted', `Protocol V2 call aborted ${stage} for ${name}`);
+      }
+    };
+
     const runCall = async (): Promise<MessageFromOneKey> => {
+      throwIfCallerAborted('before prepare');
       // A write-only call may still have a terminal response in flight. Preserve
       // the continuous receive queue until the next call consumes that response.
       if (!this.pendingResponseAfterWrite) {
         await prepareCall?.(baseCallContext);
       }
+      throwIfCallerAborted('after prepare');
       if (callOptions.deadlineAt !== undefined && callOptions.deadlineAt <= Date.now()) {
         throw this.createCallTimeoutError(name, 0);
       }
       const { seq: protoSeq, frame } = this.encodeRequestFrame(name, data);
 
       const writeStartedAt = Date.now();
-      await this.serializeWrite(() => writeFrame(frame, baseCallContext));
+      await this.serializeWrite(() => {
+        throwIfCallerAborted('before write');
+        return writeFrame(frame, baseCallContext);
+      });
       this.reportWriteCompleted(callOptions, writeStartedAt, frame.byteLength);
 
       if (callOptions.returnAfterWrite) {

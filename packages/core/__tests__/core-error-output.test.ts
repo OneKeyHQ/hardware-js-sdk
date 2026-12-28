@@ -346,7 +346,14 @@ describe('Portfolio firmware compatibility through Core', () => {
           } else {
             expect(response).toMatchObject({ success: true, payload: { portfolioUpdated: true } });
             expect(typedCall).toHaveBeenCalledTimes(2);
-            expect(typedCall).toHaveBeenLastCalledWith('PortfolioUpdate', 'Success', {});
+            expect(typedCall).toHaveBeenLastCalledWith(
+              'PortfolioUpdate',
+              'Success',
+              {},
+              expect.objectContaining({
+                dropWhenBusy: uiMode === 'silent',
+              })
+            );
           }
         }
 

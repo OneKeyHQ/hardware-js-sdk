@@ -842,4 +842,34 @@ describe('ProtocolV2LinkManager', () => {
       protocolV2.isFatalProtocolV2LinkError(new protocolV2.ProtocolV2LinkError('io', 'io'))
     ).toBe(true);
   });
+
+  test('does not write or invalidate link when aborted during prepareCall', async () => {
+    const controller = new AbortController();
+    const sentSeqs = [];
+    const { adapters, createAdapter } = createAdapterFactory(sentSeqs);
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'link-fatal',
+    });
+
+    const pending = manager.call(
+      'device-prep-abort',
+      () => {
+        const adapter = createAdapter();
+        adapter.prepareCall.mockImplementationOnce(() => {
+          controller.abort();
+          return Promise.resolve();
+        });
+        return adapter;
+      },
+      'Ping',
+      { message: 'sync' },
+      { signal: controller.signal }
+    );
+
+    await expect(pending).rejects.toMatchObject({ code: 'aborted' });
+    expect(adapters[0].writeFrame).not.toHaveBeenCalled();
+    expect(adapters[0].reset).not.toHaveBeenCalled();
+    expect(sentSeqs).toEqual([]);
+  });
 });

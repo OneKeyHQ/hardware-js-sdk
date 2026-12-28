@@ -288,7 +288,9 @@ export class ProtocolV2LinkManager<Key> {
         options
       );
     } catch (error) {
-      if (this.options.classifyError(error) === 'link-fatal') {
+      const isNonFatalQueueControlError =
+        error instanceof ProtocolV2LinkError && (error.code === 'aborted' || error.code === 'busy');
+      if (!isNonFatalQueueControlError && this.options.classifyError(error) === 'link-fatal') {
         const errorMessage = getErrorMessage(error) || 'unknown error';
         await this.invalidateLinkByLookupKey(
           lookupKey,
