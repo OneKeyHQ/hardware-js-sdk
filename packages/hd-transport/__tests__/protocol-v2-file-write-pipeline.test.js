@@ -528,4 +528,73 @@ describe('Protocol V2 file write pipeline', () => {
       nowSpy.mockRestore();
     }
   });
+
+  test('aborts in prepareCall before writing the first pipelined chunk without resetting link', async () => {
+    const controller = new AbortController();
+    const device = createDevice();
+    const adapter = {
+      router: 1,
+      generation: 1,
+      prepareCall: jest.fn(() => {
+        controller.abort();
+        return Promise.resolve();
+      }),
+      writeFrame: device.writeFrame,
+      readFrame: device.readFrame,
+      reset: jest.fn(),
+    };
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'link-fatal',
+    });
+    const [first, ...rest] = chunksOf(6, 2);
+    const next = jest.fn(() => Promise.resolve(rest.shift()));
+
+    await expect(
+      manager.call('device-pipe-abort', () => adapter, 'FilesystemFileWrite', first, {
+        signal: controller.signal,
+        fileWritePipeline: { next, onResponse: jest.fn() },
+      })
+    ).rejects.toMatchObject({ code: 'aborted' });
+
+    expect(device.writeFrame).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    expect(adapter.reset).not.toHaveBeenCalled();
+  });
+
+  test('drains already-sent chunk and stops subsequent writes when aborted mid-pipeline', async () => {
+    const controller = new AbortController();
+    const device = createDevice();
+    const origWrite = device.writeFrame.getMockImplementation();
+    device.writeFrame.mockImplementation(frame => {
+      controller.abort();
+      return origWrite(frame);
+    });
+    const adapter = {
+      router: 1,
+      generation: 1,
+      prepareCall: jest.fn(),
+      writeFrame: device.writeFrame,
+      readFrame: device.readFrame,
+      reset: jest.fn(),
+    };
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'link-fatal',
+    });
+    const [first, ...rest] = chunksOf(6, 2);
+    const onResponse = jest.fn();
+
+    await expect(
+      manager.call('device-pipe-mid-abort', () => adapter, 'FilesystemFileWrite', first, {
+        signal: controller.signal,
+        fileWritePipeline: { next: () => Promise.resolve(rest.shift()), onResponse },
+      })
+    ).rejects.toMatchObject({ code: 'aborted' });
+
+    expect(device.writeFrame).toHaveBeenCalledTimes(1);
+    expect(device.readFrame).toHaveBeenCalledTimes(1);
+    expect(onResponse).toHaveBeenCalledTimes(1);
+    expect(adapter.reset).not.toHaveBeenCalled();
+  });
 });
