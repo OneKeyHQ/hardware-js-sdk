@@ -694,10 +694,24 @@ export class ProtocolV2Session {
             abortedWhileDraining = true;
             return Promise.resolve();
           }
-          const { seq, frame } = this.encodeRequestFrame(name, request);
-          sentSeq = seq;
-          frameBytes = frame.byteLength;
-          return writeFrame(frame, context);
+          let encoded: { seq: number; frame: Uint8Array };
+          try {
+            encoded = this.encodeRequestFrame(name, request);
+          } catch (encodeError) {
+            if (inFlight.length > 0 && !isProtocolV2LinkError(encodeError)) {
+              throw new ProtocolV2LinkError(
+                'frame',
+                `Protocol V2 file write pipeline aborted with chunks in flight: ${getErrorMessage(
+                  encodeError
+                )}`,
+                encodeError
+              );
+            }
+            throw encodeError;
+          }
+          sentSeq = encoded.seq;
+          frameBytes = encoded.frame.byteLength;
+          return writeFrame(encoded.frame, context);
         }),
         getBoundedTimeoutMs()
       );
