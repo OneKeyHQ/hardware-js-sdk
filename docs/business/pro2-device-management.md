@@ -96,6 +96,14 @@ Main implementations:
 - `packages/core/src/utils/pro2Theme.ts`
 - `packages/core/src/api/helpers/protocolV2FileWrite.ts`
 
+### Server-signed theme bundles
+
+Use `deviceApplyThemeBundle(connectId, { guid, version, portfolioGradient, theme, portfolio, expectedPortfolioHash })` on firmware that accepts signed theme resources. The earlier unsigned host asset loader requires a firmware update. Each package is an object containing only `packageBase64`. The SDK checks the archive and selection before writing. Firmware verifies signatures.
+
+- Use a distinct GUID for each theme revision. The SDK skips theme installation when the requested GUID is already active. After confirmation it reads settings before staging Portfolio. A failed readback returns `portfolioStatus: 'unconfirmed'`.
+- Provide the installed Portfolio payload hash (64 bytes as lowercase hex) when sending a replacement. A mismatch returns `stale`. With no snapshot pass `portfolio: null` for `not-requested`. Only a successful PortfolioUpdate returns `updated`.
+- To restore the built-in theme use `guid: ''`, `theme: null` and a default-color Portfolio package when available. For subsequent asset sync call `uploadPortfolio` with just the Portfolio package and `expectedThemeGuid` to guard against a theme change during upload.
+
 ## NFT upload
 
 `deviceUploadNft` supports Pro2 and Neo / Protocol V2 only. It also uses `unlock-before-run`: if the device is known locked, it unlocks and wakes the screen, then writes NFT files and sends `NftUpdate`. A `DeviceLocked` error during the business phase is not retried. Callers crop the original and thumbnail to `540 × 540` and `263 × 263` JPEG and pass Base64 without a data URL prefix. LowLevel then:

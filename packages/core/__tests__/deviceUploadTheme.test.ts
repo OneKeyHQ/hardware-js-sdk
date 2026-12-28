@@ -2,6 +2,7 @@ import { EDeviceType, HardwareErrorCode } from '@onekeyfe/hd-shared';
 import { DeviceSessionPinType, ProtocolV2LinkError } from '@onekeyfe/hd-transport';
 import { encode as encodeJpeg } from 'jpeg-js';
 
+import DeviceApplyThemeBundle from '../src/api/protocol-v2/DeviceApplyThemeBundle';
 import DeviceGetTheme from '../src/api/protocol-v2/DeviceGetTheme';
 import DeviceResetTheme from '../src/api/protocol-v2/DeviceResetTheme';
 import DeviceUploadTheme from '../src/api/protocol-v2/DeviceUploadTheme';
@@ -85,6 +86,8 @@ function createThemeDeviceMock(options?: {
     ) => {
       calls.push({ name, params });
 
+      if (name === 'FilesystemFileRead') return { message: { data: new Uint8Array(64).fill(1) } };
+      if (name === 'PortfolioUpdate') return { message: {} };
       if (name === 'DeviceSettingsGet') {
         return { message: { theme_guid: activeGuid ?? undefined } };
       }
@@ -1344,5 +1347,115 @@ describe('DeviceGetTheme', () => {
       nowSpy.mockRestore();
       getSettingsSpy.mockRestore();
     }
+  });
+});
+
+describe('server-signed theme bundle', () => {
+  function fixture(name: string, value: string) {
+    const bytes = buildPro2HostAssetPackage([{ name, data: encodeUtf8(value) }]);
+    // Simulate signature metadata only. Signature verification belongs to firmware.
+    bytes[0x400] = 7;
+    return { packageBase64: Buffer.from(bytes).toString('base64') };
+  }
+  const theme = fixture(
+    'theme.json',
+    JSON.stringify({ ...metadata, files: [], options: { portfolio_gradient: false } })
+  );
+  const portfolio = fixture('portfolio.json', '{}');
+  function setup(
+    params: Record<string, unknown> = {},
+    options: Parameters<typeof createThemeDeviceMock>[0] = {}
+  ) {
+    const mock = createThemeDeviceMock({
+      supportedMessages: [60411, 60412, 60804, 60805, 61400],
+      ...options,
+    });
+    const method = new DeviceApplyThemeBundle({
+      id: 1,
+      payload: {
+        method: 'deviceApplyThemeBundle',
+        ...metadata,
+        theme,
+        portfolio,
+        portfolioGradient: false,
+        expectedPortfolioHash: '01'.repeat(64),
+        ...params,
+      },
+    });
+    method.init();
+    method.postMessage = jest.fn();
+    method.device = mock.device as unknown as Device;
+    return { method, ...mock };
+  }
+
+  test('forwards unchanged signed bytes, confirming the GUID before staging Portfolio', async () => {
+    const { method, writes, calls } = setup();
+    await expect(method.run()).resolves.toEqual({
+      themeGuid: metadata.guid,
+      portfolioStatus: 'updated',
+    });
+    for (const [path, expected] of [
+      [packagePath, theme],
+      ['vol1:/portfolio/portfolio.okpkg.pending', portfolio],
+    ] as const) {
+      expect(
+        Buffer.concat(writes.filter(item => item.path === path).map(item => item.data)).toString(
+          'base64'
+        )
+      ).toBe(expected.packageBase64);
+    }
+    expect(calls.findIndex(call => call.name === 'DeviceSettingsSet')).toBeLessThan(
+      calls.findIndex(call => call.name === 'FilesystemFileRead')
+    );
+    expect(calls[calls.length - 1].name).toBe('PortfolioUpdate');
+  });
+
+  test.each([
+    { theme: portfolio },
+    { portfolio: theme },
+    { portfolio: fixture('portfolio.json', 'A'.repeat(16 * 1024 + 1)) },
+    { portfolioGradient: true },
+    { version: '2.0' },
+    { theme: { packageBase64: 'bad' } },
+  ])('rejects invalid bundles before writing', async params => {
+    const { method, writes } = setup(params);
+    await expect(method.run()).rejects.toThrow();
+    expect(writes).toHaveLength(0);
+  });
+
+  test('does not overwrite a newer snapshot or an active theme', async () => {
+    const { method, writes } = setup(
+      { expectedPortfolioHash: '02'.repeat(64) },
+      { initialThemeGuid: metadata.guid }
+    );
+    await expect(method.run()).resolves.toMatchObject({ portfolioStatus: 'stale' });
+    expect(writes).toHaveLength(0);
+  });
+
+  test('only retries Portfolio for an active theme', async () => {
+    const { method, writes } = setup({}, { initialThemeGuid: metadata.guid });
+    await expect(method.run()).resolves.toMatchObject({ portfolioStatus: 'updated' });
+    expect(writes.every(write => write.path.endsWith('.pending'))).toBe(true);
+  });
+
+  test('does not write Portfolio when readback fails', async () => {
+    const { method, writes } = setup({}, { failRefresh: true });
+    await expect(method.run()).resolves.toMatchObject({ portfolioStatus: 'unconfirmed' });
+    expect(writes.every(write => write.path === packagePath)).toBe(true);
+  });
+
+  test('applies a theme with no synchronized Portfolio', async () => {
+    const { method, writes } = setup({ portfolio: null });
+    await expect(method.run()).resolves.toMatchObject({ portfolioStatus: 'not-requested' });
+    expect(writes.every(write => write.path === packagePath)).toBe(true);
+  });
+
+  test('restores built-in colors only after an empty GUID is confirmed', async () => {
+    const { method, writes } = setup(
+      { guid: '', theme: null },
+      { initialThemeGuid: metadata.guid, refreshedThemeGuid: '' }
+    );
+    await expect(method.run()).resolves.toEqual({ themeGuid: '', portfolioStatus: 'updated' });
+    expect(writes.every(write => write.path.endsWith('.pending'))).toBe(true);
   });
 });

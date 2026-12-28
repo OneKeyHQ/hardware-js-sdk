@@ -1,3 +1,7 @@
+import type {
+  DeviceApplyThemeBundleParams,
+  DeviceApplyThemeBundleResponse,
+} from '../../api/protocol-v2/DeviceApplyThemeBundle';
 import type { CommonParams, Response } from '../params';
 import type { OnboardingStatus, Success } from '@onekeyfe/hd-transport';
 import type { DeviceRebootParams } from '../../api/protocol-v2/helpers';
@@ -129,6 +133,13 @@ export declare function deviceGetTheme(
   connectId: string,
   params?: CommonParams & DeviceGetThemeParams
 ): Response<DeviceGetThemeResponse>;
+
+export type { DeviceApplyThemeBundleParams, DeviceApplyThemeBundleResponse };
+
+export declare function deviceApplyThemeBundle(
+  connectId: string,
+  params: CommonParams & DeviceApplyThemeBundleParams
+): Response<DeviceApplyThemeBundleResponse>;
 
 export declare function deviceUploadTheme(
   connectId: string,

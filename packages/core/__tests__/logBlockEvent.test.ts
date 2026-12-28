@@ -54,6 +54,7 @@ describe('getLogBlockLabel', () => {
   it.each([
     'deviceUploadNft',
     'deviceUploadTheme',
+    'deviceApplyThemeBundle',
     'deviceUploadWallpaper',
     'uploadPortfolio',
     'fileWrite',

@@ -15,6 +15,7 @@ const LogPayloadBlockMethod: Set<string> = new Set([
   'btcSignMessage',
   'deviceUploadNft',
   'deviceUploadTheme',
+  'deviceApplyThemeBundle',
   'deviceUploadWallpaper',
   'uploadPortfolio',
   'deviceTotpImport',

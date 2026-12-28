@@ -563,6 +563,57 @@ function buildArchive(entries: Pro2HostAssetPackageEntry[]): Uint8Array {
   return archive;
 }
 
+// Validate the envelope before starting a two-file operation. The device verifies signatures.
+export function signedResourceEntries(data: Uint8Array, versions: number[]): string[] {
+  const archive = CONTAINER_HEADER_SIZE;
+  const table = archive + ARCHIVE_HEADER_SIZE;
+  if (data.length < table) return [];
+  const view = new DataView(data.buffer, data.byteOffset, data.length);
+  const count = view.getUint16(archive + 8, true);
+  if (
+    view.getUint32(0, true) !== CONTAINER_HEADER_MAGIC ||
+    view.getUint32(4, true) !== CONTAINER_HEADER_VERSION ||
+    view.getUint32(8, true) !== CONTAINER_RESOURCE_TYPE_MAGIC ||
+    view.getUint32(12, true) !== archive ||
+    !versions.includes(view.getUint32(16, true)) ||
+    view.getUint32(20, true) !== data.length - archive ||
+    data[0x400] < 4 ||
+    data[0x400] > 7 ||
+    view.getUint32(CONTAINER_SIGNATURE_ALGORITHM_OFFSET, true) !==
+      CONTAINER_ED25519_SIGNATURE_ALGORITHM ||
+    view.getUint32(archive, true) !== ARCHIVE_MAGIC ||
+    view.getUint32(archive + 4, true) !== ARCHIVE_VERSION ||
+    !count ||
+    count > 64 ||
+    table + count * ARCHIVE_ENTRY_SIZE > data.length
+  )
+    return [];
+  const headerHash = sha3_512(data.subarray(0, CONTAINER_HEADER_HASH_INPUT_LENGTH));
+  if (!headerHash.every((byte, index) => byte === data[0x240 + index])) return [];
+  const hash = sha3_512(data.subarray(archive));
+  if (!hash.every((byte, index) => byte === data[CONTAINER_HASH_SECTION_OFFSET + index])) return [];
+  const entries = new Set<string>();
+  for (let i = 0; i < count; i++) {
+    const at = table + i * ARCHIVE_ENTRY_SIZE;
+    const name = decodeUtf8(data.subarray(at + 1, at + 1 + data[at]));
+    const start = archive + view.getUint32(at + 0x100, true);
+    const rawSize = view.getUint32(at + 0x104, true);
+    const size = view.getUint32(at + 0x108, true);
+    if (
+      !name ||
+      !rawSize ||
+      (name === 'portfolio.json' && rawSize > 16 * 1024) ||
+      entries.has(name) ||
+      !size ||
+      start < table + count * ARCHIVE_ENTRY_SIZE ||
+      start + size > data.length
+    )
+      return [];
+    entries.add(name);
+  }
+  return [...entries];
+}
+
 // OKPP container writer
 // ---------------------
 export function buildPro2HostAssetPackage(entries: Pro2HostAssetPackageEntry[]): Uint8Array {

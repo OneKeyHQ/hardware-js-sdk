@@ -238,6 +238,8 @@ export const createCoreApi = (
   deviceUploadWallpaper: (connectId, params) =>
     call({ ...params, connectId, method: 'deviceUploadWallpaper' }),
   deviceGetTheme: (connectId, params) => call({ ...params, connectId, method: 'deviceGetTheme' }),
+  deviceApplyThemeBundle: (connectId, params) =>
+    call({ ...params, connectId, method: 'deviceApplyThemeBundle' }),
   deviceUploadTheme: (connectId, params) =>
     call({ ...params, connectId, method: 'deviceUploadTheme' }),
   deviceResetTheme: (connectId, params) =>

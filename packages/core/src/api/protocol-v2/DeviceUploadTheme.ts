@@ -1,10 +1,6 @@
-import { createDeviceNotSupportMethodError } from '@onekeyfe/hd-shared';
 import { DeviceSessionPinType } from '@onekeyfe/hd-transport';
 
 import { UI_REQUEST, createUiMessage } from '../../events/ui-request';
-import { supportsProtocolV2Message } from '../../protocols/protocol-v2/features';
-import { ProtocolV2UiInteractionCoordinator } from '../../protocols/protocol-v2/uiInteraction';
-import { LoggerNames, getLogger } from '../../utils';
 import {
   PRO2_THEME_HERO_ICON_FILES,
   PRO2_THEME_HERO_ICON_HEIGHT,
@@ -16,20 +12,15 @@ import {
   buildPro2ThemePackageFromEncodedIcons,
   encodePro2ThemeHeroIcon,
   getPro2ThemePackagePath,
-  isPro2ThemeGuid,
 } from '../../utils/pro2Theme';
-import { BaseMethod } from '../BaseMethod';
+import { ThemeWriteMethod } from './ThemeWriteMethod';
 import { decodeJpegBase64ToRgba } from '../helpers/base64Data';
 import { invalidParameter } from '../helpers/filesystemValidation';
 import {
   createProtocolV2AssetFileWriteRecovery,
   writeProtocolV2File,
 } from '../helpers/protocolV2FileWrite';
-import {
-  createProtocolV2Deadline,
-  getRemainingProtocolV2TimeoutMs,
-  runWithProtocolV2Deadline,
-} from '../helpers/protocolV2TimeoutBudget';
+import { createProtocolV2Deadline } from '../helpers/protocolV2TimeoutBudget';
 
 export type DeviceUploadThemeHeroIcons = Partial<Record<Pro2ThemeHeroIconKey, string>>;
 
@@ -51,21 +42,12 @@ export type DeviceUploadThemeResponse = {
   message?: string;
 };
 
-const DEVICE_SETTINGS_GET_MESSAGE_TYPE = 60411;
-const DEVICE_SETTINGS_SET_MESSAGE_TYPE = 60412;
-const FILESYSTEM_FILE_WRITE_MESSAGE_TYPE = 60805;
-const Log = getLogger(LoggerNames.Method);
-
-export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParams> {
+export default class DeviceUploadTheme extends ThemeWriteMethod<DeviceUploadThemeParams> {
   private builtTheme?: {
     packageData: Uint8Array;
     entries: string[];
     manifest: Pro2ThemeManifest;
   };
-
-  getSupportedProtocols() {
-    return ['V2'] as const;
-  }
 
   init() {
     const { guid, name, version, portfolioGradient, heroIcons, chunkSize, timeoutMs, deadlineAt } =
@@ -135,27 +117,6 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     this.useDevicePassphraseState = false;
   }
 
-  private async assertCapabilities(deadlineAt?: number) {
-    const contextTimeoutMs =
-      deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
-    const protocolInfo = await this.device.ensureProtocolV2RuntimeContext(contextTimeoutMs);
-    const hasFileWrite = supportsProtocolV2Message(
-      protocolInfo,
-      FILESYSTEM_FILE_WRITE_MESSAGE_TYPE
-    );
-    const hasSettingsGet = supportsProtocolV2Message(
-      protocolInfo,
-      DEVICE_SETTINGS_GET_MESSAGE_TYPE
-    );
-    const hasSettingsSet = supportsProtocolV2Message(
-      protocolInfo,
-      DEVICE_SETTINGS_SET_MESSAGE_TYPE
-    );
-    if (!hasFileWrite || !hasSettingsGet || !hasSettingsSet) {
-      throw createDeviceNotSupportMethodError(this.name, this.device.getCurrentFirmwareType());
-    }
-  }
-
   async run(): Promise<DeviceUploadThemeResponse> {
     const { builtTheme } = this;
     if (!builtTheme) {
@@ -167,25 +128,8 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
     this.throwIfAborted();
 
     const { guid } = builtTheme.manifest;
-    // A failed post-apply readback can leave the cache empty. Only an explicit
-    // empty GUID from the device means that the built-in theme is active.
-    const { message: settings } = await runWithProtocolV2Deadline(
-      () =>
-        this.device.commands.typedCall(
-          'DeviceSettingsGet',
-          'DeviceSettings',
-          {},
-          deadlineAt !== undefined
-            ? { timeoutMs: getRemainingProtocolV2TimeoutMs(deadlineAt) }
-            : undefined
-        ),
-      deadlineAt
-    );
-    this.throwIfAborted();
-    if (settings.theme_guid !== '' && !isPro2ThemeGuid(settings.theme_guid)) {
-      throw createDeviceNotSupportMethodError(this.name, this.device.getCurrentFirmwareType());
-    }
-    if (settings.theme_guid === guid) {
+    const currentGuid = await this.readThemeGuid(deadlineAt);
+    if (currentGuid === guid) {
       throw invalidParameter('Cannot overwrite the active theme. Use a new GUID.');
     }
     const path = getPro2ThemePackagePath(guid);
@@ -214,57 +158,13 @@ export default class DeviceUploadTheme extends BaseMethod<DeviceUploadThemeParam
       },
     });
 
-    this.throwIfAborted();
-    // Firmware presents an on-device confirmation prompt for theme_guid changes.
-    new ProtocolV2UiInteractionCoordinator(this.device, this.postMessage).enterMethodInteraction({
-      request: 'button',
-      source: 'method-lifecycle',
-      reason: 'device-management',
-      completion: 'operation-completed',
-      deviceOnly: true,
-      operation: this.name,
-    });
-
-    const confirmTimeoutMs =
-      deadlineAt !== undefined ? getRemainingProtocolV2TimeoutMs(deadlineAt) : undefined;
-    const response = await this.device.commands.typedCall(
-      'DeviceSettingsSet',
-      'Success',
-      {
-        settings: { theme_guid: guid },
-      },
-      confirmTimeoutMs !== undefined ? { timeoutMs: confirmTimeoutMs } : undefined
-    );
-
-    // Invalidate any previously cached themeGuid immediately after confirmed write so a
-    // failed or partial DeviceSettingsGet cannot keep reporting stale theme metadata.
-    this.device.updateState?.({ settings: { themeGuid: null } }, 'settings-write');
-
-    let settingsRefreshed = false;
-    try {
-      await runWithProtocolV2Deadline(
-        () =>
-          this.device.refreshProtocolV2SettingsAfterMutation(
-            deadlineAt !== undefined ? { deadlineAt } : undefined
-          ),
-        deadlineAt
-      );
-      settingsRefreshed = true;
-    } catch (error) {
-      // The theme is already applied. A transient read-back failure must not
-      // make callers retry the completed file upload.
-      Log.warn('Protocol V2 theme settings refresh failed after apply', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-
+    const result = await this.confirmTheme(guid, deadlineAt);
     return {
       path,
-      themeGuid: settingsRefreshed ? this.device.state?.settings.themeGuid ?? null : null,
+      ...result,
       size: builtTheme.packageData.byteLength,
       entries: builtTheme.entries,
       manifest: builtTheme.manifest,
-      message: response.message?.message,
     };
   }
 }

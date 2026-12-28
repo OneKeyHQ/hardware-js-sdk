@@ -494,6 +494,26 @@ describe('UploadPortfolio', () => {
     expect(typedCall).toHaveBeenNthCalledWith(2, 'PortfolioUpdate', 'Success', {});
   });
 
+  test('does not apply a staged Portfolio if the device changed themes during upload', async () => {
+    const typedCall = jest
+      .fn()
+      .mockResolvedValueOnce({ message: { theme_guid: '' } })
+      .mockResolvedValueOnce({ message: { processed_byte: 3 } })
+      .mockResolvedValueOnce({ message: { theme_guid: '550e8400-e29b-41d4-a716-446655440000' } });
+    const method = new UploadPortfolio({
+      id: 1,
+      payload: { method: 'uploadPortfolio', packageBase64: 'AQID', expectedThemeGuid: '' },
+    });
+    (method as any).device = stubPortfolioDevice({ commands: { typedCall } });
+    method.init();
+    await expect(method.run()).rejects.toThrow(/Active theme changed/);
+    expect(typedCall.mock.calls.map(call => call[0])).toEqual([
+      'DeviceSettingsGet',
+      'FilesystemFileWrite',
+      'DeviceSettingsGet',
+    ]);
+  });
+
   test('stages the complete package before applying PortfolioUpdate', async () => {
     const packageBytes = new Uint8Array([1, 2, 3]);
     const typedCall = jest
