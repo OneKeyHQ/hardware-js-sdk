@@ -488,10 +488,20 @@ describe('UploadPortfolio', () => {
       expect.any(Object),
       expect.objectContaining({
         timeoutMs: undefined,
+        dropWhenBusy: true,
         onWriteCompleted: expect.any(Function),
       })
     );
-    expect(typedCall).toHaveBeenNthCalledWith(2, 'PortfolioUpdate', 'Success', {});
+    expect(typedCall).toHaveBeenNthCalledWith(
+      2,
+      'PortfolioUpdate',
+      'Success',
+      {},
+      {
+        dropWhenBusy: true,
+        signal: undefined,
+      }
+    );
   });
 
   test('stages the complete package before applying PortfolioUpdate', async () => {
@@ -534,10 +544,20 @@ describe('UploadPortfolio', () => {
       },
       expect.objectContaining({
         timeoutMs: undefined,
+        dropWhenBusy: true,
         onWriteCompleted: expect.any(Function),
       })
     );
-    expect(typedCall).toHaveBeenNthCalledWith(2, 'PortfolioUpdate', 'Success', {});
+    expect(typedCall).toHaveBeenNthCalledWith(
+      2,
+      'PortfolioUpdate',
+      'Success',
+      {},
+      {
+        dropWhenBusy: true,
+        signal: undefined,
+      }
+    );
     expect(method.postMessage).not.toHaveBeenCalled();
     expect(result).toMatchObject({
       path: 'vol1:/portfolio/portfolio.okpkg.pending',

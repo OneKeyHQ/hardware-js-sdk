@@ -526,6 +526,8 @@ export const createCoreApi = (
 
   moneroGetAddress: (connectId, deviceId, params) =>
     call({ ...params, connectId, deviceId, method: 'moneroGetAddress' }),
+  moneroGetTxKey: (connectId, deviceId, params) =>
+    call({ ...params, connectId, deviceId, method: 'moneroGetTxKey' }),
   moneroGetWatchKey: (connectId, deviceId, params) =>
     call({ ...params, connectId, deviceId, method: 'moneroGetWatchKey' }),
   moneroKeyImageSync: (connectId, deviceId, params) =>

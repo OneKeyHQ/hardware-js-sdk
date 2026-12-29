@@ -528,4 +528,113 @@ describe('Protocol V2 file write pipeline', () => {
       nowSpy.mockRestore();
     }
   });
+
+  test('aborts in prepareCall before writing the first pipelined chunk without resetting link', async () => {
+    const controller = new AbortController();
+    const device = createDevice();
+    const adapter = {
+      router: 1,
+      generation: 1,
+      prepareCall: jest.fn(() => {
+        controller.abort();
+        return Promise.resolve();
+      }),
+      writeFrame: device.writeFrame,
+      readFrame: device.readFrame,
+      reset: jest.fn(),
+    };
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'link-fatal',
+    });
+    const [first, ...rest] = chunksOf(6, 2);
+    const next = jest.fn(() => Promise.resolve(rest.shift()));
+
+    await expect(
+      manager.call('device-pipe-abort', () => adapter, 'FilesystemFileWrite', first, {
+        signal: controller.signal,
+        fileWritePipeline: { next, onResponse: jest.fn() },
+      })
+    ).rejects.toMatchObject({ code: 'aborted' });
+
+    expect(device.writeFrame).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    expect(adapter.reset).not.toHaveBeenCalled();
+  });
+
+  test('drains already-sent chunk and stops subsequent writes when aborted mid-pipeline', async () => {
+    const controller = new AbortController();
+    const device = createDevice();
+    const origWrite = device.writeFrame.getMockImplementation();
+    device.writeFrame.mockImplementation(frame => {
+      controller.abort();
+      return origWrite(frame);
+    });
+    const adapter = {
+      router: 1,
+      generation: 1,
+      prepareCall: jest.fn(),
+      writeFrame: device.writeFrame,
+      readFrame: device.readFrame,
+      reset: jest.fn(),
+    };
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: () => 'link-fatal',
+    });
+    const [first, ...rest] = chunksOf(6, 2);
+    const onResponse = jest.fn();
+
+    await expect(
+      manager.call('device-pipe-mid-abort', () => adapter, 'FilesystemFileWrite', first, {
+        signal: controller.signal,
+        fileWritePipeline: { next: () => Promise.resolve(rest.shift()), onResponse },
+      })
+    ).rejects.toMatchObject({ code: 'aborted' });
+
+    expect(device.writeFrame).toHaveBeenCalledTimes(1);
+    expect(device.readFrame).toHaveBeenCalledTimes(1);
+    expect(onResponse).toHaveBeenCalledTimes(1);
+    expect(adapter.reset).not.toHaveBeenCalled();
+  });
+
+  test('invalidates link with frame error when a later pipeline chunk fails to encode', async () => {
+    const device = createDevice();
+    const adapter = {
+      router: 1,
+      generation: 1,
+      maxFrameBytes: 64,
+      prepareCall: jest.fn(),
+      writeFrame: device.writeFrame,
+      readFrame: device.readFrame,
+      reset: jest.fn(),
+    };
+    const manager = new ProtocolV2LinkManager({
+      getSchemas: () => schemas,
+      classifyError: error =>
+        protocolV2.isProtocolV2LinkError(error) ? 'link-fatal' : 'recoverable',
+    });
+    const first = {
+      file: { path: 'vol1:/asset.bin', offset: 0, total_size: 102, data: new Uint8Array(2) },
+      overwrite: true,
+      append: false,
+      ui_percentage: 2,
+    };
+    const oversizedSecond = {
+      file: { path: 'vol1:/asset.bin', offset: 2, total_size: 102, data: new Uint8Array(100) },
+      overwrite: false,
+      append: false,
+      ui_percentage: 100,
+    };
+    const rest = [oversizedSecond];
+
+    await expect(
+      manager.call('device-pipe-encode-err', () => adapter, 'FilesystemFileWrite', first, {
+        fileWritePipeline: { next: () => Promise.resolve(rest.shift()), onResponse: jest.fn() },
+      })
+    ).rejects.toMatchObject({ name: 'ProtocolV2LinkError', code: 'frame' });
+
+    expect(device.writeFrame).toHaveBeenCalledTimes(1);
+    expect(adapter.reset).toHaveBeenCalledTimes(1);
+  });
 });

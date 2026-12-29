@@ -114,6 +114,10 @@ export type TransportCallOptions = {
    * bounds each frame write and each response instead of the whole file.
    */
   fileWritePipeline?: ProtocolV2FileWritePipeline;
+  /** Optional abort signal checked before queueing and before dispatching onto the wire. */
+  signal?: AbortSignal;
+  /** When true, reject immediately if another Protocol V2 call is already queued/active on this device. */
+  dropWhenBusy?: boolean;
 };
 
 type ITransportInitFn = (

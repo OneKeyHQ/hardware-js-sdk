@@ -67,8 +67,13 @@ export default class FileWrite extends BaseMethod<FileWriteParams> {
       uiPercentage: this.params.uiPercentage,
       timeoutMs: this.params.timeoutMs === undefined ? undefined : Number(this.params.timeoutMs),
       ...(this.name === 'uploadPortfolio'
-        ? { maxChunkRetries: 3, recoverConnection: createProtocolV2AssetFileWriteRecovery(this) }
+        ? {
+            maxChunkRetries: 3,
+            recoverConnection: createProtocolV2AssetFileWriteRecovery(this),
+            dropWhenBusy: this.protocolV2UiMode === 'none',
+          }
         : {}),
+      signal: this.abortSignal,
       throwIfAborted: () => this.throwIfAborted(),
       onProgress: payload => {
         if (this.params.emitProgress && typeof this.postMessage === 'function') {

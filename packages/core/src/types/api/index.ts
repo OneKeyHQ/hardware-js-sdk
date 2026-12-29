@@ -166,6 +166,7 @@ import type { zcashGetAddress } from './zcashGetAddress';
 import type { zcashGetFullViewingKey } from './zcashGetFullViewingKey';
 import type { zcashSignPczt } from './zcashSignPczt';
 import type { moneroGetAddress } from './moneroGetAddress';
+import type { moneroGetTxKey } from './moneroGetTxKey';
 import type { moneroGetWatchKey } from './moneroGetWatchKey';
 import type { moneroKeyImageSync } from './moneroKeyImageSync';
 import type { moneroSignTransaction } from './moneroSignTransaction';
@@ -520,6 +521,7 @@ export type CoreApi = {
    * Monero
    */
   moneroGetAddress: typeof moneroGetAddress;
+  moneroGetTxKey: typeof moneroGetTxKey;
   moneroGetWatchKey: typeof moneroGetWatchKey;
   moneroKeyImageSync: typeof moneroKeyImageSync;
   moneroSignTransaction: typeof moneroSignTransaction;

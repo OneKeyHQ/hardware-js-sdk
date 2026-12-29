@@ -6,7 +6,9 @@ export type ProtocolV2LinkErrorCode =
   | 'packet-source'
   | 'ack-sequence'
   | 'response-sequence'
-  | 'frame';
+  | 'frame'
+  | 'aborted'
+  | 'busy';
 
 export class ProtocolV2LinkError extends Error {
   readonly code: ProtocolV2LinkErrorCode;
@@ -23,6 +25,9 @@ export class ProtocolV2LinkError extends Error {
 
 export const isProtocolV2LinkError = (error: unknown): error is ProtocolV2LinkError =>
   error instanceof ProtocolV2LinkError;
+
+export const isFatalProtocolV2LinkError = (error: unknown): error is ProtocolV2LinkError =>
+  isProtocolV2LinkError(error) && error.code !== 'aborted' && error.code !== 'busy';
 
 export type ProtocolV2LinkDisabledError = Error & {
   name: 'ProtocolV2LinkDisabledError';

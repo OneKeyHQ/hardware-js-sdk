@@ -70,6 +70,7 @@ export type ProtocolV2CallOptions = {
   onResponseAfterWrite?: (response: MessageFromOneKey) => void;
   writeWithResponse?: boolean;
   fileWritePipeline?: ProtocolV2FileWritePipeline;
+  signal?: AbortSignal;
 };
 
 export { concatUint8Arrays, ProtocolV2FrameAssembler };
@@ -386,19 +387,30 @@ export class ProtocolV2Session {
       signal: abortController.signal,
     };
 
+    const throwIfCallerAborted = (stage: string) => {
+      if (callOptions.signal?.aborted) {
+        throw new ProtocolV2LinkError('aborted', `Protocol V2 call aborted ${stage} for ${name}`);
+      }
+    };
+
     const runCall = async (): Promise<MessageFromOneKey> => {
+      throwIfCallerAborted('before prepare');
       // A write-only call may still have a terminal response in flight. Preserve
       // the continuous receive queue until the next call consumes that response.
       if (!this.pendingResponseAfterWrite) {
         await prepareCall?.(baseCallContext);
       }
+      throwIfCallerAborted('after prepare');
       if (callOptions.deadlineAt !== undefined && callOptions.deadlineAt <= Date.now()) {
         throw this.createCallTimeoutError(name, 0);
       }
       const { seq: protoSeq, frame } = this.encodeRequestFrame(name, data);
 
       const writeStartedAt = Date.now();
-      await this.serializeWrite(() => writeFrame(frame, baseCallContext));
+      await this.serializeWrite(() => {
+        throwIfCallerAborted('before write');
+        return writeFrame(frame, baseCallContext);
+      });
       this.reportWriteCompleted(callOptions, writeStartedAt, frame.byteLength);
 
       if (callOptions.returnAfterWrite) {
@@ -634,10 +646,25 @@ export class ProtocolV2Session {
     let totalSize: number | undefined;
     let nextOffset: number | undefined;
     let sourceDone = false;
+    let abortedWhileDraining = false;
     let failure: MessageFromOneKey | undefined;
     let lastConfirmed: MessageFromOneKey | undefined;
 
+    const throwIfCallerAborted = (stage: string) => {
+      if (callOptions.signal?.aborted) {
+        throw new ProtocolV2LinkError('aborted', `Protocol V2 call aborted ${stage} for ${name}`);
+      }
+    };
+
     const sendChunk = async (request: Record<string, unknown>) => {
+      if (callOptions.signal?.aborted) {
+        if (inFlight.length === 0) {
+          throwIfCallerAborted('before write');
+        }
+        sourceDone = true;
+        abortedWhileDraining = true;
+        return;
+      }
       if (overallDeadline !== undefined && overallDeadline <= Date.now()) {
         raiseTimeoutError();
       }
@@ -650,21 +677,60 @@ export class ProtocolV2Session {
           `Protocol V2 file write pipeline chunk out of order: expected offset ${nextOffset}, got ${chunk.offset}`
         );
       }
+
+      const writeStartedAt = Date.now();
+      let sentSeq: number | undefined;
+      let frameBytes = 0;
+      await withStepTimeout(
+        this.serializeWrite(() => {
+          if (callOptions.signal?.aborted) {
+            if (inFlight.length === 0) {
+              throw new ProtocolV2LinkError(
+                'aborted',
+                `Protocol V2 call aborted before write for ${name}`
+              );
+            }
+            sourceDone = true;
+            abortedWhileDraining = true;
+            return Promise.resolve();
+          }
+          let encoded: { seq: number; frame: Uint8Array };
+          try {
+            encoded = this.encodeRequestFrame(name, request);
+          } catch (encodeError) {
+            if (inFlight.length > 0 && !isProtocolV2LinkError(encodeError)) {
+              throw new ProtocolV2LinkError(
+                'frame',
+                `Protocol V2 file write pipeline aborted with chunks in flight: ${getErrorMessage(
+                  encodeError
+                )}`,
+                encodeError
+              );
+            }
+            throw encodeError;
+          }
+          sentSeq = encoded.seq;
+          frameBytes = encoded.frame.byteLength;
+          return writeFrame(encoded.frame, context);
+        }),
+        getBoundedTimeoutMs()
+      );
+      if (sentSeq === undefined) {
+        return;
+      }
       path = chunk.path;
       totalSize = chunk.totalSize;
       nextOffset = chunk.end;
-
-      const { seq, frame } = this.encodeRequestFrame(name, request);
-      const writeStartedAt = Date.now();
-      await withStepTimeout(
-        this.serializeWrite(() => writeFrame(frame, context)),
-        getBoundedTimeoutMs()
-      );
-      inFlight.push({ seq, offset: chunk.offset, end: chunk.end });
+      inFlight.push({ seq: sentSeq, offset: chunk.offset, end: chunk.end });
       markProgress();
-      this.reportWriteCompleted(callOptions, writeStartedAt, frame.byteLength);
+      this.reportWriteCompleted(callOptions, writeStartedAt, frameBytes);
     };
     const sendNextChunk = async () => {
+      if (callOptions.signal?.aborted) {
+        sourceDone = true;
+        abortedWhileDraining = true;
+        return;
+      }
       const request = await pipeline.next();
       if (!request) {
         sourceDone = true;
@@ -673,7 +739,9 @@ export class ProtocolV2Session {
       await sendChunk(request);
     };
 
+    throwIfCallerAborted('before prepare');
     await withStepTimeout(Promise.resolve().then(() => prepareCall?.(context)));
+    throwIfCallerAborted('after prepare');
     try {
       await sendChunk(data);
       while (!sourceDone && inFlight.length < PROTOCOL_V2_FILE_WRITE_PIPELINE_WINDOW) {
@@ -745,6 +813,13 @@ export class ProtocolV2Session {
         'frame',
         `Protocol V2 file write pipeline aborted with chunks in flight: ${getErrorMessage(error)}`,
         error
+      );
+    }
+
+    if (abortedWhileDraining) {
+      throw new ProtocolV2LinkError(
+        'aborted',
+        `Protocol V2 call aborted during pipeline for ${name}`
       );
     }
 
