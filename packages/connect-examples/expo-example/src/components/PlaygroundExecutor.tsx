@@ -22,6 +22,7 @@ interface PlaygroundExecutorProps {
   methodPayload: MethodPayload;
   onAcquireParams: () => Promise<object>;
   onExecute: (response: string) => void;
+  generateOnly?: boolean;
   prepareSample?: PrepareSigningSample;
   onPrepared?: (params: object) => void;
 }
@@ -30,6 +31,7 @@ const PlaygroundExecutor: React.FC<PlaygroundExecutorProps> = ({
   methodPayload,
   onAcquireParams,
   onExecute,
+  generateOnly,
   prepareSample,
   onPrepared,
 }: PlaygroundExecutorProps) => {
@@ -165,7 +167,7 @@ const PlaygroundExecutor: React.FC<PlaygroundExecutorProps> = ({
         id="try_it_out"
         variant="primary"
         onPress={() => executeMethod()}
-        disabled={isManualRunning}
+        disabled={isManualRunning || generateOnly}
       >
         {intl.formatMessage({ id: 'action__try_it' })}
       </Button>

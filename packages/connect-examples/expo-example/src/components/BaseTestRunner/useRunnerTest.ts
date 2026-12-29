@@ -22,6 +22,7 @@ import {
   setItemVerifyStateAtom,
 } from './Context/TestRunnerVerifyProvider';
 
+import type { PrepareSigningSample } from '../../utils/manualSigning/common';
 import type { createTestRunnerAtoms } from './Context/TestRunnerVerifyProvider';
 import type { TestCaseDataWithKey, VerifyState } from './types';
 import type { MethodCallMode } from '../../utils/protocolAwareMethod';
@@ -84,6 +85,7 @@ type RunnerConfig<T, TExt = unknown> = {
     method: string;
     params: any;
     mode?: MethodCallMode;
+    prepareSample?: PrepareSigningSample;
   }>;
   processRequest?: (context: RunnerRequestContext<T>) => Promise<{
     payload: Unsuccessful | Success<any>;
@@ -318,7 +320,7 @@ export function useRunnerTest<T, TExt = unknown>(config: RunnerConfig<T, TExt>) 
                 setTimeout(() => resolve(true), 200);
               });
 
-              const { method, params, mode } = await generateRequestParams(item);
+              const { method, params, mode, prepareSample } = await generateRequestParams(item);
               const requestParams = {
                 retryCount: 1,
                 ...params,
@@ -343,6 +345,22 @@ export function useRunnerTest<T, TExt = unknown>(config: RunnerConfig<T, TExt>) 
                 throw new Error('Unable to determine the active device protocol');
               }
 
+              const supported = isMethodSupportedOnProtocol(method, protocol, requestParams);
+              if (supported && prepareSample) {
+                const prepared = await prepareSample((readMethod, readParams) =>
+                  executeProtocolAwareMethod({
+                    sdk: SDK,
+                    method: readMethod,
+                    connectId,
+                    deviceId,
+                    protocol,
+                    mode,
+                    params: { retryCount: 1, ...readParams },
+                  })
+                );
+                if (!running.current) return;
+                Object.assign(requestParams, prepared);
+              }
               const executeRequest = () =>
                 executeProtocolAwareMethod({
                   sdk: SDK,
@@ -354,7 +372,7 @@ export function useRunnerTest<T, TExt = unknown>(config: RunnerConfig<T, TExt>) 
                   mode,
                 });
 
-              if (!isMethodSupportedOnProtocol(method, protocol, requestParams)) {
+              if (!supported) {
                 res = createProtocolUnsupportedResponse(method, protocol);
               } else if (processRequest) {
                 const response = await processRequest({

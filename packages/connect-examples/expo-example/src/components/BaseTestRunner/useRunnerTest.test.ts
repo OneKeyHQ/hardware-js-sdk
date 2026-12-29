@@ -9,6 +9,8 @@ import {
 } from '../../utils/protocolAwareMethod';
 import { useRunnerTest } from './useRunnerTest';
 
+import type { ManualSigningCall } from '../../utils/manualSigning/common';
+
 jest.mock('react', () => ({
   useContext: jest.fn(),
   useCallback: (callback: unknown) => callback,
@@ -144,3 +146,43 @@ it.each([
   });
   expect(config.processResponse).not.toHaveBeenCalled();
 });
+
+it.each([true, false])(
+  'prepares wallet-bound parameters before signing (read success %s)',
+  async success => {
+    const { config, runner } = setup();
+    (getProtocolAwareFeatures as jest.Mock).mockResolvedValue({
+      success: true,
+      payload: { protocol: 'V2' },
+    });
+    config.initTestCase.mockResolvedValue({ title: 'test', data: [{ $key: 'case' }] });
+    config.generateRequestParams.mockResolvedValue({
+      method: 'nearSignTransaction',
+      params: { prepared: false },
+      prepareSample: async (call: ManualSigningCall) => {
+        if (!(await call('nearGetAddress', {})).success) throw new Error('Read failed');
+        return { prepared: true };
+      },
+    });
+    (isMethodSupportedOnProtocol as jest.Mock).mockReturnValue(true);
+    const execute = executeProtocolAwareMethod as jest.Mock;
+    execute.mockResolvedValueOnce({ success }).mockResolvedValueOnce({
+      success: false,
+      payload: { code: HardwareErrorCode.ActionCancelled },
+    });
+    await runner.beginTest();
+    expect(execute).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ method: 'nearGetAddress', protocol: 'V2' })
+    );
+    expect(execute).toHaveBeenCalledTimes(success ? 2 : 1);
+    if (success) {
+      expect(execute).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          method: 'nearSignTransaction',
+          params: { retryCount: 1, prepared: true },
+        })
+      );
+    }
+  }
+);

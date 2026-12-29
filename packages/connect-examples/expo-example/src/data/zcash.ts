@@ -2,8 +2,9 @@ import { ZcashAddressScope, ZcashAddressType } from '@onekeyfe/hd-transport';
 
 import transparent from './fixtures/zcash-transparent.json';
 import { zcashQaPresets, zcashQaRequirements } from './zcashQaPresets';
-import { prepareZcashSample } from '../utils/manualSigning/zcash';
+import { prepareZcashRisk, prepareZcashSample } from '../utils/manualSigning/zcash';
 
+import type { ManualSigningCall } from '../utils/manualSigning/common';
 import type {
   ZcashGetAddressParams,
   ZcashGetFullViewingKeyParams,
@@ -95,6 +96,19 @@ const api: PlaygroundProps[] = [
         value: transparent satisfies ZcashSignPcztParams,
         prepareSample: call => prepareZcashSample(call, transparent),
       },
+      ...(
+        [
+          ['normal', '普通费率 · 单账户'],
+          ['high', '高费 · 单账户'],
+          ['multi', '高费 + 多账户'],
+        ] as const
+      ).map(([scenario, title]) => ({
+        title: `NU8 · ${title}`,
+        description: '仅限测试钱包，合成输入，单笔外发 0.01 ZEC。查看风险提示后取消，不广播。',
+        value: {},
+        generateOnly: true,
+        prepareSample: (call: ManualSigningCall) => prepareZcashRisk(call, scenario),
+      })),
       ...zcashQaPresets.map(preset => ({
         title: preset.title,
         description: preset.description,

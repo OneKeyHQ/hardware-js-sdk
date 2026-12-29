@@ -9,7 +9,8 @@ import type { ManualSigningCall } from './common';
 import type { ZcashGetAddressParams, ZcashSignPcztParams } from '@onekeyfe/hd-core';
 
 const GROUP_ID = 0xd884b698;
-const BRANCH_ID = 0x37a5165b;
+const NU63_BRANCH_ID = 0x37a5165b;
+const NU8_BRANCH_ID = 0x42e13092;
 
 // ZIP 374 PCZT v2 uses postcard unsigned LEB128 integers, not transaction CompactSize.
 function variable(value: number): Buffer {
@@ -65,7 +66,9 @@ export function readZcashTransparentSample(value: { pczt: string }) {
     return { start, dataStart, end: offset, value };
   };
   ensure(take(4).toString() === 'PCZT' && take(4).readUInt32LE() === 2);
-  ensure(uint() === 6 && uint() === GROUP_ID && uint() === BRANCH_ID);
+  ensure(uint() === 6 && uint() === GROUP_ID);
+  const branchId = uint();
+  ensure(branchId === NU63_BRANCH_ID || branchId === NU8_BRANCH_ID);
   const hasLocktime = take(1)[0];
   ensure(hasLocktime === 0 || hasLocktime === 1);
   const locktime = hasLocktime ? uint() : 0;
@@ -117,6 +120,7 @@ export function readZcashTransparentSample(value: { pczt: string }) {
   );
   return {
     pczt,
+    branchId,
     path,
     publicKey,
     prevout,
@@ -153,23 +157,19 @@ function transparentAddress(scriptPubKey: Buffer): string {
   );
 }
 
-export async function prepareZcashSample(
-  call: ManualSigningCall,
-  template: { pczt: string }
-): Promise<ZcashSignPcztParams> {
-  const source = readZcashTransparentSample(template);
+async function readTransparentInput(call: ManualSigningCall, path: number[]) {
   const account = await readDevice(call, 'zcashGetAddress', {
-    path: `m/32'/133'/${source.path[2] - 0x80000000}'`,
+    path: `m/32'/133'/${path[2] - 0x80000000}'`,
     addressType: 1,
-    scope: source.path[3],
-    diversifierIndex: source.path[4],
+    scope: path[3],
+    diversifierIndex: path[4],
     showOnOneKey: false,
     includeSeedFingerprint: true,
   } satisfies ZcashGetAddressParams);
   const fingerprint = hex(account.seedFingerprint, 32);
   const publicKey = devicePublicKey(
     await readDevice(call, 'btcGetPublicKey', {
-      path: source.path,
+      path,
       coin: 'zec',
       showOnOneKey: false,
     })
@@ -180,6 +180,18 @@ export async function prepareZcashSample(
   const currentAddress = transparentAddress(inputScript);
   if (account.address !== currentAddress)
     throw new Error('The Zcash address and public key belong to different wallet selections.');
+  return { fingerprint, publicKey, inputScript, currentAddress };
+}
+
+export async function prepareZcashSample(
+  call: ManualSigningCall,
+  template: { pczt: string }
+): Promise<ZcashSignPcztParams> {
+  const source = readZcashTransparentSample(template);
+  const { fingerprint, publicKey, inputScript, currentAddress } = await readTransparentInput(
+    call,
+    source.path
+  );
   const ownedOutput = source.outputScript.equals(source.inputScript);
   const outputScript = ownedOutput ? inputScript : source.outputScript;
   const encodedAddress = Buffer.from(ownedOutput ? currentAddress : source.outputAddress);
@@ -223,5 +235,64 @@ export async function prepareZcashSample(
     });
   parts.push(source.pczt.subarray(offset));
   const pczt = Buffer.concat(parts);
+  return { pczt: pczt.toString('hex') };
+}
+
+// ZIP 374 PCZT v2, v6 transparent-only synthetic spends. Never submit to a network.
+export async function prepareZcashRisk(
+  call: ManualSigningCall,
+  scenario: 'normal' | 'high' | 'multi'
+) {
+  const count = scenario === 'multi' ? 2 : 1;
+  const fee = scenario === 'normal' ? 10000 : 10000000;
+  const amount = 1000000;
+  const inputs: Buffer[] = [];
+  const keys = new Set<string>();
+  let wallet: Buffer | undefined;
+  for (let index = 0; index < count; index += 1) {
+    const path = [0x8000002c, 0x80000085, 0x80000000 + index, 0, 0];
+    const { fingerprint, publicKey, inputScript } = await readTransparentInput(call, path);
+    if (wallet && !wallet.equals(fingerprint))
+      throw new Error('Zcash wallet changed during preparation.');
+    wallet = fingerprint;
+    if (keys.has(publicKey.toString('hex'))) throw new Error('Expected distinct Zcash accounts.');
+    keys.add(publicKey.toString('hex'));
+    inputs.push(
+      Buffer.concat([
+        Buffer.alloc(32, 0x80 + index),
+        Buffer.alloc(5), // synthetic prevout index 0, no sequence or locks
+        variable((amount + fee) / count),
+        vector(inputScript),
+        Buffer.from([0, 0, 1, 1]), // no redeem script or signatures, SIGHASH_ALL, one derivation
+        publicKey,
+        fingerprint,
+        variable(path.length),
+        ...path.map(variable),
+        Buffer.alloc(5),
+      ])
+    );
+  }
+  const script = payments.p2pkh({
+    hash: Buffer.from(sha256(Buffer.from('OneKey ZEC QA output'))).subarray(0, 20),
+  }).output;
+  if (!script) throw new Error('Missing Zcash output.');
+  const pczt = Buffer.concat([
+    Buffer.from('PCZT'),
+    Buffer.from([2, 0, 0, 0]),
+    variable(6),
+    variable(GROUP_ID),
+    variable(NU8_BRANCH_ID),
+    Buffer.from([0, 0]),
+    variable(133),
+    Buffer.from([0, 0, 1]),
+    variable(count),
+    ...inputs,
+    variable(1),
+    variable(amount),
+    vector(script),
+    Buffer.from([0, 0, 1]),
+    vector(Buffer.from(transparentAddress(script))),
+    Buffer.alloc(4), // no proprietary output fields or shielded bundles
+  ]);
   return { pczt: pczt.toString('hex') };
 }

@@ -1,6 +1,9 @@
 import { Buffer } from 'buffer';
 
 export type ManualSigningMethod =
+  | 'evmGetAddress'
+  | 'nearGetAddress'
+  | 'algoGetAddress'
   | 'btcGetPublicKey'
   | 'zcashGetAddress'
   | 'moneroGetAddress'

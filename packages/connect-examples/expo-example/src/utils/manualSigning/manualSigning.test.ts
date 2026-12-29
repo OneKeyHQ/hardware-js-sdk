@@ -6,6 +6,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { keccak_256 as keccak256 } from '@noble/hashes/sha3';
 import { base58check } from '@scure/base';
 import { payments } from 'bitcoinjs-lib';
+
 import transparent from '../../data/fixtures/zcash-transparent.json';
 import orchard from '../../data/fixtures/zcash-orchard.json';
 import ironwood from '../../data/fixtures/zcash-ironwood.json';
@@ -15,14 +16,15 @@ import { hex } from './common';
 import {
   decodeMoneroAddress,
   encodeMoneroAddress,
-  prepareMoneroSample,
   prepareMoneroKeyImageSample,
+  prepareMoneroSample,
 } from './monero';
-import { prepareZcashSample, readZcashTransparentSample } from './zcash';
+import { prepareZcashRisk, prepareZcashSample, readZcashTransparentSample } from './zcash';
+
 import type { ManualSigningCall } from './common';
 
-function zcashWallet() {
-  const publicKey = Buffer.from(secp256k1.ProjectivePoint.BASE.multiply(2n).toRawBytes(true));
+function zcashWallet(point = 2n) {
+  const publicKey = Buffer.from(secp256k1.ProjectivePoint.BASE.multiply(point).toRawBytes(true));
   const payment = payments.p2pkh({ pubkey: publicKey });
   if (!payment.output || !payment.hash) throw new Error('Missing payment');
   const address = base58check(sha256).encode(
@@ -213,5 +215,53 @@ describe('Selected static samples become current-wallet API parameters', () => {
     await expect(prepareZcashSample(call, transparent)).rejects.toThrow('No further signing');
     await expect(prepareMoneroSample(call, singleInput)).rejects.toThrow('No further signing');
     expect(call).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Zcash risk presets', () => {
+  test.each<['normal' | 'high', number]>([
+    ['normal', 10000],
+    ['high', 10000000],
+  ])('%s has one external output', async (scenario, fee) => {
+    const wallet = zcashWallet();
+    const tx = readZcashTransparentSample(await prepareZcashRisk(wallet.call, scenario));
+    expect(tx.branchId).toBe(0x42e13092);
+    expect(tx.inputAmount - tx.outputAmount).toBe(fee);
+    expect(tx.outputAmount).toBe(1000000);
+    expect(tx.inputScript.equals(tx.outputScript)).toBe(false);
+    expect(tx.publicKey.equals(wallet.publicKey)).toBe(true);
+  });
+  test('multi requires distinct accounts in the same wallet', async () => {
+    const first = zcashWallet();
+    const second = zcashWallet(3n);
+    await expect(prepareZcashRisk(first.call, 'multi')).rejects.toThrow('distinct');
+    let n = 0;
+    const multi = await prepareZcashRisk(
+      (method, params) => (n++ < 2 ? first : second).call(method, params),
+      'multi'
+    );
+    const bytes = hex(multi.pczt);
+    // Decode each transparent input with the same single external output.
+    const start = bytes.indexOf(Buffer.alloc(32, 0x80));
+    const next = bytes.indexOf(Buffer.alloc(32, 0x81));
+    expect(bytes[start - 1]).toBe(2);
+    const size = next - start;
+    const inputs = [start, next].map(offset =>
+      readZcashTransparentSample({
+        pczt: Buffer.concat([
+          bytes.subarray(0, start - 1),
+          Buffer.from([1]),
+          bytes.subarray(offset, offset + size),
+          bytes.subarray(next + size),
+        ]).toString('hex'),
+      })
+    );
+    expect(inputs[0].publicKey.equals(first.publicKey)).toBe(true);
+    expect(inputs[1].publicKey.equals(second.publicKey)).toBe(true);
+    expect(inputs[0].inputAmount + inputs[1].inputAmount - inputs[0].outputAmount).toBe(10000000);
+    expect(second.call).toHaveBeenCalledWith(
+      'zcashGetAddress',
+      expect.objectContaining({ path: "m/32'/133'/1'" })
+    );
   });
 });
