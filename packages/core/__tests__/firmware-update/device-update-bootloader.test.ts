@@ -107,3 +107,63 @@ describe('DeviceUpdateBootloader artifact source cleanup', () => {
     expect(close).toHaveBeenCalledWith({ readerId: 'reader-1' });
   });
 });
+
+describe('DeviceUpdateBootloader Touch normal-mode version guard', () => {
+  test('rejects Touch normal-mode bootloader update below 4.1.0 before any device write', async () => {
+    const method = new DeviceUpdateBootloader({
+      id: 1,
+      payload: { method: 'deviceUpdateBootloader' },
+    });
+
+    for (const version of ['3.4.0', '4.0.0']) {
+      const features = {
+        deviceType: EDeviceType.Touch,
+        onekey_version: version,
+      } as any;
+      const device = {
+        features,
+        isBootloader: () => false,
+      } as any;
+      await expect(
+        method.updateTouchBootloader({
+          device,
+          features,
+          firmwareType: EFirmwareType.Universal,
+          binary: new ArrayBuffer(32),
+        })
+      ).rejects.toMatchObject({
+        errorCode: HardwareErrorCode.RuntimeError,
+      });
+    }
+  });
+
+  test('allows Touch normal-mode guard for 4.1.0+ and allows bootloader mode recovery', () => {
+    const method = new DeviceUpdateBootloader({
+      id: 1,
+      payload: { method: 'deviceUpdateBootloader' },
+    });
+
+    const touch410 = {
+      deviceType: EDeviceType.Touch,
+      onekey_version: '4.1.0',
+    } as any;
+    expect(() =>
+      method.assertTouchNormalModeBootloaderUpdateSupported(
+        { features: touch410, isBootloader: () => false } as any,
+        touch410
+      )
+    ).not.toThrow();
+
+    const touchBootloader = {
+      deviceType: EDeviceType.Touch,
+      bootloader_mode: true,
+      onekey_version: '3.4.0',
+    } as any;
+    expect(() =>
+      method.assertTouchNormalModeBootloaderUpdateSupported(
+        { features: touchBootloader, isBootloader: () => true } as any,
+        touchBootloader
+      )
+    ).not.toThrow();
+  });
+});

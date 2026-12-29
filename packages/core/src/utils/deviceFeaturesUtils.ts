@@ -360,15 +360,18 @@ export const getFirmwareUpdateFieldArray = (
   }
 
   if (deviceType === 'touch') {
+    if (updateType === 'bootloader') {
+      return ['firmware-v8'];
+    }
     const currentVersion = getDeviceFirmwareVersion(features).join('.');
-    if (semver.gt(currentVersion, '4.0.0')) {
-      return ['firmware-v8', 'firmware'];
+    if (!currentVersion || !semver.valid(currentVersion) || semver.lt(currentVersion, '3.0.0')) {
+      return ['firmware-v8', 'firmware-v2', 'firmware'];
     }
     if (semver.gte(currentVersion, '4.0.0')) {
-      return ['firmware-v2', 'firmware'];
+      return ['firmware-v8', 'firmware'];
     }
-    if (!currentVersion || semver.lt(currentVersion, '3.0.0')) {
-      return ['firmware-v8', 'firmware-v2', 'firmware'];
+    if (semver.gte(currentVersion, '3.4.0')) {
+      return ['firmware-v2', 'firmware'];
     }
     return ['firmware'];
   }
