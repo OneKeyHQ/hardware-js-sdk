@@ -198,6 +198,10 @@ Node USB and WebUSB share `ProtocolV2UsbTransportBase`; differences exist only i
 - Rotate generation and cancel old reads on reset, reconnect, and dispose.
 
 WebUSB also needs to handle browser authorization, page lifecycle, and the `USBInTransferResult` returned by the browser; Node USB is responsible for native device handles and transfer error mapping. These differences must not change the public Session timeout and retry semantics.
+A WebUSB port reset looks like a replug to the device: with USB Lock enabled, Pro2 locks itself and cancels a pending PIN
+prompt. Acquire therefore skips the reset when the previous V2 session on the same `USBDevice` read every response and
+released without a link failure. It still resets on the first connection, after a failure, disconnect or unread response,
+and before a probe retry. Protocol V1 keeps resetting on every acquire.
 WebUSB must not separately clear the assembler before every call; the assembler and response sequence chain become invalid only with the link generation.
 Router, packet source, ACK/response sequence, framing/CRC, and timeout all use typed Link errors and trigger rebuild of
 session, assembler, read state, and platform connection.

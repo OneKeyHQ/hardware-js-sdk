@@ -178,6 +178,19 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
    */
   private probedDeviceObjects: Map<string, USBDevice> = new Map();
 
+  /**
+   * Handles whose last Protocol V2 session ended with every response read and no
+   * link failure. Their endpoints hold no stale data, so the next acquire can skip
+   * the port reset. Entries are single-use: a failed reconnect resets again.
+   */
+  private cleanProtocolV2Handles: Map<string, USBDevice> = new Map();
+
+  /**
+   * Protocol V2 responses the current session may still have to read, per path.
+   * Replaced on every acquire so a late call cannot change a newer session.
+   */
+  private unreadProtocolV2Responses: Map<string, { count: number }> = new Map();
+
   /** Per-path USB endpoint / interface numbers (discovered from USB descriptors) */
   private deviceEndpoints: Map<string, DeviceEndpoints> = new Map();
 
@@ -329,6 +342,8 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
     this.deviceProtocolHints.clear();
     this.staleProtocolPaths.clear();
     this.probedDeviceObjects.clear();
+    this.cleanProtocolV2Handles.clear();
+    this.unreadProtocolV2Responses.clear();
     if (!this.normalDevices.size && !this.identityProbeDevices.size) {
       this.deviceEndpoints.clear();
     }
@@ -499,6 +514,7 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
   markProtocolStale(path: string) {
     this.staleProtocolPaths.add(path);
     this.probedDeviceObjects.delete(path);
+    this.cleanProtocolV2Handles.delete(path);
   }
 
   /**
@@ -685,6 +701,7 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
         this.claimNormalHandle(input.path, await this.findDevice(input.path));
       }
       await this.rotateProtocolV2UsbGeneration(input.path, 'WebUSB transport acquired');
+      this.unreadProtocolV2Responses.set(input.path, { count: 0 });
       await this.closeOpenDevice(input.path);
       await this.connect(input.path ?? '', true, {
         expectedProtocol: input.expectedProtocol,
@@ -1070,9 +1087,13 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
       return;
     }
 
+    // A port reset looks like a replug to the device: with USB Lock enabled, Pro2
+    // locks itself and cancels a pending PIN prompt. Skip it when the previous V2
+    // session on this handle ended cleanly.
+    const reuseCleanLink = this.takeCleanProtocolV2Handle(path, device) && first;
     // A V1 packet retry continues an in-flight exchange. Preserve its endpoint
     // state as in the legacy transport; probing and V2 recovery still reset.
-    if (first || this.deviceProtocol.get(path) !== 'V1') {
+    if (!reuseCleanLink && (first || this.deviceProtocol.get(path) !== 'V1')) {
       try {
         await this.runLoggedHandleOperation({
           operation: 'reset',
@@ -1111,7 +1132,7 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
     }
 
     if (
-      first ||
+      (first && !reuseCleanLink) ||
       !device.configuration ||
       device.configuration.configurationValue !== this.configurationId
     ) {
@@ -1129,6 +1150,12 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
     await this.claimDeviceInterface(path, device, endpoints);
     await this.clearEndpointHalt(path, device, 'in', endpoints.endpointIn);
     await this.clearEndpointHalt(path, device, 'out', endpoints.endpointOut);
+  }
+
+  private takeCleanProtocolV2Handle(path: string, device: USBDevice) {
+    const isClean = this.cleanProtocolV2Handles.get(path) === device;
+    this.cleanProtocolV2Handles.delete(path);
+    return isClean;
   }
 
   private async claimDeviceInterface(path: string, device: USBDevice, endpoints: DeviceEndpoints) {
@@ -1315,6 +1342,9 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
   async post(session: string, name: string, data: Record<string, unknown>) {
     this.assertAcquired(session);
     if (this.deviceProtocol.get(session) === 'V2') {
+      // Nothing reads a reply to flow control, so this session cannot end cleanly.
+      const unread = this.unreadProtocolV2Responses.get(session);
+      if (unread) unread.count += 1;
       await this.sendProtocolV2UsbFlowControl(session, name, data);
       return;
     }
@@ -1776,12 +1806,17 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
     data: Record<string, unknown>,
     options?: TransportCallOptions
   ) {
+    const unread = this.unreadProtocolV2Responses.get(path);
+    if (unread) unread.count += 1;
     try {
       return await this.callProtocolV2Usb(path, name, data, options);
     } catch (error) {
       if (!(error instanceof ProtocolV2LinkError) || error.code !== 'io') throw error;
       const operation = error.message.includes(' USB write failed:') ? 'transferOut' : 'transferIn';
-      return this.throwWebUsbIoError(path, operation, error);
+      return await this.throwWebUsbIoError(path, operation, error);
+    } finally {
+      // A write-only call returns before its response arrives.
+      if (unread && !options?.returnAfterWrite) unread.count -= 1;
     }
   }
 
@@ -1838,10 +1873,21 @@ export default class WebUsbTransport extends ProtocolV2UsbTransportBase<string> 
   async release(path: string) {
     const startedAt = Date.now();
     this.logLifecycle('release', { phase: 'start' });
+    // A failed V2 link has already dropped its deviceProtocol entry, so it never
+    // counts as clean. Read both before the invalidation below clears them.
+    const cleanHandle =
+      this.acquiredPaths.has(path) &&
+      this.deviceProtocol.get(path) === 'V2' &&
+      this.unreadProtocolV2Responses.get(path)?.count === 0
+        ? this.probedDeviceObjects.get(path)
+        : undefined;
     this.acquiredPaths.delete(path);
     try {
       await this.invalidateProtocolV2UsbLink(path, 'WebUSB transport released');
       await this.closeOpenDevice(path);
+      if (cleanHandle && !this.staleProtocolPaths.has(path)) {
+        this.cleanProtocolV2Handles.set(path, cleanHandle);
+      }
       this.logLifecycle('release', {
         phase: 'success',
         durationMs: Date.now() - startedAt,
